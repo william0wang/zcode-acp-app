@@ -130,9 +130,12 @@ after changing the design.
 ```
 
 The native gpui workbench is the one desktop client — the old Tauri WebView
-shell build is retired (the Tauri tree builds the Android app). Unsigned (no
-Developer ID, no notarization): it runs as built on your machine; on another
-machine Gatekeeper needs a one-time right-click → Open.
+shell build is retired (the Tauri tree builds the Android app). Unsigned by
+default (no Developer ID, no notarization): it runs as built on your machine;
+on another machine Gatekeeper needs a one-time right-click → Open. Optionally,
+an `identity=<code-signing identity>` line in `.signing/macos.properties`
+(gitignored, next to the Android key) signs the bundle with a certificate from
+your own keychain, so macOS permission grants (Downloads, …) survive rebuilds.
 
 ## Standalone web deployment
 

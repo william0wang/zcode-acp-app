@@ -112,8 +112,11 @@ Release 构建使用 `.signing/` 目录下的密钥签名（已 gitignore；请�
 ```
 
 原生 gpui 工作台是唯一的桌面客户端——旧的 Tauri WebView 外壳构建已移除
-（Tauri 树只构建 Android 应用）。未签名（无 Developer ID / 公证）：在构建机上
-直接可用；拷到其他机器需绕过 Gatekeeper（右键 → 打开）。
+（Tauri 树只构建 Android 应用）。默认未签名（无 Developer ID / 公证）：在构建机
+上直接可用；拷到其他机器需绕过 Gatekeeper（右键 → 打开）。可选：在
+`.signing/macos.properties`（已 gitignore，与 Android 密钥同目录）里写一行
+`identity=<代码签名身份>`，会用你自己钥匙串里的证书签名，macOS 的目录授权
+（下载等）在重新构建后得以保留。
 
 ## 独立 Web 部署
 

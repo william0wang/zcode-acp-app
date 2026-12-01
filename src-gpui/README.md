@@ -23,7 +23,8 @@ pair `rust-i18n` + `sys-locale` (both already in the tree via gpui-kit's own
 dependencies): the app compiles the shared mobile/web catalogs
 (`src/i18n/*.json`, requirements §2 — same JSON, no fork) in at build time
 and picks `en` / `zh-CN` from the system locale.
-Bundle the macOS app with `scripts/build-macos-gpui.sh` (unsigned, into
+Bundle the macOS app with `scripts/build-macos-gpui.sh` (unsigned unless a
+local signing identity is configured in `.signing/`, into
 `dist/ZCode-acp.app` — the desktop product line's bundle name, no desktop
 suffix).
 Authoritative requirements: `.zcode/docs/desktop-client-requirements.md`

@@ -2,7 +2,7 @@
 
 A release publishes exactly one artifact: the signed Android APK, built on
 the maintainer's machine and attached to a GitHub Release. The desktop
-workbench is a local unsigned build with no artifact channel, and the web SPA
+workbench is a local build with no artifact channel, and the web SPA
 is never deployed by this project — there is no hosted instance and no CI
 deploy; anyone who wants the web build hosts it themselves (see the README).
 
@@ -12,9 +12,11 @@ No release pipeline. `scripts/build-macos-gpui.sh` builds
 `dist/ZCode-acp.app` from the version in `src-gpui/Cargo.toml`
 (`[workspace.package].version`), which follows the repo's main version — bump
 it in the same commit as the other carriers when cutting a release so the two
-lines never report different numbers. There is no tag, no upload, and no
-signing: the bundle runs on the build machine and needs a one-time
-right-click → Open elsewhere.
+lines never report different numbers. There is no tag and no upload. Signing
+is opt-in and local — a gitignored `.signing/macos.properties` naming a
+code-signing identity in the maintainer's keychain, so macOS permission grants
+survive rebuilds (see the README) — and either way the bundle runs on the
+build machine and needs a one-time right-click → Open elsewhere.
 
 ## Android
 
