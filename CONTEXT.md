@@ -77,14 +77,15 @@ _Avoid_: app takeover, session manager
 
 **Active Session**:
 The single session currently loaded in the chat view. Switching sessions is a
-`session/load` on the same connection.
+`session/resume` on the same connection.
 _Avoid_: open tab, current chat
 
 **Replay**:
-The tail history catch-up a `session/load` (`_meta.zcode.limit`) produces as
-`session/update`s; the recovery path after any disconnect. Older history
-arrives on demand as prepended `session/load_earlier` pages (cursor from the
-attach response's `replayMeta`).
+The tail history catch-up a `session/resume` (`replayFrom: {type: "_zcode_tail",
+limit}`) produces as `session/update`s, ending in `replay_complete`; the
+recovery path after any disconnect. Older history arrives on demand as
+prepended `_zcode/session/load_earlier` pages (cursor from the attach
+response's `_meta.zcode.replayMeta`).
 _Avoid_: sync, history download
 
 **Permission Race**:
@@ -122,7 +123,7 @@ The per-project browse/resume listing of the backend session store (bridge
 paged via the server's composite cursor (`{before, beforeId}` passed back
 verbatim, never recomputed client-side). Fetched strictly on demand for the
 one chosen project: a cold project's first page incubates its serve bridge
-(~12s). Resuming loads the store id via `session/load` on the listing's
+(~12s). Resuming loads the store id via `session/resume` on the listing's
 instance; the same conversation may also appear in discovery under a
 different (ACP) id — the surfaces are deliberately not reconciled.
 _Avoid_: archive, all-sessions list
