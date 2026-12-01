@@ -58,6 +58,8 @@ import {
   mergeTailReplay,
   newMessage,
   readReplayMeta,
+  readResumeCommands,
+  readResumeOptions,
   readSessionCache,
   removeSessionCache,
   REPLAY_TAIL_LIMIT,
@@ -3659,7 +3661,9 @@ export const useAppStore = create<AppState>((set, get) => {
                   cacheHit: null,
                   turnStats: null,
                 }),
-                availableCommands: [],
+                // `availableCommands` is NOT cleared here: the V2 resume
+                // response replaces it (readResumeCommands below), so a load
+                // that fails mid-flight must not leave the "/" menu empty.
               }),
           permissions,
           elicitations,
@@ -3739,14 +3743,7 @@ export const useAppStore = create<AppState>((set, get) => {
               : typeof meta?.totalMessages === "number" &&
                 meta.totalMessages === known.totalMessages);
           if (unchanged) {
-            const res = result as {
-              modes?: { currentModeId?: string };
-              configOptions?: ConfigOption[];
-            } | null;
-            const configOptions = Array.isArray(res?.configOptions)
-              ? res!.configOptions!
-              : [];
-            const currentModeId = res?.modes?.currentModeId ?? null;
+            const { configOptions, currentModeId } = readResumeOptions(result);
             // Unchanged: keep the painted messages/cursor/hasMore — they
             // stay valid for load_earlier. The metadata-only cursor anchors
             // at history's END (a different convention than the tail slice's
@@ -3758,6 +3755,7 @@ export const useAppStore = create<AppState>((set, get) => {
                 ? {
                     configOptions,
                     currentModeId,
+                    ...readResumeCommands(result),
                     totalMessages:
                       typeof meta?.totalMessages === "number"
                         ? meta.totalMessages
@@ -3811,26 +3809,21 @@ export const useAppStore = create<AppState>((set, get) => {
             // second time.
             if (sink.items.length === 0) {
               const tailMeta = readReplayMeta(replayed);
-              const tailRes = replayed as {
-                modes?: { currentModeId?: string };
-                configOptions?: ConfigOption[];
-              } | null;
+              const { configOptions, currentModeId } = readResumeOptions(replayed);
               set((s) =>
                 s.activeSessionId === sessionId
                   ? {
                       messages: [],
                       planEntries: null,
-                      availableCommands: [],
+                      ...readResumeCommands(replayed),
                       replayCursor: tailMeta?.cursor ?? null,
                       hasMore: tailMeta?.hasMore ?? false,
                       totalMessages:
                         typeof tailMeta?.totalMessages === "number"
                           ? tailMeta.totalMessages
                           : null,
-                      configOptions: Array.isArray(tailRes?.configOptions)
-                        ? tailRes!.configOptions!
-                        : [],
-                      currentModeId: tailRes?.modes?.currentModeId ?? null,
+                      configOptions,
+                      currentModeId,
                       loadingSession: false,
                       isRunning: tailMeta?.turnActive === true,
                     }
@@ -3863,10 +3856,9 @@ export const useAppStore = create<AppState>((set, get) => {
               );
               if (merged !== null) {
                 const tail = readReplayMeta(replayed);
-                const res = replayed as {
-                  modes?: { currentModeId?: string };
-                  configOptions?: ConfigOption[];
-                } | null;
+                const { configOptions, currentModeId } = readResumeOptions(replayed);
+                const tailRunning =
+                  typeof tail?.turnActive === "boolean" ? tail.turnActive : turnActive;
                 // The painted cursor/hasMore stay: the oldest loaded message
                 // did not change.
                 set((s) =>
@@ -3880,21 +3872,19 @@ export const useAppStore = create<AppState>((set, get) => {
                         ...(fold.usage ? { usage: fold.usage } : {}),
                         ...(fold.availableCommands
                           ? { availableCommands: fold.availableCommands }
-                          : {}),
+                          : readResumeCommands(replayed)),
                         totalMessages:
                           typeof tail?.totalMessages === "number"
                             ? tail.totalMessages
                             : s.totalMessages,
-                        configOptions: Array.isArray(res?.configOptions)
-                          ? res!.configOptions!
-                          : [],
-                        currentModeId: res?.modes?.currentModeId ?? null,
+                        configOptions,
+                        currentModeId,
                         loadingSession: false,
-                        isRunning: turnActive,
+                        isRunning: tailRunning,
                       }
                     : {},
                 );
-                setActivity(sessionId, { running: turnActive });
+                setActivity(sessionId, { running: tailRunning });
                 for (const it of spillover)
                   applyUpdate(sessionId, it.u, it.meta);
                 settleAttach(sessionId);
@@ -3948,10 +3938,7 @@ export const useAppStore = create<AppState>((set, get) => {
           return;
         }
         const meta = readReplayMeta(result);
-        const res = result as {
-          modes?: { currentModeId?: string };
-          configOptions?: ConfigOption[];
-        } | null;
+        const { configOptions, currentModeId } = readResumeOptions(result);
         set((s) =>
           // The user may have switched sessions mid-replay — this tail
           // metadata belongs to THIS session's view and must not overwrite
@@ -3964,10 +3951,9 @@ export const useAppStore = create<AppState>((set, get) => {
                   typeof meta?.totalMessages === "number"
                     ? meta.totalMessages
                     : null,
-                configOptions: Array.isArray(res?.configOptions)
-                  ? res!.configOptions!
-                  : [],
-                currentModeId: res?.modes?.currentModeId ?? null,
+                configOptions,
+                currentModeId,
+                ...readResumeCommands(result),
                 loadingSession: false,
                 // A turn that survived the reconnect is still running on the
                 // bridge (replayMeta.turnActive): restore the running UI

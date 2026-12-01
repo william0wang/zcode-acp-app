@@ -127,10 +127,54 @@ interface ReplayMeta {
 
 export function readReplayMeta(result: unknown): ReplayMeta | null {
   if (typeof result !== "object" || result === null) return null;
-  const meta = (result as { replayMeta?: unknown }).replayMeta;
+  const r = result as {
+    replayMeta?: unknown;
+    _meta?: { zcode?: { replayMeta?: unknown } };
+  };
+  // V2 `session/resume` nests `replayMeta` under `_meta.zcode.replayMeta`;
+  // `_zcode/session/load_earlier` and V1 `session/load` put it at top level.
+  const meta = r._meta?.zcode?.replayMeta ?? r.replayMeta;
   return typeof meta === "object" && meta !== null
     ? (meta as ReplayMeta)
     : null;
+}
+
+/**
+ * Config options + active mode off a `session/resume` / `session/load` answer:
+ * normalizes V2 `configId` → `id` and derives `currentModeId` from the mode
+ * option when V2 omits the separate V1 `modes` block.
+ */
+export function readResumeOptions(result: unknown): {
+  configOptions: ConfigOption[];
+  currentModeId: string | null;
+} {
+  const res = result as {
+    modes?: { currentModeId?: string };
+    configOptions?: unknown;
+  } | null;
+  const configOptions = configOptionsFromWire(res?.configOptions);
+  const currentModeId =
+    res?.modes?.currentModeId ??
+    configOptions.find((o) => o.id === "mode")?.currentValue ??
+    null;
+  return { configOptions, currentModeId };
+}
+
+/**
+ * The slash menu on an ACP V2 `session/resume` response — the bridge sends it
+ * there and never as an `available_commands_update` notification (V1 did), so
+ * every path that applies the response must take it from there. A partial
+ * state to spread. An absent field (a V1-era bridge) changes nothing: the
+ * notification-driven list stays as it is.
+ */
+export function readResumeCommands(
+  result: unknown,
+): Partial<{ availableCommands: SlashCommand[] }> {
+  const list =
+    typeof result === "object" && result !== null
+      ? (result as { availableCommands?: unknown }).availableCommands
+      : undefined;
+  return Array.isArray(list) ? { availableCommands: list as SlashCommand[] } : {};
 }
 
 // zcode-acp-server version that started marking load_earlier page updates
