@@ -38,7 +38,7 @@ class FakeWebSocket {
   send(data: string): void {
     const frame = JSON.parse(data) as Frame;
     if (frame.method === "initialize") {
-      this.reply(frame.id, { protocolVersion: 1, agentCapabilities: {} });
+      this.reply(frame.id, { protocolVersion: 2, capabilities: {} });
     }
     // session/load is deliberately never answered.
   }

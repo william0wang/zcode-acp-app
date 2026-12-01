@@ -6,6 +6,9 @@ export type AcpConnectionState = "connecting" | "open" | "closed";
 // (zombie sockets after deep sleep / network switch).
 const CONNECT_TIMEOUT_MS = 15_000;
 
+/** This client's version, announced at initialize. */
+const APP_VERSION = "2.0.0";
+
 export interface ServerRequest {
   id: number;
   method: string;
@@ -22,27 +25,45 @@ export interface AcpHandlers {
     respond: (result: unknown) => void,
   ) => void;
   onCancelRequest: (id: number) => void;
-  // Bridge extension `$/zcode/turnState`: a turn started/ended somewhere the
-  // client can't infer (another client's prompt, restored after re-attach).
-  // The END transition carries the turn's usage block + wall time (`turnMs`,
-  // plus `llmMs` — the LLM-only clock, wall time minus the union of
-  // tool-execution windows, ADR-0037 in the bridge; the tps denominator).
-  // Bridge emits them so attach-only clients can paint cache/speed readouts
-  // for turns driven from elsewhere; all optional (absent on old bridges).
+  // Running state, derived from the V2 `state_update` update (ADR-0011; the
+  // update itself still reaches `onUpdate`). `running` covers `running`,
+  // `requires_action` and the bridge's `_zcode_loading`; the idle snapshot
+  // carries the turn's usage block + wall time (`turnMs`, plus `llmMs` —
+  // the LLM-only clock, wall time minus the union of tool-execution windows;
+  // the tps denominator) and its stop reason.
   onTurnState?: (
     sessionId: string,
     running: boolean,
-    turn?: { usage?: unknown; turnMs?: number; llmMs?: number },
+    turn?: {
+      usage?: unknown;
+      turnMs?: number;
+      llmMs?: number;
+      stopReason?: string;
+      loading?: unknown;
+    },
   ) => void;
-  // Bridge extension `$/zcode/workflowListChanged` (bridge 0.57.0): the
+  // A subagent child session's transcript (ADR-0011 R5): the bridge addresses
+  // the child's `session/update` frames to the CHILD id and sends them to the
+  // parent session's holders. `isChildSession` routes such a frame to
+  // `onChildUpdate` alone — never to the parent-facing handlers.
+  isChildSession?: (sessionId: string) => boolean;
+  onChildUpdate?: (sessionId: string, update: SessionUpdate, meta?: unknown) => void;
+  // Bridge extension `_zcode/workflowListChanged` (bridge 0.57.0): the
   // directory watch fired — a workflow was saved/deleted/moved by any means
   // on the connected instance.
   onWorkflowListChanged?: () => void;
-  // Bridge extension `$/zcode/session_closed` (ADR-0006): another client
+  // Bridge extension `_zcode/session_closed` (ADR-0006): another client
   // retired this conversation through the hub (one copy per session alias
   // reaches every attached socket). The receiver retires it locally the
   // same way its own close would — never a resume.
   onSessionClosed?: (sessionId: string) => void;
+  // Bridge extension `_zcode/queue_changed`: upstream's prompt queue view
+  // for the session (items, autoDrain, followupMode, inputRouting,
+  // availability) — the single source for the queued-prompt UI.
+  onQueueChanged?: (sessionId: string, view: Record<string, unknown>) => void;
+  // V2 `prompt_suggestions_update` (ADR-0011 R7): next-input suggestions for
+  // an idle session — plain texts; an empty list withdraws them.
+  onSuggestions?: (sessionId: string, texts: string[]) => void;
 }
 
 interface PendingEntry {
@@ -50,17 +71,63 @@ interface PendingEntry {
   reject: (err: Error) => void;
 }
 
-// initialize result — only the capability probe we consume is typed; the
-// zcode extension rides in agentCapabilities._meta (REMOTE-CLIENTS.md).
+// initialize result (ACP V2): the capability probe we consume is typed; the
+// bridge's extensions ride in capabilities._meta (server ADR-0039).
 export interface AcpInitializeResult {
-  agentCapabilities?: {
-    // `rewind` (session/edit_user_message + session/retry_turn, spec
-    // `.zcode/docs/session-rewind-backend-requirements.md`) follows the
-    // same absence-spelling as `fs`.
-    _meta?: { zcode?: { fs?: boolean; rewind?: boolean } };
+  protocolVersion?: number;
+  info?: { name?: string; version?: string; title?: string };
+  capabilities?: {
+    session?: Record<string, unknown>;
+    _meta?: {
+      zcode?: {
+        fs?: boolean;
+        // `rewind` (_zcode/session/edit_user_message + retry_turn, spec
+        // `.zcode/docs/session-rewind-backend-requirements.md`) follows the
+        // same absence-spelling as `fs`.
+        rewind?: boolean;
+        queue?: boolean;
+        prediction?: boolean;
+        fileRewind?: boolean;
+        changeDetail?: boolean;
+        partialInput?: boolean;
+        childSessions?: boolean;
+      };
+    };
     [key: string]: unknown;
   };
   [key: string]: unknown;
+}
+
+/** A request the agent answered with an error (code and data ride along). */
+export class AcpRequestError extends Error {
+  constructor(
+    message: string,
+    readonly code?: number,
+    readonly data?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = "AcpRequestError";
+  }
+}
+
+/** The bridge is too old for this client (it answered a V1 handshake). */
+export class BridgeTooOldError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "BridgeTooOldError";
+  }
+}
+
+/** A V2 prompt's text blocks joined (`[{type: "text", text}]`). */
+function contentTextOf(prompt: unknown): string {
+  if (!Array.isArray(prompt)) return "";
+  return prompt
+    .map((b) =>
+      b && typeof b === "object" && (b as { type?: unknown }).type === "text"
+        ? String((b as { text?: unknown }).text ?? "")
+        : "",
+    )
+    .join("");
 }
 
 // One AcpConnection owns one WebSocket, bound to one bridge instance for its
@@ -78,9 +145,10 @@ export class AcpConnection {
     private readonly handlers: AcpHandlers,
   ) {}
 
-  // Resolves once the socket is open and `initialize` (protocolVersion MUST be
-  // the number 1) has completed; the result carries agentCapabilities for
-  // feature gating (e.g. zcode fs). Any non-open outcome rejects.
+  // Resolves once the socket is open and the V2 `initialize` has completed; the
+  // result carries the agent capabilities for feature gating. A bridge that
+  // answers anything but protocol 2 is too old for this client (ADR-0011:
+  // V2 only, no fallback) and rejects with BridgeTooOldError.
   connect(): Promise<AcpInitializeResult> {
     return new Promise((resolve, reject) => {
       let settled = false;
@@ -106,16 +174,28 @@ export class AcpConnection {
 
       ws.onopen = () => {
         this.request("initialize", {
-          protocolVersion: 1,
-          // Declared so the bridge routes ExitPlanMode / AskUserQuestion
-          // through the richer elicitation/create form deterministically —
-          // capabilities OR-merge across attached clients, so without this
-          // the dialog style depends on whether another client (e.g. Zed)
-          // happened to declare it first.
-          clientCapabilities: { elicitation: { form: true } },
+          protocolVersion: 2,
+          info: { name: "zcode-acp-app", version: APP_VERSION },
+          capabilities: {
+            // Form elicitation carries ExitPlanMode / AskUserQuestion. URL
+            // elicitation (an MCP server's browser authorization) has no
+            // screen here and is not declared: the bridge sends the form only
+            // to clients that did, and opens the browser on its own machine
+            // when nobody takes it.
+            elicitation: { form: {} },
+            // Next-input suggestions (prompt_suggestions_update) and draft
+            // completion are phone affordances (ADR-0011 amendment).
+            session: { promptSuggestions: {} },
+          },
         }).then(
           (result) => {
-            settle(resolve, result as AcpInitializeResult);
+            const init = result as AcpInitializeResult;
+            if (init.protocolVersion !== 2) {
+              settle(reject, new BridgeTooOldError("bridge does not speak ACP V2"));
+              this.close();
+              return;
+            }
+            settle(resolve, init);
             this.handlers.onState("open");
           },
           (err: Error) => {
@@ -196,7 +276,7 @@ export class AcpConnection {
       method?: string;
       params?: Record<string, unknown>;
       result?: unknown;
-      error?: { message: string };
+      error?: { message?: string; code?: number; data?: unknown };
       _meta?: unknown;
     };
     try {
@@ -219,40 +299,41 @@ export class AcpConnection {
           | { sessionId?: string; update?: SessionUpdate; _meta?: unknown }
           | undefined;
         if (p && typeof p.sessionId === "string" && p.update) {
-          this.handlers.onUpdate(p.sessionId, p.update, msg._meta ?? p._meta);
-        }
-      } else if (msg.method === "$/zcode/turnState") {
-        const p = msg.params as
-          | {
-              sessionId?: string;
-              running?: boolean;
-              usage?: unknown;
-              turnMs?: unknown;
-              llmMs?: unknown;
+          const meta = msg._meta ?? p._meta;
+          if (this.handlers.isChildSession?.(p.sessionId)) {
+            this.handlers.onChildUpdate?.(p.sessionId, p.update, meta);
+            return;
+          }
+            if (p.update.sessionUpdate === "state_update") {
+              this.dispatchState(p.sessionId, p.update);
+            } else if (p.update.sessionUpdate === "prompt_suggestions_update") {
+              const list = Array.isArray(p.update.suggestions) ? p.update.suggestions : [];
+              this.handlers.onSuggestions?.(
+                p.sessionId,
+                list
+                  .map((s) =>
+                    contentTextOf((s as { prompt?: unknown } | null)?.prompt),
+                  )
+                  .filter((s): s is string => s.trim().length > 0),
+              );
             }
-          | undefined;
-        if (
-          p &&
-          typeof p.sessionId === "string" &&
-          typeof p.running === "boolean"
-        ) {
-          const turn =
-            p.usage != null || typeof p.turnMs === "number"
-              ? {
-                  usage: p.usage,
-                  turnMs: typeof p.turnMs === "number" ? p.turnMs : undefined,
-                  llmMs: typeof p.llmMs === "number" ? p.llmMs : undefined,
-                }
-              : undefined;
-          this.handlers.onTurnState?.(p.sessionId, p.running, turn);
+            this.handlers.onUpdate(p.sessionId, p.update, meta);
         }
-      } else if (msg.method === "$/zcode/workflowListChanged") {
+      } else if (msg.method === "_zcode/workflowListChanged") {
         this.handlers.onWorkflowListChanged?.();
-      } else if (msg.method === "$/zcode/session_closed") {
+      } else if (msg.method === "_zcode/session_closed") {
         const sid = (msg.params as { sessionId?: unknown } | undefined)?.sessionId;
         if (typeof sid === "string" && sid) this.handlers.onSessionClosed?.(sid);
+      } else if (msg.method === "_zcode/queue_changed") {
+        const p = msg.params as { sessionId?: unknown } | undefined;
+        if (typeof p?.sessionId === "string") {
+          const { sessionId, ...view } = p as { sessionId: string };
+          this.handlers.onQueueChanged?.(sessionId, view);
+        }
       } else if (msg.method === "$/cancel_request") {
-        const id = (msg.params as { id?: number } | undefined)?.id;
+        // V2 spells the target `requestId` (V1 used `id`).
+        const p = msg.params as { id?: unknown; requestId?: unknown } | undefined;
+        const id = p?.requestId ?? p?.id;
         if (typeof id === "number") this.handlers.onCancelRequest(id);
       }
       return;
@@ -262,10 +343,37 @@ export class AcpConnection {
       const entry = this.pending.get(msg.id);
       if (!entry) return;
       this.pending.delete(msg.id);
-      if (msg.error)
-        entry.reject(new Error(msg.error.message ?? "JSON-RPC error"));
-      else entry.resolve(msg.result);
+      if (msg.error) {
+        const data = (msg.error.data ?? undefined) as Record<string, unknown> | undefined;
+        entry.reject(
+          new AcpRequestError(
+            msg.error.message ?? "JSON-RPC error",
+            typeof msg.error.code === "number" ? msg.error.code : undefined,
+            data && typeof data === "object" ? data : undefined,
+          ),
+        );
+      } else entry.resolve(msg.result);
     }
+  }
+
+  /** A `state_update` snapshot → the store's running-state entry point. */
+  private dispatchState(sessionId: string, update: SessionUpdate): void {
+    const state = typeof update.state === "string" ? update.state : "";
+    const meta = (update._meta as { zcode?: Record<string, unknown> } | undefined)?.zcode;
+    const num = (k: string): number | undefined =>
+      typeof meta?.[k] === "number" ? (meta![k] as number) : undefined;
+    if (state === "idle") {
+      this.handlers.onTurnState?.(sessionId, false, {
+        ...(update.usage != null ? { usage: update.usage } : {}),
+        ...(num("turnMs") !== undefined ? { turnMs: num("turnMs") } : {}),
+        ...(num("llmMs") !== undefined ? { llmMs: num("llmMs") } : {}),
+        ...(typeof update.stopReason === "string" ? { stopReason: update.stopReason } : {}),
+      });
+      return;
+    }
+    this.handlers.onTurnState?.(sessionId, true,
+      state === "_zcode_loading" && update.loading != null ? { loading: update.loading } : undefined,
+    );
   }
 
   private failAllPending(err: Error): void {

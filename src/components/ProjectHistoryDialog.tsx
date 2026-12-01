@@ -50,6 +50,7 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
   const profile = useAppStore((s) => s.profile);
   const resumeProjectSession = useAppStore((s) => s.resumeProjectSession);
   const deleteSession = useAppStore((s) => s.deleteSession);
+  const archiveSession = useAppStore((s) => s.archiveSession);
   const deleteProject = useAppStore((s) => s.deleteProject);
 
   // Project chooser state.
@@ -67,6 +68,9 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
   const [loadingMore, setLoadingMore] = useState(false);
   const [resuming, setResuming] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
+  // The archive filter (V2 archive, ADR-0039 B9): archived conversations stay
+  // in the store and in this listing, out of the default view.
+  const [archivedOnly, setArchivedOnly] = useState(false);
 
   // Project-level delete (server ADR-0031): the chooser row's long-press
   // target + its in-flight guard.
@@ -188,6 +192,19 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
     if (resuming || !selected) return;
     setResuming(sessionId);
     setListError(null);
+    // Opening an archived conversation takes it out of the archive: it is
+    // about to be used again, and an archived conversation stays out of every
+    // list — the user would lose it right after leaving it.
+    const row = rows?.find((r) => r.sessionId === sessionId);
+    if (row?.archived && !(await archiveSession(instanceId, sessionId, false))) {
+      setResuming(null);
+      return;
+    }
+    if (row?.archived) {
+      setRows((prev) =>
+        (prev ?? []).map((r) => (r.sessionId === sessionId ? { ...r, archived: false } : r)),
+      );
+    }
     // The action reports success itself: this sheet can open from the entry
     // screen (route swap unmounts it) OR from the in-session drawer, where
     // nothing unmounts and a route-swap heuristic would misread the result.
@@ -216,6 +233,7 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
     setRows(null);
     setCursor(null);
     setListError(null);
+    setArchivedOnly(false);
   };
 
   // ADR-0031 delete: tombstones the row from every listing. This dialog
@@ -292,22 +310,40 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
     return true;
   });
 
+  const archivedCount = useMemo(
+    () => (rows ?? []).filter((s) => s.archived === true).length,
+    [rows],
+  );
   const items: SessionRowItem[] = useMemo(
     () =>
-      (rows ?? []).map((s) => ({
-        sessionId: s.sessionId,
-        instanceId,
-        title: s.title,
-        // The listing's updatedAt is an ISO string; rows render epoch ms.
-        updatedAt: s.updatedAt
-          ? Date.parse(s.updatedAt) || undefined
-          : undefined,
-        workspace: s.cwd,
-        status: s.running ? "running" : undefined,
-        workflowActive: s.workflowActivity?.active,
-      })),
-    [rows, instanceId],
+      (rows ?? [])
+        .filter((s) => (archivedOnly ? s.archived === true : s.archived !== true))
+        .map((s) => ({
+          sessionId: s.sessionId,
+          instanceId,
+          title: s.title,
+          // The listing's updatedAt is an ISO string; rows render epoch ms.
+          updatedAt: s.updatedAt
+            ? Date.parse(s.updatedAt) || undefined
+            : undefined,
+          workspace: s.cwd,
+          status: s.running ? "running" : undefined,
+          workflowActive: s.workflowActivity?.active,
+          archived: s.archived === true,
+        })),
+    [rows, instanceId, archivedOnly],
   );
+
+  // Archive from a row the sheet owns: the flag is the bridge's (any bridge
+  // can flip it), the row state is ours.
+  const archiveRow = (item: SessionRowItem, archived: boolean) => {
+    void archiveSession(item.instanceId, item.sessionId, archived).then((ok) => {
+      if (!ok) return;
+      setRows((prev) =>
+        (prev ?? []).map((r) => (r.sessionId === item.sessionId ? { ...r, archived } : r)),
+      );
+    });
+  };
 
   const visible = (projects ?? []).filter((p) =>
     p.workspacePath.toLowerCase().includes(filter.trim().toLowerCase()),
@@ -375,14 +411,40 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
                   {listError}
                 </p>
               )}
+              {archivedCount > 0 && (
+                <div className="flex shrink-0 items-center gap-1.5 px-4 pb-1.5">
+                  {(
+                    [
+                      [false, t("historyDialog.filterAll")],
+                      [true, t("historyDialog.filterArchived", { n: archivedCount })],
+                    ] as const
+                  ).map(([on, label]) => (
+                    <button
+                      key={label}
+                      onClick={() => setArchivedOnly(on)}
+                      aria-pressed={archivedOnly === on}
+                      className={`shrink-0 rounded-full px-3 py-1 text-xs font-medium ring-1 ring-inset ${
+                        archivedOnly === on
+                          ? "bg-ink text-canvas ring-ink"
+                          : "bg-raised text-dim ring-hairline hover:bg-hover active:bg-active"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              )}
               <SessionList
                 sessions={items}
                 activeKey={null}
                 connecting={resuming !== null}
                 onSelect={(_instanceId, sessionId) => void resume(sessionId)}
-                emptyHint={t("historyDialog.listEmpty")}
+                emptyHint={t(
+                  archivedOnly ? "historyDialog.archivedEmpty" : "historyDialog.listEmpty",
+                )}
                 readOnly
                 onDelete={(item) => void removeRow(item.sessionId)}
+                onArchive={archiveRow}
                 footer={
                   cursor ? (
                     <button

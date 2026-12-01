@@ -313,6 +313,25 @@ export class HubClient {
   }
 
   /**
+   * Archives or unarchives a conversation (bridge V2 face, ADR-0039 B9): the
+   * flag is the bridge's, so any bridge can set it — pass the instance that
+   * lists the session. An archive also closes the conversation on a bridge
+   * that holds it; an unarchive lets it load again.
+   */
+  async archiveSession(
+    instanceId: string,
+    sessionId: string,
+    archived: boolean,
+  ): Promise<void> {
+    await this.fetch(
+      `/api/instances/${instanceId}/sessions/${encodeURIComponent(sessionId)}/${
+        archived ? "archive" : "unarchive"
+      }`,
+      "POST",
+    );
+  }
+
+  /**
    * Terminates a remote-incubated bridge — instance-level, the "close the
    * session window" counterpart for app-created instances. Editor-origin
    * bridges are refused server-side with 403.

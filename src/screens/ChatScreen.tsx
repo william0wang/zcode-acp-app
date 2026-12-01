@@ -7,8 +7,10 @@ import {
   Circle,
   Menu,
   SlidersHorizontal,
+  TriangleAlert,
 } from "lucide-react";
 import { ChatView } from "../chat/ChatView";
+import { BackgroundBar } from "../chat/BackgroundBar";
 import { Drawer } from "../components/Drawer";
 import { ProjectCreateDialog } from "../components/ProjectCreateDialog";
 import { ProjectHistoryDialog } from "../components/ProjectHistoryDialog";
@@ -17,6 +19,8 @@ import { SessionPanel } from "../components/SessionPanel";
 import { FileBrowser } from "../components/FileBrowser";
 import { PermissionDialog } from "../components/PermissionDialog";
 import { ElicitationDialog } from "../components/ElicitationDialog";
+import { HeldQueueDialog } from "../components/HeldQueueDialog";
+import { SubagentSheet } from "../components/SubagentSheet";
 import { Spinner } from "../components/Spinner";
 import { ConfigScreenHost } from "./ConfigScreenHost";
 import { useBackHandler } from "../lib/backNav";
@@ -24,6 +28,7 @@ import { useTerminalLive } from "../lib/terminalSession";
 import { haptic } from "../lib/haptic";
 import { Popover } from "../ui";
 import { useAppStore, type PlanEntry } from "../store/appStore";
+import type { TurnStats } from "../lib/types";
 
 function baseName(path: string | undefined): string {
   if (!path) return "";
@@ -100,7 +105,7 @@ function ContextStats({
 }: {
   usage: { used: number; size: number };
   cacheHit: number | null;
-  turnStats: { tps: number; outputTokens: number; seconds: number } | null;
+  turnStats: TurnStats | null;
   quotaDock: string | null;
 }) {
   const { t } = useTranslation();
@@ -113,6 +118,20 @@ function ContextStats({
     !isRunning &&
     availableCommands.some((c) => c.name.replace(/^\$/, "") === "compact");
   const row = "flex items-center justify-between gap-4";
+  const section = "text-2xs uppercase tracking-wide text-faint";
+  // The completed work's token detail (V2 idle usage): only the counters the
+  // agent reported are listed.
+  const tokens = turnStats?.tokens;
+  const counters: Array<[string, number | undefined]> = [
+    [t("chat.statsInput"), tokens?.input],
+    [t("chat.statsOutput"), tokens?.output ?? turnStats?.outputTokens],
+    [t("chat.statsThought"), tokens?.thought],
+    [t("chat.statsCacheRead"), tokens?.cacheRead],
+    [t("chat.statsCacheWrite"), tokens?.cacheWrite],
+  ];
+  const tokenRows = counters.filter(
+    (pair): pair is [string, number] => typeof pair[1] === "number",
+  );
   return (
     <Popover
       trigger={
@@ -145,6 +164,17 @@ function ContextStats({
             <span className="tabular-nums">
               {turnStats.tps} tok/s · {turnStats.seconds}s
             </span>
+          </div>
+        )}
+        {tokenRows.length > 0 && (
+          <div className="flex flex-col gap-1 border-t border-hairline pt-1.5">
+            <span className={section}>{t("chat.statsTokens")}</span>
+            {tokenRows.map(([label, n]) => (
+              <div key={label} className={row}>
+                <span className="text-faint">{label}</span>
+                <span className="tabular-nums">{fmtTokens(n)}</span>
+              </div>
+            ))}
           </div>
         )}
         {quotaDock && (
@@ -200,9 +230,43 @@ function ConnectingOverlay() {
             className="rounded-xl bg-raised px-4 py-2.5 text-sm font-medium text-ink ring-1 ring-inset ring-hairline hover:bg-hover active:bg-active"
           >
             {t("common.cancel")}
-          </button>
+        </button>
         </>
       )}
+    </div>
+  );
+}
+
+// This instance's bridge answered a pre-V2 handshake (ADR-0011: the
+// clients are V2-only, the backend ships first). The fix is on the machine,
+// not here — say so, and offer the retry for once it is done.
+function BackendTooOldOverlay() {
+  const { t } = useTranslation();
+  const retryConnection = useAppStore((s) => s.retryConnection);
+  const abortConnection = useAppStore((s) => s.abortConnection);
+  return (
+    <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-canvas/90 px-8 text-center">
+      <TriangleAlert className="size-8 text-warning" />
+      <div className="text-sm font-medium text-ink">{t("chat.backendTooOldTitle")}</div>
+      <div className="max-w-72 text-xs text-dim">{t("chat.backendTooOldBody")}</div>
+      <button
+        onClick={() => {
+          haptic();
+          retryConnection();
+        }}
+        className="rounded-xl bg-raised px-4 py-2.5 text-sm font-medium text-ink ring-1 ring-inset ring-hairline hover:bg-hover active:bg-active"
+      >
+        {t("common.retry")}
+      </button>
+      <button
+        onClick={() => {
+          haptic();
+          abortConnection();
+        }}
+        className="text-xs text-dim underline underline-offset-2"
+      >
+        {t("chat.backendTooOldPick")}
+      </button>
     </div>
   );
 }
@@ -424,6 +488,10 @@ export function ChatScreen() {
         <PlanPanel entries={planEntries} />
       )}
 
+      {/* Background work outlives the foreground turn on V2: keep it in view
+          between the header furniture and the transcript. */}
+      <BackgroundBar />
+
       <div className="min-h-0 flex-1">
         <ChatView />
       </div>
@@ -460,8 +528,11 @@ export function ChatScreen() {
       )}
       <PermissionDialog />
       <ElicitationDialog />
+      <HeldQueueDialog />
+      <SubagentSheet />
 
       {connState === "connecting" && <ConnectingOverlay />}
+      {connState === "unsupported" && <BackendTooOldOverlay />}
     </div>
   );
 }

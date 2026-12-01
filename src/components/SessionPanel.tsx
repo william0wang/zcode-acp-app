@@ -9,9 +9,11 @@ import {
 import { useTerminalLive } from "../lib/terminalSession";
 import { bareModelIdFromConfigValue, currentChoice } from "../lib/modelValue";
 import { useAppStore } from "../store/appStore";
+import { queueAllows } from "../store/serverQueue";
 import { ConfigSheet } from "./ConfigSheet";
 import { PanelShell } from "./SidePanel";
 import { QuotaSection, SectionLabel } from "./QuotaSection";
+import { ConfigToggle } from "./config/ConfigFormSheet";
 
 // Session-scoped right panel shown in chat: the session's tools (terminal,
 // files), config options (model / mode / thought) plus the shared account
@@ -34,6 +36,12 @@ export function SessionPanel({
   const workflowGate = useAppStore((s) => s.configWorkflowGate);
   const loadWorkflowGate = useAppStore((s) => s.loadWorkflowGate);
   const openConfig = useAppStore((s) => s.openConfig);
+  // The prompt queue as upstream keeps it for this session (ADR-0011 R6).
+  const queueView = useAppStore((s) =>
+    s.activeSessionId != null ? s.serverQueues[s.activeSessionId] : undefined,
+  );
+  const queueSetAutoDrain = useAppStore((s) => s.queueSetAutoDrain);
+  const queueSetFollowupMode = useAppStore((s) => s.queueSetFollowupMode);
   const [configOpen, setConfigOpen] = useState<string | null>(null);
 
   // The workflows entry's visibility rides the per-instance gate verdict (the
@@ -127,6 +135,53 @@ export function SessionPanel({
               </button>
             );
           })}
+        </>
+      )}
+
+      {/* The session's prompt queue (ADR-0011 R6) — upstream's own settings,
+          read from the queue view and changed through it: whether a queued
+          follow-up goes out by itself, and how one sent during a turn is
+          delivered. */}
+      {activeSessionId != null && queueView && (
+        <>
+          <SectionLabel title={t("panel.queue")} />
+          <div className="flex items-center gap-3 px-4 py-2.5">
+            <span className="flex-1 text-sm text-dim">{t("panel.queueAutoDrain")}</span>
+            <ConfigToggle
+              checked={queueView.queue.autoDrain}
+              label={t("panel.queueAutoDrain")}
+              onChange={(next) => void queueSetAutoDrain(activeSessionId, next)}
+            />
+          </div>
+          <div className="px-4 py-2.5">
+            <div className="flex items-center gap-3">
+              <span className="flex-1 text-sm text-dim">{t("panel.followupMode")}</span>
+              <div
+                role="radiogroup"
+                aria-label={t("panel.followupMode")}
+                className="flex shrink-0 rounded-full bg-active p-0.5"
+              >
+                {(["queue", "guide"] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    role="radio"
+                    aria-checked={(queueView.followupMode ?? "queue") === mode}
+                    disabled={!queueAllows(queueView, "setFollowupMode")}
+                    onClick={() => void queueSetFollowupMode(activeSessionId, mode)}
+                    className={`rounded-full px-3 py-1 text-xs transition disabled:opacity-40 ${
+                      (queueView.followupMode ?? "queue") === mode
+                        ? "bg-raised text-ink shadow-sm"
+                        : "text-faint active:text-ink"
+                    }`}
+                  >
+                    {t(mode === "queue" ? "panel.followupQueue" : "panel.followupGuide")}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <p className="mt-1 text-xs text-faint">{t("panel.followupHint")}</p>
+          </div>
         </>
       )}
 

@@ -8,6 +8,9 @@ export interface HubSessionInfo {
   // up to ~10s stale. The live WS broadcast (sessionStates) wins when a
   // connection exists; this is the no-connection fallback for the list.
   status?: string;
+  // Archived on the bridge (V2 `session/archive`, or the hub's archive
+  // route): hidden from discovery and from the history list's default view.
+  archived?: boolean;
 }
 
 export interface HubInstance {
@@ -73,6 +76,9 @@ export interface HubHistorySession {
     active: number;
     last?: { status: string; updatedAt?: number; name?: string };
   };
+  // Archived on the bridge (V2 archive, server ADR-0039 B9). Absent on an
+  // older bridge = not archived.
+  archived?: boolean;
   [key: string]: unknown;
 }
 
@@ -151,6 +157,131 @@ export interface ConfigOption {
   options?: { value: string; name: string }[];
 }
 
+// ---- The server prompt queue (ADR-0011 R6; server ADR-0039 B11) ----
+//
+// Upstream owns the prompt queue: the bridge pushes its view on every change
+// (`_zcode/queue_changed`) and forwards edits through `_zcode/queue/*`. While
+// connected it is the only source of what is queued.
+
+// How upstream would place an input sent right now. `choice`: the queue is
+// paused with items in it — the user picks clear-then-send or keep-and-send.
+export type InputRoutingMode = "startNow" | "enqueue" | "guide" | "reject" | "choice";
+
+// One queued input (`queue.items[]`). `kind` is `sendText` for an ordinary
+// prompt, `compact` for a queued /compact (never editable).
+export interface ServerQueueItem {
+  queueItemId: string;
+  kind?: string;
+  text?: string;
+  attachments?: unknown[];
+  // `queued` is at rest; `reserved` / `promoting` are on their way out.
+  dispatch?: { state?: "queued" | "reserved" | "promoting"; reservationId?: string };
+  order?: { admissionSeq?: number; queuePosition?: number };
+  admittedAt?: number;
+  // Another editor (window/device) is rewriting this item in place: it is
+  // frozen, and nothing but the editor may change or send it.
+  editLock?: { editorId: string; clientId: string; inputOrigin?: "desktop" | "mobile" };
+  [key: string]: unknown;
+}
+
+// The actions upstream judges per session (`availability`): each is allowed,
+// or refused with a reason code.
+export type QueueAction =
+  | "fork"
+  | "compact"
+  | "switchModelConfig"
+  | "setFollowupMode"
+  | "queueEdit"
+  | "sendQueuedNow"
+  | "pauseGoal"
+  | "resumeGoal"
+  | "rewindFiles";
+
+export type QueueAvailability = Partial<
+  Record<QueueAction, { allowed: true } | { allowed: false; reasonCode: string }>
+>;
+
+export interface ServerQueueView {
+  queue: {
+    items: ServerQueueItem[];
+    // Off after a stop (`pauseReason`), or by hand: nothing drains until it
+    // is turned back on.
+    autoDrain: boolean;
+    pauseReason?: "stopped" | "manual" | "error";
+  };
+  inputRouting?: { mode?: InputRoutingMode; reasonCode?: string };
+  // How a follow-up sent during a turn is delivered: it joins the queue, or
+  // is guided into the running turn.
+  followupMode?: "queue" | "guide";
+  availability?: QueueAvailability;
+  control?: Record<string, unknown> | null;
+  revision?: number;
+  logEpoch?: string;
+}
+
+// ---- V2 background work (ADR-0011 R5; server ADR-0039 B6) ----
+//
+// A session lists its background work in `state_update.background` and
+// describes each item through its own update kind: a background shell is a
+// terminal, a subagent a child session, a workflow run a tool call.
+
+// One item of a session's `background` list.
+export type BackgroundItem =
+  | { type: "terminal"; terminalId: string }
+  | { type: "subagent"; sessionId: string }
+  | { type: "tool_call"; toolCallId: string };
+
+// A background shell (`terminal_update` / `terminal_output_chunk`).
+export interface TerminalTask {
+  type: "terminal";
+  terminalId: string;
+  title: string;
+  // Decoded output tail: streamed chunks append, a resume replays the tail
+  // the bridge kept (the launching tool card carries only a reference, so
+  // this is the one place the shell's output shows).
+  output: string;
+  status: "running" | "completed" | "failed" | "cancelled";
+  exitCode?: number;
+  cancellable: boolean;
+}
+
+// A subagent (`subagent_update`). `sessionId` is the CHILD session: its
+// transcript arrives as `session/update` frames addressed to that id.
+export interface SubagentTask {
+  type: "subagent";
+  sessionId: string;
+  title: string;
+  // `idle` without a stop reason is a lull between the child's own turns —
+  // it is still live while the session's `background` list names it.
+  state: "running" | "idle";
+  stopReason?: string;
+  error?: string;
+  cancellable: boolean;
+}
+
+// A workflow run (`tool_call_update` carrying cancel capabilities).
+export interface WorkflowTask {
+  type: "tool_call";
+  toolCallId: string;
+  status: string;
+  cancellable: boolean;
+  // The listener's task id — a workflow run's is its run id — when the
+  // bridge named it on the registration (`_meta.zcode.taskId`). The link a
+  // workflow page's Stop needs when no instance owns the row.
+  taskId?: string;
+}
+
+export type BackgroundTask = TerminalTask | SubagentTask | WorkflowTask;
+
+// The background view of one session.
+export interface BackgroundState {
+  // In registration order; finished items linger until dismissed.
+  tasks: BackgroundTask[];
+  // The last `background` list the bridge sent — absent until any work was
+  // ever listed, carried by every snapshot afterwards.
+  listed: BackgroundItem[] | null;
+}
+
 // usage_update session/update payload — the editor's context bar data.
 export interface ContextUsage {
   used: number;
@@ -166,6 +297,15 @@ export interface TurnStats {
   tps: number;
   outputTokens: number;
   seconds: number;
+  // The completed foreground work's token detail (V2 idle `state_update`);
+  // absent counters are left out.
+  tokens?: {
+    input?: number;
+    output?: number;
+    thought?: number;
+    cacheRead?: number;
+    cacheWrite?: number;
+  };
 }
 
 // account/usage_stats (Proposal 0002) — the combined dual-provider quota
@@ -276,14 +416,28 @@ function unwrapText(c: unknown): string | null {
   return null;
 }
 
-function isDiffContent(c: unknown): c is AcpDiffContent {
-  if (typeof c !== "object" || c === null) return false;
-  const d = c as Partial<AcpDiffContent>;
-  return (
-    d.type === "diff" &&
-    typeof d.newText === "string" &&
-    typeof d.path === "string"
-  );
+/**
+ * One diff item in its display form. V1 carried `path`/`oldText`/`newText`
+ * on the item; ACP V2 carries `changes` + a `patch` and the bridge keeps the
+ * exact texts in `_meta.zcode.diff` for its own renderers (server ADR-0039).
+ */
+function diffDisplayForm(c: unknown): AcpDiffContent | null {
+  if (typeof c !== "object" || c === null) return null;
+  const d = c as Partial<AcpDiffContent> & {
+    _meta?: { zcode?: { diff?: { path?: unknown; oldText?: unknown; newText?: unknown } } };
+  };
+  if (d.type !== "diff") return null;
+  const kept = d._meta?.zcode?.diff;
+  const path = typeof kept?.path === "string" ? kept.path : typeof d.path === "string" ? d.path : null;
+  const newText = typeof kept?.newText === "string" ? kept.newText : typeof d.newText === "string" ? d.newText : null;
+  if (!path || newText === null) return null;
+  const oldText =
+    typeof kept?.oldText === "string"
+      ? kept.oldText
+      : typeof d.oldText === "string"
+        ? d.oldText
+        : null;
+  return { type: "diff", path, oldText, newText };
 }
 
 // Chunk content is a SINGLE ContentBlock on the wire; tool_call_update
@@ -300,7 +454,7 @@ export function contentText(content: unknown): string {
 export function contentDiffBlocks(content: unknown): AcpDiffContent[] {
   if (!content) return [];
   const blocks: unknown[] = Array.isArray(content) ? content : [content];
-  return blocks.filter(isDiffContent);
+  return blocks.map(diffDisplayForm).filter((d): d is AcpDiffContent => d !== null);
 }
 
 // `tool_call.rawInput` as display text: a string rides verbatim, anything
@@ -338,6 +492,9 @@ export interface ToolCallPart {
   // text rides `detail` behind the card's expand.
   foldKind?: string;
   diffs?: AcpDiffContent[];
+  // Tool arguments still streaming (V2 `_meta.zcode.partialInput`): the
+  // JSON text received so far; null once the stream ended.
+  partialInput?: string | null;
 }
 
 export type ChatPart =
@@ -345,6 +502,19 @@ export type ChatPart =
   | { type: "thought"; text: string }
   // Prompt attachment echo: `image` holds a display data URL.
   | { type: "image"; image: string }
+  // A divider line in the transcript (V2 `notice`): rendered as a one-line
+  // system-style row.
+  | { type: "notice"; severity: string; text: string }
+  // Context compaction as a lifecycle (V2 `compaction_update`): a spinner row
+  // while it runs, a divider once it ended. The summary exists on the replayed
+  // rows only — the live completion carries none.
+  | {
+      type: "compaction";
+      id: string;
+      status: "in_progress" | "completed" | "failed" | "cancelled";
+      summary?: string;
+      error?: string;
+    }
   | ToolCallPart;
 
 // A compressed prompt attachment ready for the wire (ADR 0007): base64
@@ -373,6 +543,14 @@ export interface ChatMessage {
   // and local optimistic bubbles have none, so it doubles as the
   // "addressable for edit/resend" gate next to `rewindCapable`.
   mid?: string;
+  // Fork cursor announced after this message (V2 `cursor_update`): the id a
+  // `session/fork` may target to branch the conversation from here.
+  cursorId?: string;
+  // The turn's file-change summary (`_zcode_turn_summary`, V2), on the user
+  // message that started the turn. `turnRef` is the handle its detail and
+  // rewind queries address (`_zcode/rewind/*`).
+  fileChanges?: { additions?: number; deletions?: number; files?: number; state?: string };
+  turnRef?: { rowId: number; entityId: string };
 }
 
 // ---- ZCode configuration (bridge 0.47.0, server ADR-0025) ----

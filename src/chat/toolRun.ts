@@ -20,7 +20,8 @@ export interface ToolRunSummary {
   failed: boolean;
 }
 
-const RUNNING_STATUSES = new Set(["pending", "in_progress"]);
+// V2 adds `paused` (a call waiting on something that is not the user).
+const RUNNING_STATUSES = new Set(["pending", "in_progress", "paused"]);
 
 /** A call still pending or in flight (single cards as well as run summaries). */
 export function isRunningStatus(status: string): boolean {

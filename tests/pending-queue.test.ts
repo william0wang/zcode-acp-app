@@ -1,11 +1,15 @@
 // @vitest-environment node
-// The pending queue's disconnected-mode contract: a prompt sent while the
-// socket is down (phone slept mid-session) must park in the persisted queue
-// instead of vanishing — the composer is cleared before sendPrompt runs, so
-// the old early-return lost the draft for good. The post-reconnect attach
-// (loadSession) flushes the queue, and force-send must not eat the queue
-// head while disconnected (runPrompt would silently swallow it).
+// The outbox (ADR-0011 R6): while connected, a prompt goes straight to the
+// server — upstream's own queue lists what is waiting
+// (tests/server-queue.test.ts). The local pendingPrompts hold only what
+// cannot be handed over yet: the socket is down (phone slept mid-session),
+// history is still replaying, or the draft carries images while the server
+// would not start a turn with them (the queued path is text-only). The
+// composer is cleared before sendPrompt runs, so parking — never dropping —
+// is what keeps such a draft.
 import { afterAll, beforeAll, beforeEach, expect, test, vi } from "vitest";
+
+const IMAGE = { mimeType: "image/png", data: "aGk=" };
 
 interface Frame {
   jsonrpc: "2.0";
@@ -15,7 +19,7 @@ interface Frame {
   result?: unknown;
 }
 
-// Minimal WS double: OPEN from birth, answers initialize/session/load,
+// Minimal WS double: OPEN from birth, answers initialize/session/resume,
 // records session/prompt payloads for assertions, HOLDS prompt responses
 // until settleAll() (the fake bridge replies only when told to).
 class FakeWebSocket {
@@ -42,8 +46,8 @@ class FakeWebSocket {
       this.notifications.push(frame.method);
     }
     if (frame.method === "initialize") {
-      this.reply(frame.id, { protocolVersion: 1, agentCapabilities: {} });
-    } else if (frame.method === "session/load") {
+      this.reply(frame.id, { protocolVersion: 2, capabilities: {} });
+    } else if (frame.method === "session/resume") {
       this.reply(frame.id, {});
     } else if (frame.method === "session/prompt") {
       this.promptIds.push(frame.id as number);
@@ -66,20 +70,31 @@ class FakeWebSocket {
     this.failNext = message;
   }
 
-  /** Push a `$/zcode/turnState` notification like the bridge would. */
-  turnState(sessionId: string, running: boolean): void {
-    this.onmessage?.({
-      data: JSON.stringify({
-        jsonrpc: "2.0",
-        method: "$/zcode/turnState",
-        params: { sessionId, running },
-      }),
-    });
-  }
+    /** Push a `state_update` snapshot like the bridge would (ADR-0011). */
+    turnState(sessionId: string, running: boolean): void {
+      this.onmessage?.({
+        data: JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId,
+            update: { sessionUpdate: "state_update", state: running ? "running" : "idle" },
+          },
+        }),
+      });
+    }
 
-  settleAll(): void {
-    for (const id of this.promptIds.splice(0)) this.reply(id, {});
-  }
+    /**
+     * End every held turn the way the bridge does (V2, ADR-0011): answer
+     * `session/prompt` with the inserted message's id, then the idle snapshot
+     * — which is what settles the turn for the sender.
+     */
+    settleAll(): void {
+      for (const id of this.promptIds.splice(0)) {
+        this.reply(id, { messageId: `m_${id}` });
+        this.turnState("sess_1", false);
+      }
+    }
 
   private reply(id: number | undefined, result: unknown): void {
     this.onmessage?.({ data: JSON.stringify({ jsonrpc: "2.0", id, result }) });
@@ -185,15 +200,13 @@ test("a prompt sent while disconnected parks in the queue and flushes after reco
   expect(store.getState().pendingPrompts["sess_1"]).toBeUndefined();
 });
 
-test("editPending returns a queued draft to the composer and keeps queue order", async () => {
+test("editPending returns an outbox draft to the composer and keeps order", async () => {
   const store = await connectedStore();
 
-  store.setState({ isRunning: true });
-  await store.getState().sendPrompt("first", [
-    { mimeType: "image/png", data: "aGk=" },
-  ]);
+  // Offline: both park.
+  store.setState({ connState: "disconnected" });
+  await store.getState().sendPrompt("first", [IMAGE]);
   await store.getState().sendPrompt("second");
-  store.setState({ isRunning: false });
 
   store.getState().editPending(0);
   expect(store.getState().pendingPrompts["sess_1"]?.map((d) => d.text)).toEqual([
@@ -201,62 +214,50 @@ test("editPending returns a queued draft to the composer and keeps queue order",
   ]);
   const prefill = store.getState().composerPrefill;
   expect(prefill?.text).toBe("first");
-  expect(prefill?.images).toEqual([{ mimeType: "image/png", data: "aGk=" }]);
+  expect(prefill?.images).toEqual([IMAGE]);
 });
 
-test("forceSendPending(index) sends THAT bubble, not the queue head", async () => {
+test("forceSendPending(index) sends THAT outbox draft, not the head", async () => {
   const store = await connectedStore();
 
-  // A runs (response held); B and C queue behind it.
-  void store.getState().sendPrompt("A");
-  await vi.waitFor(() => expect(store.getState().isRunning).toBe(true));
-  void store.getState().sendPrompt("B");
-  void store.getState().sendPrompt("C");
+  // The outbox fills while history replays.
+  store.setState({ loadingSession: true });
+  await store.getState().sendPrompt("A");
+  await store.getState().sendPrompt("B");
+  await store.getState().sendPrompt("C");
+  store.setState({ loadingSession: false });
 
-  // Target the THIRD bubble: C moves to the front and the running turn
-  // cancels; A's settle then flushes C out, B stays queued.
+  // Target the THIRD draft: it goes out now, the rest keep their order.
   store.getState().forceSendPending(2);
-  FakeWebSocket.current!.settleAll();
-  await vi.waitFor(() =>
-    expect(FakeWebSocket.current?.prompts).toHaveLength(2),
-  );
-  expect(JSON.stringify(FakeWebSocket.current!.prompts[1])).toContain("C");
-  expect(
-    store.getState().pendingPrompts["sess_1"]?.map((d) => d.text),
-  ).toEqual(["B"]);
+  expect(FakeWebSocket.current!.prompts).toHaveLength(1);
+  expect(JSON.stringify(FakeWebSocket.current!.prompts[0])).toContain("C");
+  expect(store.getState().pendingPrompts["sess_1"]?.map((d) => d.text)).toEqual([
+    "A",
+    "B",
+  ]);
 });
 
-test("forceSendPending under a foreign turn sends the head without waiting for a settle", async () => {
+test("force-send of an image draft under a foreign turn cancels, then sends at once", async () => {
   const store = await connectedStore();
+  const ws = FakeWebSocket.current!;
 
   // A restored/attached turn runs on ANOTHER connection: running flag up,
   // but no prompt of ours is in flight — its settle (the prompt response or
   // a turn-end broadcast) never comes back to this client.
   store.setState({ isRunning: true });
-  void store.getState().sendPrompt("B");
-  void store.getState().sendPrompt("C");
+  await store.getState().sendPrompt("shot", [IMAGE]);
 
-  // Force-send B: the foreign turn cancels AND B goes out immediately —
-  // waiting for a settle-flush that cannot arrive here dead-ended the queue.
+  // Force-send: the foreign turn cancels AND the draft goes out immediately —
+  // waiting for a settle-flush that cannot arrive here dead-ended the outbox.
   store.getState().forceSendPending(0);
-  expect(FakeWebSocket.current?.notifications).toContain("session/cancel");
-  await vi.waitFor(() =>
-    expect(FakeWebSocket.current?.prompts).toHaveLength(1),
-  );
-  expect(JSON.stringify(FakeWebSocket.current!.prompts[0])).toContain("B");
+  expect(ws.notifications).toContain("session/cancel");
+  expect(ws.prompts).toHaveLength(1);
+  expect(JSON.stringify(ws.prompts[0])).toContain("shot");
+  expect(JSON.stringify(ws.prompts[0])).toContain(IMAGE.data);
+  // The draft's own turn is in flight now.
   expect(store.getState().isRunning).toBe(true);
-  expect(
-    store.getState().pendingPrompts["sess_1"]?.map((d) => d.text),
-  ).toEqual(["C"]);
-
-  // B is OURS: its own settle flushes C — the queue drains on signals that
-  // do come back to this connection.
-  FakeWebSocket.current!.settleAll();
-  await vi.waitFor(() =>
-    expect(FakeWebSocket.current?.prompts).toHaveLength(2),
-  );
-  expect(JSON.stringify(FakeWebSocket.current!.prompts[1])).toContain("C");
   expect(store.getState().pendingPrompts["sess_1"]).toBeUndefined();
+  ws.settleAll();
 });
 
 test("a server-rejected prompt requeues the draft instead of dropping it", async () => {
@@ -292,10 +293,11 @@ test("a server-rejected prompt requeues the draft instead of dropping it", async
 test("back-to-back prompts stay separate bubbles even with no assistant turn between", async () => {
   const store = await connectedStore();
 
-  // A goes out; B queues while A's turn is held open by the fake bridge.
+  // A goes out; B waits in the outbox while A's turn is held open by the
+  // fake bridge (an image draft — a text follow-up would be the server's).
   void store.getState().sendPrompt("A");
   await vi.waitFor(() => expect(store.getState().isRunning).toBe(true));
-  void store.getState().sendPrompt("B");
+  await store.getState().sendPrompt("B", [IMAGE]);
   expect(store.getState().pendingPrompts["sess_1"]).toHaveLength(1);
 
   // A settles with ZERO assistant output (response racing the trailing

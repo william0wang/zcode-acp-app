@@ -40,15 +40,15 @@ class FakeWebSocket {
     this.sent.push(frame);
     if (frame.method === "initialize") {
       this.reply(frame.id, {
-        protocolVersion: 1,
-        agentCapabilities: {},
-        agentInfo: { name: "zcode-acp-server", version: "0.44.1" },
+        protocolVersion: 2,
+        capabilities: {},
+        info: { name: "zcode-acp-server", version: "0.44.1" },
       });
-    } else if (frame.method === "session/load") {
+    } else if (frame.method === "session/resume") {
       this.reply(frame.id, {
         replayMeta: { cursor: "c0", hasMore: true, totalMessages: 99 },
       });
-    } else if (frame.method === "session/load_earlier") {
+    } else if (frame.method === "_zcode/session/load_earlier") {
       this.earlier.push(frame.id as number);
     }
   }
@@ -148,7 +148,7 @@ test("live updates during a page request append; only marked page updates prepen
   const applied = store.getState().loadEarlier();
   await vi.waitFor(() =>
     expect(
-      ws.sent.some((f) => f.method === "session/load_earlier"),
+      ws.sent.some((f) => f.method === "_zcode/session/load_earlier"),
     ).toBe(true),
   );
 

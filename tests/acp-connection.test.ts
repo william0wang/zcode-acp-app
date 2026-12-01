@@ -3,7 +3,7 @@
 // sockets never fire WS events), pending-request rejection on close, and the
 // JSON-RPC routing paths (server requests, cancel, update meta).
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { AcpConnection } from "../src/lib/acp";
+import { AcpConnection, BridgeTooOldError } from "../src/lib/acp";
 
 interface Frame {
   jsonrpc: "2.0";
@@ -65,7 +65,7 @@ async function opened() {
   const ws = FakeWebSocket.current!;
   ws.onopen?.();
   const init = ws.sent.find((f) => f.method === "initialize")!;
-  ws.server({ jsonrpc: "2.0", id: init.id!, result: { protocolVersion: 1 } });
+  ws.server({ jsonrpc: "2.0", id: init.id!, result: { protocolVersion: 2 } });
   await promise;
   return { conn, h, ws };
 }
@@ -86,18 +86,45 @@ test("connect resolves once initialize answers, and reports state open", async (
   ws.onopen?.();
   expect(ws.sent).toHaveLength(1);
   expect(ws.sent[0]).toMatchObject({ method: "initialize" });
-  // Plan approval / AskUserQuestion route through elicitation/create only
-  // for clients that declare the form capability — assert we do.
-  expect(
-    (ws.sent[0].params as { clientCapabilities?: unknown }).clientCapabilities,
-  ).toMatchObject({ elicitation: { form: true } });
+  expect(ws.sent[0].params).toMatchObject({
+    protocolVersion: 2,
+    info: { name: "zcode-acp-app" },
+  });
+  // Plan approval / AskUserQuestion route through elicitation/create, which
+  // only reaches clients that declare the form capability — assert we do
+  // (V2 spells them under `capabilities`). The URL form (an MCP server's
+  // browser authorization) has no screen here and is left undeclared.
+  const capabilities = (ws.sent[0].params as { capabilities?: Record<string, unknown> })
+    .capabilities;
+  expect(capabilities).toMatchObject({ elicitation: { form: {} } });
+  expect(capabilities?.elicitation).toEqual({ form: {} });
+  expect(capabilities?._meta).toBeUndefined();
+  expect((ws.sent[0].params as { clientCapabilities?: unknown }).clientCapabilities).toBeUndefined();
+  ws.server({
+    jsonrpc: "2.0",
+    id: ws.sent[0].id!,
+    result: { protocolVersion: 2, capabilities: {} },
+  });
+  await expect(promise).resolves.toMatchObject({ protocolVersion: 2 });
+  expect(h.onState).toHaveBeenCalledWith("open");
+});
+
+test("a bridge answering protocol 1 is too old: BridgeTooOldError, socket closed, no V1 fallback", async () => {
+  const h = makeHandlers();
+  const conn = new AcpConnection("http://hub", "tok", "inst", h);
+  const promise = conn.connect();
+  const ws = FakeWebSocket.current!;
+  ws.onopen?.();
+  // An installed pre-V2 bridge answers any handshake with its V1 result.
   ws.server({
     jsonrpc: "2.0",
     id: ws.sent[0].id!,
     result: { protocolVersion: 1, agentCapabilities: {} },
   });
-  await expect(promise).resolves.toMatchObject({ protocolVersion: 1 });
-  expect(h.onState).toHaveBeenCalledWith("open");
+  await expect(promise).rejects.toBeInstanceOf(BridgeTooOldError);
+  expect(ws.closed).toBe(true);
+  expect(ws.sent.filter((f) => f.method === "initialize")).toHaveLength(1);
+  expect(h.onState).not.toHaveBeenCalledWith("open");
 });
 
 test("connect times out when the socket never opens (zombie)", async () => {
@@ -160,12 +187,12 @@ test("$/zcode/session_closed routes the sid to onSessionClosed; a malformed copy
   (h as Record<string, unknown>).onSessionClosed = onSessionClosed;
   ws.server({
     jsonrpc: "2.0",
-    method: "$/zcode/session_closed",
+    method: "_zcode/session_closed",
     params: { sessionId: "sess_gone" },
   });
   expect(onSessionClosed).toHaveBeenCalledWith("sess_gone");
-  ws.server({ jsonrpc: "2.0", method: "$/zcode/session_closed", params: {} });
-  ws.server({ jsonrpc: "2.0", method: "$/zcode/session_closed", params: { sessionId: "" } });
+  ws.server({ jsonrpc: "2.0", method: "_zcode/session_closed", params: {} });
+  ws.server({ jsonrpc: "2.0", method: "_zcode/session_closed", params: { sessionId: "" } });
   expect(onSessionClosed).toHaveBeenCalledTimes(1);
 });
 
@@ -188,4 +215,37 @@ test("session/update forwards the update and the notification-level _meta", asyn
     expect.objectContaining({ sessionUpdate: "agent_message_chunk" }),
     { zcode: { collapsed: true } },
   );
+});
+
+test("a session/update addressed to a child session routes to onChildUpdate alone (ADR-0011 R5)", async () => {
+  const { h, ws } = await opened();
+  const onChildUpdate = vi.fn();
+  const isChildSession = vi.fn((sid: string) => sid === "child_1");
+  (h as Record<string, unknown>).onChildUpdate = onChildUpdate;
+  (h as Record<string, unknown>).isChildSession = isChildSession;
+  ws.server({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId: "child_1",
+      update: { sessionUpdate: "state_update", state: "idle" },
+    },
+    _meta: { zcode: { replayed: true } },
+  });
+  ws.server({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: { sessionId: "s", update: { sessionUpdate: "state_update", state: "idle" } },
+  });
+  expect(onChildUpdate).toHaveBeenCalledWith(
+    "child_1",
+    expect.objectContaining({ sessionUpdate: "state_update" }),
+    { zcode: { replayed: true } },
+  );
+  // The parent's frame takes the parent's handlers; the child's state never
+  // reads as the parent's turn state.
+  expect(h.onUpdate).toHaveBeenCalledTimes(1);
+  expect(h.onUpdate).toHaveBeenCalledWith("s", expect.objectContaining({ sessionUpdate: "state_update" }), undefined);
+  expect(h.onTurnState).toHaveBeenCalledTimes(1);
+  expect(h.onTurnState).toHaveBeenCalledWith("s", false, expect.anything());
 });

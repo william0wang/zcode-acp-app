@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useReducer, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { Pin, PinOff, Search, Workflow } from "lucide-react";
+import { Archive, ArchiveRestore, Pin, PinOff, Search, Workflow } from "lucide-react";
 import { useAppStore } from "../store/appStore";
 import { fmtRelative } from "../lib/time";
 import { haptic } from "../lib/haptic";
@@ -26,6 +26,9 @@ export interface SessionRowItem {
   // 0.57.0 workflowActivity join) — history rows only; renders the workflow
   // chip. Absent on gate-off/older bridges = no chip.
   workflowActive?: number;
+  // Archived on the bridge (V2 archive, ADR-0039 B9): history rows only —
+  // discovery never lists archived conversations.
+  archived?: boolean;
 }
 
 // Session Activity (CONTEXT.md): awaiting confirmation > running > just
@@ -215,6 +218,7 @@ export function SessionList({
   loading = false,
   readOnly = false,
   onDelete,
+  onArchive,
   footer,
 }: {
   sessions: SessionRowItem[];
@@ -230,6 +234,9 @@ export function SessionList({
   // (ADR-0031 tombstone — the history surface's own row action).
   readOnly?: boolean;
   onDelete?: (item: SessionRowItem) => void;
+  // A caller that owns its rows (the history dialog) handles the archive
+  // itself; otherwise the store action runs against the row's instance.
+  onArchive?: (item: SessionRowItem, archived: boolean) => void;
   // Rendered at the bottom of the scroll area (e.g. a "load more" button).
   footer?: ReactNode;
 }) {
@@ -242,6 +249,7 @@ export function SessionList({
   const [draftTitle, setDraftTitle] = useState("");
   const closeRemoteSession = useAppStore((s) => s.closeRemoteSession);
   const renameSession = useAppStore((s) => s.renameSession);
+  const archiveSession = useAppStore((s) => s.archiveSession);
   const pinnedSessions = useAppStore((s) => s.pinnedSessions);
   const toggleSessionPin = useAppStore((s) => s.toggleSessionPin);
   const unreadBySession = useAppStore((s) => s.unreadBySession);
@@ -395,6 +403,34 @@ export function SessionList({
               </div>
             ) : (
               <div className="flex flex-col gap-2 px-4 pb-4 pt-3">
+                {/* Archive (V2, ADR-0039 B9) is offered in every mode: the
+                    flag is the bridge's and any surface can flip it. An
+                    archive also closes the conversation on the bridge that
+                    holds it; it stays in the project history under "已归档"
+                    until unarchived. */}
+                <button
+                  onClick={() => {
+                    const target = actionTarget;
+                    const archived = !target.archived;
+                    setActionTarget(null);
+                    haptic();
+                    if (onArchive) onArchive(target, archived);
+                    else void archiveSession(target.instanceId, target.sessionId, archived);
+                  }}
+                  className="flex items-center justify-center gap-2 rounded-xl bg-raised px-4 py-3 text-sm font-medium text-ink ring-1 ring-inset ring-hairline hover:bg-hover active:bg-active"
+                >
+                  {actionTarget.archived ? (
+                    <>
+                      <ArchiveRestore className="size-4 text-faint" />
+                      {t("chat.unarchiveSession")}
+                    </>
+                  ) : (
+                    <>
+                      <Archive className="size-4 text-faint" />
+                      {t("chat.archiveSession")}
+                    </>
+                  )}
+                </button>
                 {!readOnly && (
                   <button
                     onClick={() => {

@@ -40,11 +40,11 @@ class FakeWebSocket {
     this.sent.push(frame);
     if (frame.method === "initialize") {
       this.reply(frame.id, {
-        protocolVersion: 1,
-        agentCapabilities: {},
-        agentInfo: { name: "zcode-acp-server", version: "0.44.1" },
+        protocolVersion: 2,
+        capabilities: {},
+        info: { name: "zcode-acp-server", version: "0.44.1" },
       });
-    } else if (frame.method === "session/load") {
+    } else if (frame.method === "session/resume") {
       const result = this.loadHandler?.(frame);
       if (result !== undefined) this.reply(frame.id, result);
       else this.held.push(frame.id);
@@ -61,14 +61,14 @@ class FakeWebSocket {
   }
 
   loads(): Frame[] {
-    return this.sent.filter((f) => f.method === "session/load");
+    return this.sent.filter((f) => f.method === "session/resume");
   }
 
   loadLimit(frame: Frame): unknown {
-    return (
-      (frame.params?._meta as { zcode?: { limit?: unknown } } | undefined)
-        ?.zcode?.limit ?? null
-    );
+    // ACP V2 (ADR-0011): no `replayFrom` is the metadata-only attach; a
+    // tail replay rides the bridge's `_zcode_tail` cursor.
+    const from = (frame.params?.replayFrom ?? null) as { type?: string; limit?: unknown } | null;
+    return from?.type === "_zcode_tail" ? (from.limit ?? null) : 0;
   }
 
   close(): void {
@@ -253,8 +253,11 @@ test("a turn watched live re-enters without a full replay (tail-id reconcile)", 
   const turnState = (running: boolean) =>
     ws.server({
       jsonrpc: "2.0",
-      method: "$/zcode/turnState",
-      params: { sessionId: "sess_1", running },
+      method: "session/update",
+      params: {
+        sessionId: "sess_1",
+        update: { sessionUpdate: "state_update", state: running ? "running" : "idle" },
+      },
     });
   const loads0 = ws.loads().length;
 
@@ -316,8 +319,11 @@ test("a thought-tailed turn reconciles on the raw thought_ id; a local optimisti
   const turnState = (running: boolean) =>
     ws.server({
       jsonrpc: "2.0",
-      method: "$/zcode/turnState",
-      params: { sessionId: "sess_1", running },
+      method: "session/update",
+      params: {
+        sessionId: "sess_1",
+        update: { sessionUpdate: "state_update", state: running ? "running" : "idle" },
+      },
     });
   const chunkAt = (kind: string, mid: string | undefined, text: string) =>
     ws.server({
@@ -363,16 +369,18 @@ test("a thought-tailed turn reconciles on the raw thought_ id; a local optimisti
   expect(has("TH1")).toBe(true); // kept, not dropped for a replay
   expect(ws.loads().length).toBe(loads0 + 1); // and no full replay was sent
 
-  // A turn whose only trace is the optimistic prompt bubble (cancelled or
-  // failed before any backend content) leaves a LOCAL m-counter tail id that
-  // can never match a backend id: the count check decides — equal count
-  // keeps the snapshot, still no replay.
+  // A turn whose reply carries no backend id keeps the LOCAL m-counter id
+  // on its bubble — one that can never match a backend id: the count check
+  // decides — equal count keeps the snapshot, still no replay.
   void store.getState().sendPrompt("PROMPT");
   await flush();
   expect(has("PROMPT")).toBe(true);
   const promptFrame = [...ws.sent].reverse().find((f) => f.method === "session/prompt");
   expect(promptFrame?.id).toBeDefined();
+  // V2 (ADR-0011): the request answers at insertion; the idle snapshot ends
+  // the turn.
   ws.server({ jsonrpc: "2.0", id: promptFrame!.id, result: { stopReason: "end_turn" } });
+  turnState(false);
   await flush();
   expect(store.getState().isRunning).toBe(false);
 

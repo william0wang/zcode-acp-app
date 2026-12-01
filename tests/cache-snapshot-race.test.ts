@@ -43,11 +43,11 @@ class FakeWebSocket {
     this.sent.push(frame);
     if (frame.method === "initialize") {
       this.reply(frame.id, {
-        protocolVersion: 1,
-        agentCapabilities: {},
-        agentInfo: { name: "zcode-acp-server", version: "0.44.1" },
+        protocolVersion: 2,
+        capabilities: {},
+        info: { name: "zcode-acp-server", version: "0.44.1" },
       });
-    } else if (frame.method === "session/load") {
+    } else if (frame.method === "session/resume") {
       this.held.push(frame.id);
     }
   }
@@ -62,14 +62,14 @@ class FakeWebSocket {
   }
 
   loads(): Frame[] {
-    return this.sent.filter((f) => f.method === "session/load");
+    return this.sent.filter((f) => f.method === "session/resume");
   }
 
   loadLimit(frame: Frame): unknown {
-    return (
-      (frame.params?._meta as { zcode?: { limit?: unknown } } | undefined)
-        ?.zcode?.limit ?? null
-    );
+    // ACP V2 (ADR-0011): no `replayFrom` is the metadata-only attach; a
+    // tail replay rides the bridge's `_zcode_tail` cursor.
+    const from = (frame.params?.replayFrom ?? null) as { type?: string; limit?: unknown } | null;
+    return from?.type === "_zcode_tail" ? (from.limit ?? null) : 0;
   }
 
   close(): void {

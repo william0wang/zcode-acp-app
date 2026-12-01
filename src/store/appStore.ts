@@ -1,5 +1,9 @@
 import { create } from "zustand";
-import { AcpConnection } from "../lib/acp";
+import {
+  AcpConnection,
+  AcpRequestError,
+  BridgeTooOldError,
+} from "../lib/acp";
 import { HubApiError, HubClient } from "../lib/hub";
 import { describeHubError, notConnectedMessage } from "../lib/errors";
 import { closeTerminal as dropTerminalLink } from "../lib/terminalSession";
@@ -25,10 +29,27 @@ import {
   type ConfigSlice,
 } from "./configSlice";
 import {
+  applyBackgroundUpdate,
+  BACKGROUND_KINDS,
+  EMPTY_BACKGROUND,
+  taskItemId,
+} from "./background";
+import {
+  isQueueItemAtRest,
+  isQueueItemEditable,
+  parseQueueView,
+  queueAllows,
+  queueBusyKey,
+  reorderTarget,
+  routingOf,
+  sameQueueView,
+} from "./serverQueue";
+import {
   applyOne,
   appendTextPart,
   bridgeSupportsPageMarker,
   type CapturedUpdate,
+  configOptionsFromWire,
   EARLIER_PAGE_LIMIT,
   findToolCallPart,
   foldCapturedUpdates,
@@ -49,6 +70,8 @@ import {
 import {
   type AccountUsageStats,
   type AttachmentDraft,
+  type BackgroundState,
+  type BackgroundTask,
   type ChatMessage,
   type ChatPart,
   type ConfigOption,
@@ -65,6 +88,7 @@ import {
   type OcWindowEntry,
   type OllamaUsageStats,
   type PromptDraft,
+  type ServerQueueView,
   type QuotaItem,
   type SavedServer,
   type SessionIntent,
@@ -75,11 +99,23 @@ import {
   type WorkflowHubGroup,
   type WorkflowRunRow,
   type WorkflowScope,
+  type WorkflowTask,
   type AmendRunSettingsResponse,
   type WorkflowStartResponse,
 } from "../lib/types";
 
-export type ConnState = "idle" | "connecting" | "open" | "reconnecting";
+/**
+ * `unsupported`: this instance's bridge answered a pre-V2 handshake
+ * (ADR-0011: the clients are V2-only). The backend ships first — old and new
+ * clients alike — so a client newer than its bridge asks for the update
+ * instead of retrying: no reconnect loop runs, the prompt owns recovery.
+ */
+export type ConnState =
+  | "idle"
+  | "connecting"
+  | "open"
+  | "reconnecting"
+  | "unsupported";
 
 export type { PlanEntry } from "./replay";
 export type { ConfigSection } from "./configSlice";
@@ -203,6 +239,106 @@ export interface PendingPermission {
   context?: ApprovalContext;
 }
 
+// One file of a turn's change detail (upstream `v4/conversation/fileChanges`).
+export interface ChangeFile {
+  path: string;
+  additions: number;
+  deletions: number;
+  writeCount: number;
+  toolNames: string[];
+  // Diff hunks (`lines` carry their own " " / "-" / "+" prefix).
+  patches: { lines: string[] }[];
+}
+
+// What restoring a turn's files would do (upstream `fileRewindPreview`):
+// what can be undone, what cannot (and why), and what was never tracked.
+export interface RewindPreview {
+  canApply: boolean;
+  safeFiles: { path: string; action: "restore" | "delete"; operationCount: number }[];
+  unsafeFiles: { path: string; reason: string; message?: string }[];
+  ignoredFiles: { path: string; operationCount: number }[];
+}
+
+export interface ChangeDetail {
+  sessionId: string;
+  turnRef: { rowId: number; entityId: string };
+  status: "loading" | "ready" | "error";
+  summary?: { files: number; additions: number; deletions: number; state?: string };
+  files: ChangeFile[];
+  // Absent until asked for; null once a preview attempt failed.
+  preview?: RewindPreview | null;
+  previewLoading?: boolean;
+  applying?: boolean;
+  error?: string;
+}
+
+const wireNum = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+const wireStr = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
+const wireStrings = (v: unknown): string[] =>
+  Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+const wireRows = (v: unknown): Array<Record<string, unknown>> =>
+  Array.isArray(v) ? (v.filter((x) => x && typeof x === "object") as Array<Record<string, unknown>>) : [];
+
+/** A `_zcode/rewind/file_changes` answer as the sheet reads it. Exported for tests. */
+export function parseChangeDetail(raw: unknown): {
+  summary: NonNullable<ChangeDetail["summary"]>;
+  files: ChangeFile[];
+} {
+  const r = (raw ?? {}) as Record<string, unknown>;
+  return {
+    summary: {
+      files: wireNum(r.files),
+      additions: wireNum(r.additions),
+      deletions: wireNum(r.deletions),
+      ...(wireStr(r.state) ? { state: wireStr(r.state) } : {}),
+    },
+    files: wireRows(r.items)
+      .map(
+        (i): ChangeFile => ({
+          path: wireStr(i.path) ?? "",
+          additions: wireNum(i.additions),
+          deletions: wireNum(i.deletions),
+          writeCount: wireNum(i.writeCount),
+          toolNames: wireStrings(i.toolNames),
+          patches: wireRows(i.patches).map((h) => ({ lines: wireStrings(h.lines) })),
+        }),
+      )
+      .filter((f) => f.path.length > 0),
+  };
+}
+
+/** A `_zcode/rewind/preview` answer: what a restore can, cannot, and ignores. Exported for tests. */
+export function parseRewindPreview(raw: unknown): RewindPreview | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const named = <T extends { path: string }>(rows: T[]): T[] =>
+    rows.filter((f) => f.path.length > 0);
+  return {
+    canApply: r.canApply === true,
+    safeFiles: named(
+      wireRows(r.safeFiles).map((f) => ({
+        path: wireStr(f.path) ?? "",
+        action: f.action === "delete" ? ("delete" as const) : ("restore" as const),
+        operationCount: wireNum(f.operationCount),
+      })),
+    ),
+    unsafeFiles: named(
+      wireRows(r.unsafeFiles).map((f) => ({
+        path: wireStr(f.path) ?? "",
+        reason: wireStr(f.reason) ?? "",
+        operationCount: wireNum(f.operationCount),
+        ...(wireStr(f.message) ? { message: wireStr(f.message) } : {}),
+      })),
+    ),
+    ignoredFiles: named(
+      wireRows(r.ignoredFiles).map((f) => ({
+        path: wireStr(f.path) ?? "",
+        operationCount: wireNum(f.operationCount),
+      })),
+    ),
+  };
+}
+
 // The question text for an AskUserQuestion permission popup whose tool_call
 // part never arrived: the bridge's request_permission fallback carries the
 // zcode `questions` array in rawInput, and the popup's toolCallId suffix
@@ -224,22 +360,30 @@ function askQuestionFromWire(
   return texts[idx];
 }
 
+// The tool call a V2 permission request is about. The request is
+// self-contained: `subject.toolCall` is the call even when no `tool_call_update`
+// reached this transcript yet. Null for any other subject.
+export function permissionToolCall(
+  params: Record<string, unknown>,
+): Record<string, unknown> | null {
+  const subject = params.subject;
+  if (!subject || typeof subject !== "object") return null;
+  const s = subject as { type?: unknown; toolCall?: unknown };
+  if (s.type !== "tool_call" || !s.toolCall || typeof s.toolCall !== "object") return null;
+  return s.toolCall as Record<string, unknown>;
+}
+
 // Pure approval-card context resolution (ADR 0003), exported for tests.
-// The request params alone carry almost nothing readable; the interesting
-// text rides either on the matched tool_call part or — for the bridge's
-// AskUserQuestion fallback — on the wire itself (`title` = the prompt text,
-// `rawInput.questions` = the question set).
+// The matched tool_call part is the richer source (raw tool name, kind); a
+// transcript without that card still has the request's own `subject.toolCall`
+// (`title`, `content`, `rawInput`) — and for the bridge's AskUserQuestion
+// fallback `rawInput.questions` is the question set.
 export function resolveApprovalContext(
   params: Record<string, unknown>,
   messages: ChatMessage[],
 ): ApprovalContext | undefined {
-  const tc = (params.toolCall ?? null) as {
-    toolCallId?: unknown;
-    title?: unknown;
-    content?: unknown;
-    rawInput?: unknown;
-  } | null;
-  if (!tc || typeof tc !== "object") return undefined;
+  const tc = permissionToolCall(params);
+  if (!tc) return undefined;
   const toolCallId =
     typeof tc.toolCallId === "string" && tc.toolCallId
       ? tc.toolCallId
@@ -367,6 +511,40 @@ export interface AppState extends ConfigSlice {
   // Keyed by sessionId and persisted — drafts survive session switches and
   // app restarts.
   pendingPrompts: Record<string, PromptDraft[]>;
+  // The server queue view per session (`_zcode/queue_changed`, V2): items,
+  // autoDrain, followupMode, inputRouting, availability — upstream's own
+  // state, the single source for the queued-prompt list while connected.
+  serverQueues: Record<string, ServerQueueView>;
+  // Queue keys with a command in flight (an item id, or a session-level key).
+  queueBusy: Record<string, true>;
+  // The composer is rewriting this queued item in place (upstream's composer
+  // edit mode): the item is frozen in the queue until the edit is submitted
+  // or cancelled. `locking` = the freeze is still being asked for;
+  // `lockSeen` = the pushed view has confirmed our lock on it.
+  queueEditing: {
+    sessionId: string;
+    queueItemId: string;
+    phase: "locking" | "editing" | "saving";
+    lockSeen: boolean;
+  } | null;
+  // A prompt that met upstream's held state (paused, non-empty queue): the
+  // user picks clear-and-send or keep-and-send before it is resubmitted. The
+  // item ids are what the choice was asked against — upstream refuses a
+  // choice made against a queue that has since changed.
+  heldChoice: {
+    sessionId: string;
+    draft: PromptDraft;
+    queueItemIds: string[];
+  } | null;
+  // Next-input suggestions for a session (V2 `prompt_suggestions_update`,
+  // ADR-0011 R7): offered while it is idle and the composer is empty.
+  suggestions: { sessionId: string; texts: string[] } | null;
+  // The draft completion on offer (V2 `_zcode/input_prediction`): `text`
+  // continues `draft`, and is shown only while the composer still holds
+  // exactly that draft.
+  prediction: { sessionId: string; draft: string; text: string } | null;
+  // The change-detail sheet over one finished turn (V2 `_zcode/rewind/*`).
+  changeDetail: ChangeDetail | null;
   // Pending permission/elicitation requests, keyed by the sessionId they
   // belong to (bridge 0.17.0 semantics: a request is only ever answered in
   // the session that raised it — dialogs render per-session, and a request
@@ -415,6 +593,16 @@ export interface AppState extends ConfigSlice {
   usageStatsAt: number | null;
   // Per-session running/permission state from bridge-wide broadcasts.
   sessionStates: Record<string, SessionActivity>;
+  // Background work per session (V2 `state_update.background` and the
+  // terminal / subagent / tool-call updates behind it, ADR-0011 R5): shells,
+  // subagents and workflow runs, with their stop controls. Belongs to the
+  // connection that reported it — a new socket replays what is still live.
+  background: Record<string, BackgroundState>;
+  // Read-only transcripts of subagent child sessions, keyed by the child id
+  // (their `session/update` frames are addressed to it).
+  childTranscripts: Record<string, ChatMessage[]>;
+  // The child session whose transcript the drill-down sheet shows.
+  subagentSheet: string | null;
   // Last quota fetch failed — keep the section header + Refresh visible so a
   // long-lived connection can still retry (REMOTE-CLIENTS: hide data, retry later).
   quotaUnavailable: boolean;
@@ -639,16 +827,78 @@ export interface AppState extends ConfigSlice {
   ) => Promise<{ firstLine: number; text: string } | null>;
   fsFileUrl: (path: string) => string | null;
   sendPrompt: (text: string, images?: AttachmentDraft[]) => Promise<void>;
-  runPrompt: (draft: PromptDraft) => Promise<void>;
-  // Interrupts the running turn so a queued follow-up goes out immediately.
-  // With an index, the targeted draft moves to the front first — that
-  // bubble's button sends THAT message, not the queue head.
+  // `requestedDelivery: "startNow"` preempts the running turn (upstream's
+  // send-now); a held queue takes the disposition the user chose.
+  runPrompt: (
+    draft: PromptDraft,
+    opts?: {
+      requestedDelivery?: "startNow";
+      heldQueueDisposition?: "clearQueueAndSend" | "keepQueueAndSend";
+      heldQueueItemIds?: string[];
+    },
+  ) => Promise<void>;
+  // Send-now for whatever is waiting: an outbox draft (with an index, that
+  // one — text preempts on the server, images wait for the cancel to settle),
+  // or, with an empty outbox, the server queue's first item.
   forceSendPending: (index?: number) => void;
+  // The held-queue choice (V2 follow-up delivery): resend the draft with the
+  // disposition, or drop the draft.
+  answerHeldChoice: (
+    disposition: "clearQueueAndSend" | "keepQueueAndSend" | "cancel",
+  ) => Promise<void>;
   discardPending: (index: number) => void;
   // Returns a queued draft to the composer for editing: it leaves the queue
   // and re-enters the input as a prefill (text + staged images).
   editPending: (index: number) => void;
+  // ---- the server prompt queue (ADR-0011 R6) ----
+  //
+  // Every command answers with the queue's current view, which replaces the
+  // stored one; a rejection re-reads the view (another client may have moved
+  // the queue) and names its reason.
+  refreshServerQueue: (sessionId: string) => Promise<void>;
+  // Promote one item: upstream aborts the running turn and starts it.
+  queueSendNow: (sessionId: string, queueItemId: string) => Promise<void>;
+  queueReorder: (sessionId: string, queueItemId: string, direction: -1 | 1) => Promise<void>;
+  queueDelete: (sessionId: string, queueItemId: string) => Promise<void>;
+  queueSetAutoDrain: (sessionId: string, autoDrain: boolean) => Promise<void>;
+  queueSetFollowupMode: (sessionId: string, mode: "queue" | "guide") => Promise<void>;
+  // Freeze a queued item and load it into the composer for an in-place
+  // rewrite. A composer send while it is on goes to `_zcode/queue/edit`.
+  startQueueEdit: (sessionId: string, queueItemId: string) => Promise<void>;
+  cancelQueueEdit: () => void;
+  // Release the freeze another editor left on an item.
+  queueReleaseEdit: (sessionId: string, queueItemId: string) => Promise<void>;
+  // Input prediction (ADR-0011 R7). `requestPrediction` asks — after a
+  // typing pause — for a continuation of `draft`; only the newest request's
+  // answer counts, only a "show" decision is shown, and any failure is
+  // silence. `clearPrediction` drops what is on offer (and voids the request
+  // in flight).
+  requestPrediction: (draft: string) => void;
+  clearPrediction: () => void;
+  // The change-detail sheet over one finished turn, then its file rewind:
+  // preview the restore, apply it (the replacement turn streams in).
+  openChangeDetail: (sessionId: string, turnRef: { rowId: number; entityId: string }) => void;
+  closeChangeDetail: () => void;
+  previewFileRewind: () => Promise<void>;
+  applyFileRewind: () => Promise<void>;
+  // Branch the conversation right after one of its user messages (V2
+  // `session/fork` at the cursor the bridge announced) and switch to the new
+  // session.
+  forkFrom: (sessionId: string, cursorId: string) => Promise<boolean>;
+  // Sets or clears a conversation's archive flag through the hub (the flag
+  // is the bridge's, keyed by session id — any bridge can flip it). An
+  // archive also closes the conversation; callers own their rows.
+  archiveSession: (instanceId: string, sessionId: string, archived: boolean) => Promise<boolean>;
   cancelTurn: () => void;
+  // Stop one background item of the active session (ADR-0011 R5): a shell
+  // through `terminal/cancel`, a workflow run through `tool_call/cancel`, a
+  // subagent through its own `session/cancel`. The request only hands the
+  // stop over — the item's final update confirms it.
+  cancelBackground: (task: BackgroundTask) => Promise<void>;
+  // Remove a finished item from the task bar.
+  dismissBackground: (task: BackgroundTask) => void;
+  // Drill-down into a subagent's transcript (null closes).
+  openSubagent: (sessionId: string | null) => void;
   // Rewind extensions (gated on `rewindCapable`): edit the latest user
   // message in place / retry the latest turn (messageId omitted). The ack
   // means history rewrote server-side — both actions reload the session
@@ -659,6 +909,9 @@ export interface AppState extends ConfigSlice {
   // WITHOUT the reconnect loop — the user chose to stop, so no silent
   // retry. Clears the route back to the picker.
   abortConnection: () => void;
+  // The "update the backend" prompt's retry: handshakes again with the same
+  // instance once its bridge was updated.
+  retryConnection: () => void;
   answerPermission: (requestId: number, optionId: string) => void;
   // Resolves a pending elicitation form: content answers it (accept), null
   // declines. Same first-response-wins race as permissions.
@@ -717,10 +970,11 @@ export interface AppState extends ConfigSlice {
     /** Owning instance for a run opened from another instance's group. */
     instanceId?: string;
   }) => Promise<AmendRunSettingsResponse | null>;
-  // Stop a flying run (`session/cancelBackgroundTask`, taskId ≡ runId — the
-  // same identity equation as resume/amend). With `instanceId` it rides the
-  // hub route and reaches ANY instance's run; the ACP fallback below only
-  // reaches the instance the socket is bound to.
+  // Stop a flying run (taskId ≡ runId — the same identity equation as
+  // resume/amend). With `instanceId` it rides the hub route and reaches ANY
+  // instance's run; without one it stops the run this connection already
+  // listed as background work (`tool_call/cancel`, matched by the task id the
+  // bridge names on the registration).
   stopWorkflowRun: (
     runId: string,
     sessionId: string,
@@ -760,6 +1014,10 @@ let loadSeq = 0;
 // only known once the batch is complete. Released with the request, on
 // success and failure alike.
 let replaySink: { sessionId: string; items: CapturedUpdate[] } | null = null;
+// Child session id → parent session id, for the subagents this connection
+// announced (`subagent_update`): updates addressed to a child route to its
+// transcript, never to the parent's. Cleared with the connection's state.
+const childParent = new Map<string, string>();
 // A captured replay that never answers must not hold the session's live
 // stream hostage: past this the capture is abandoned like a failed load.
 const REPLAY_CAPTURE_TIMEOUT_MS = 30_000;
@@ -944,6 +1202,53 @@ function activeProfile(
   return s ? { hubUrl: s.hubUrl, token: s.token } : null;
 }
 
+// Background work belongs to the connection that reported it: a new socket
+// replays whatever is still live. Returns the patch and drops the child →
+// parent index with it.
+function backgroundResetPatch(): Partial<AppState> {
+  childParent.clear();
+  return { background: {}, childTranscripts: {}, subagentSheet: null };
+}
+
+// The server queue view belongs to the connection that reported it too: a
+// new socket is pushed the current one. A queue edit in progress survives a
+// reconnect (the composer still holds the rewrite and the lock is ours) but
+// not a connection-level teardown — the lock it left is released once the
+// next view shows it.
+function queueViewResetPatch(): Partial<AppState> {
+  // Suggestions and draft completions belong to the socket that reported them
+  // as much as the queue view does.
+  return { serverQueues: {}, queueBusy: {}, suggestions: null, prediction: null };
+}
+
+function queueResetPatch(): Partial<AppState> {
+  return { ...queueViewResetPatch(), queueEditing: null };
+}
+
+// Input prediction timing (ADR-0011 R7): a typing pause of roughly 600–800ms
+// is upstream's own trigger; 25s is its recommended client cap.
+const PREDICTION_PAUSE_MS = 650;
+const PREDICTION_TIMEOUT_MS = 25_000;
+
+// This editor's identity for the queue edit lock. Upstream keys the lock to
+// one editor per window and keeps it across reloads, so a reload can
+// recognise — and release — the lock it left behind.
+function loadQueueEditorId(): string {
+  const fresh = () => `ed-${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
+  try {
+    const key = "zcode-queue-editor-id";
+    const have = sessionStorage.getItem(key);
+    if (have) return have;
+    const id = fresh();
+    sessionStorage.setItem(key, id);
+    return id;
+  } catch {
+    return fresh();
+  }
+}
+let queueEditorId: string | null = null;
+const queueEditorIdOf = (): string => (queueEditorId ??= loadQueueEditorId());
+
 // Session/connection-scoped reset shared by disconnect, server switch and
 // active-server delete. Quota data clears too — it belongs to the hub being
 // left, not to the instance connection.
@@ -954,6 +1259,11 @@ function connectionResetPatch(): Partial<AppState> {
     activeSessionId: null,
     messages: [],
     pendingPrompts: {},
+    ...queueResetPatch(),
+    heldChoice: null,
+    suggestions: null,
+    prediction: null,
+    changeDetail: null,
     planEntries: null,
     permissions: {},
     elicitations: {},
@@ -972,6 +1282,7 @@ function connectionResetPatch(): Partial<AppState> {
     quotaDock: null,
     usageStatsAt: null,
     sessionStates: {},
+    ...backgroundResetPatch(),
     quotaUnavailable: false,
     fsCapable: false,
     pageMarkerCapable: false,
@@ -1046,6 +1357,12 @@ export const useAppStore = create<AppState>((set, get) => {
   // double-flush (it only handles restored/foreign turns).
   let localPromptActive = false;
 
+  // Sessions whose attach is in flight (the bridge's `_zcode_loading`
+  // snapshot): the idle snapshot that closes the attach is not a turn end.
+  // Cleared by the first real running snapshot, so a resume INTO a running
+  // turn still reads as finished when that turn ends.
+  const attachLoading = new Set<string>();
+
   // Fold a turn's usage block (prompt response, or the turn-end broadcast a
   // NEW bridge attaches for attach-only clients) into the title-bar readouts.
   // Turns without cache numbers keep the previous rate; tps needs output
@@ -1061,17 +1378,37 @@ export const useAppStore = create<AppState>((set, get) => {
     llmMs?: number,
   ): void {
     const hit = cacheHitRate(usage);
-    const v = usage as { outputTokens?: unknown } | null;
+    const v = usage as {
+      outputTokens?: unknown;
+      inputTokens?: unknown;
+      thoughtTokens?: unknown;
+      cachedReadTokens?: unknown;
+      cachedWriteTokens?: unknown;
+    } | null;
     const outTok = typeof v?.outputTokens === "number" ? v.outputTokens : 0;
     const llmSecs = llmMs != null && llmMs > 0 ? llmMs / 1000 : null;
     const denom = llmSecs ?? (seconds != null && seconds > 0 ? seconds : null);
     const patch: Partial<AppState> = {};
     if (hit !== null) patch.cacheHit = hit;
     if (outTok > 0 && denom != null) {
+      // The idle snapshot's V2 usage block: the completed work's token
+      // detail (counters it does not report are left out).
+      const count = (x: unknown) => (typeof x === "number" && x > 0 ? x : undefined);
+      const tokens = {
+        ...(count(v?.inputTokens) !== undefined ? { input: count(v!.inputTokens) } : {}),
+        ...(count(v?.thoughtTokens) !== undefined ? { thought: count(v!.thoughtTokens) } : {}),
+        ...(count(v?.cachedReadTokens) !== undefined
+          ? { cacheRead: count(v!.cachedReadTokens) }
+          : {}),
+        ...(count(v?.cachedWriteTokens) !== undefined
+          ? { cacheWrite: count(v!.cachedWriteTokens) }
+          : {}),
+      };
       patch.turnStats = {
         tps: Math.round(outTok / denom),
         outputTokens: outTok,
         seconds: Math.round((seconds ?? 0) * 10) / 10,
+        ...(Object.keys(tokens).length > 0 ? { tokens } : {}),
       };
     }
     if (Object.keys(patch).length === 0) return;
@@ -1092,6 +1429,10 @@ export const useAppStore = create<AppState>((set, get) => {
     if (s.loadingSession || s.isRunning) return;
     const next = s.pendingPrompts[s.activeSessionId]?.[0];
     if (next == null) return;
+    // An image draft only goes out on a path that starts a turn at once (see
+    // sendPrompt); the drafts behind it keep their turn.
+    if (next.images.length > 0 && routingOf(s.serverQueues[s.activeSessionId]) !== "startNow")
+      return;
     setQueue(s.activeSessionId, s.pendingPrompts[s.activeSessionId].slice(1));
     void get().runPrompt(next);
   }
@@ -1106,6 +1447,289 @@ export const useAppStore = create<AppState>((set, get) => {
       savePending(map);
       return { pendingPrompts: map };
     });
+  }
+
+  // An attach landed: re-read the server queue (it moved while the session
+  // was away or the socket was down — a topic subscribed earlier pushes
+  // nothing on its own) and hand the outbox over.
+  function settleAttach(sessionId: string): void {
+    set({ suggestions: null, prediction: null });
+    void get().refreshServerQueue(sessionId);
+    refreshTurnSummaries(sessionId);
+    flushPending();
+  }
+
+  // A turn's file-change summary reaches the holders of the moment only (a
+  // live `_zcode_turn_summary`); an attach reads back the ones that finished
+  // while this client was away, onto the transcript that just landed.
+  function refreshTurnSummaries(sessionId: string): void {
+    const conn = acp;
+    if (!conn || sessionId !== get().activeSessionId) return;
+    void conn
+      .request("_zcode/turn_summaries", { sessionId })
+      .then((result) => {
+        if (acp !== conn || get().activeSessionId !== sessionId) return;
+        const summaries = (result as { summaries?: unknown } | null)?.summaries;
+        if (!Array.isArray(summaries)) return;
+        set((s) => {
+          let messages = s.messages;
+          for (const summary of summaries) {
+            const r = applyOne(messages, {
+              sessionUpdate: "_zcode_turn_summary",
+              ...(summary as Record<string, unknown>),
+            });
+            if (r?.messages) messages = r.messages;
+          }
+          return messages === s.messages ? {} : { messages };
+        });
+        if (summaries.length > 0) cacheActiveSnapshot();
+      })
+      .catch(() => undefined);
+  }
+
+  // ---- input prediction (ADR-0011 R7) ----
+  //
+  // Upstream's phone remote control (docs/web-remote-control/
+  // mobile-input-prediction.md): a typing pause asks for a continuation of
+  // the draft; only the newest answer counts, only a confident one is shown,
+  // and anything that goes wrong is simply no hint — a prediction is a
+  // suggestion, never an error. Every request costs a model call, so the
+  // pause is what keeps the cost down.
+
+  let predictionSeq = 0;
+  let predictionTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearPrediction(): void {
+    // Voids the request in flight: its answer will no longer be the newest.
+    predictionSeq += 1;
+    if (predictionTimer) {
+      clearTimeout(predictionTimer);
+      predictionTimer = null;
+    }
+    if (get().prediction) set({ prediction: null });
+  }
+
+  function requestPrediction(draft: string): void {
+    const conn = acp;
+    const sessionId = get().activeSessionId;
+    if (predictionTimer) {
+      clearTimeout(predictionTimer);
+      predictionTimer = null;
+    }
+    // The draft moved: what was on offer continued something else.
+    if (get().prediction) set({ prediction: null });
+    if (!conn || !sessionId || !draft.trim() || get().loadingSession) return;
+    const seq = ++predictionSeq;
+    predictionTimer = setTimeout(() => {
+      predictionTimer = null;
+      let expired = false;
+      // A little longer than upstream's own 20s model cap, so its degradation
+      // lands before we stop listening.
+      const cap = setTimeout(() => (expired = true), PREDICTION_TIMEOUT_MS);
+      conn
+        .request("_zcode/input_prediction", { sessionId, draft, requestId: String(seq) })
+        .then(
+          (result) => {
+            clearTimeout(cap);
+            if (expired || seq !== predictionSeq || get().activeSessionId !== sessionId) return;
+            const r = result as {
+              decision?: unknown;
+              requestId?: unknown;
+              candidates?: Array<{ text?: unknown }>;
+            } | null;
+            if (r?.decision !== "show" || String(r.requestId ?? "") !== String(seq)) return;
+            const text = r.candidates?.[0]?.text;
+            if (typeof text !== "string" || !text) return;
+            set({ prediction: { sessionId, draft, text } });
+          },
+          () => clearTimeout(cap),
+        );
+    }, PREDICTION_PAUSE_MS);
+  }
+
+  // ---- the server prompt queue (ADR-0011 R6) ----
+  //
+  // While connected upstream's queue is the only source of what is queued:
+  // the bridge pushes its view (`_zcode/queue_changed`) and forwards edits
+  // (`_zcode/queue/*`). The local pendingPrompts are the outbox for what
+  // cannot reach it yet.
+
+  // Store a pushed or answered view unless it says what the stored one
+  // already says (every upstream control patch re-sends the whole view while
+  // a turn runs). Returns true when the view changed.
+  function applyQueueView(sessionId: string, raw: unknown): boolean {
+    if (raw == null) return false;
+    const next = parseQueueView(raw);
+    if (sameQueueView(get().serverQueues[sessionId], next)) return false;
+    set((s) => ({ serverQueues: { ...s.serverQueues, [sessionId]: next } }));
+    const editing = get().queueEditing;
+    if (
+      editing &&
+      editing.sessionId === sessionId &&
+      !editing.lockSeen &&
+      next.queue.items.some(
+        (item) =>
+          item.queueItemId === editing.queueItemId &&
+          item.editLock?.editorId === queueEditorIdOf(),
+      )
+    ) {
+      set({ queueEditing: { ...editing, lockSeen: true } });
+    }
+    return true;
+  }
+
+  // A lock this editor holds with no edit state for it is a leftover (the app
+  // died mid-edit): upstream keeps it until some end releases it.
+  function releaseOrphanEditLocks(sessionId: string): void {
+    const editing = get().queueEditing;
+    for (const item of get().serverQueues[sessionId]?.queue.items ?? []) {
+      if (item.editLock?.editorId !== queueEditorIdOf()) continue;
+      if (editing?.sessionId === sessionId && editing.queueItemId === item.queueItemId)
+        continue;
+      void runQueueCommand(sessionId, "_zcode/queue/releaseEdit", {
+        queueItemId: item.queueItemId,
+      });
+    }
+  }
+
+  // A queue command's rejection, in the user's terms. An item already gone or
+  // a lock already released is the state the command asked for: nothing to
+  // say, the refreshed view shows it.
+  function notifyQueueFailure(reason: string | undefined): void {
+    const notice =
+      reason === "queue.itemMissing" || reason === "queue.editLockMissing"
+        ? null
+        : reason === "guard.queueItemEditLocked"
+          ? "notice.queueItemLocked"
+          : reason === "guard.queueEditLockLost"
+            ? "notice.queueEditLockLost"
+            : reason === "guard.queuePromotionBusy" || reason === "guard.queueItemReserved"
+              ? "notice.queuePromotionBusy"
+              : reason === "proto.staleRevision"
+                ? "notice.queueStale"
+                : "notice.queueFailed";
+    if (notice) set({ notice });
+  }
+
+  type QueueOutcome =
+    | { ok: true; ack?: { status?: string; reasonCode?: string } }
+    | { ok: false; reason?: string; silent: boolean };
+
+  // One `_zcode/queue/*` command: the answer's view replaces the stored one.
+  // A rejection re-reads the view (another client may have moved the queue
+  // under the command) and carries upstream's reason for the caller to name;
+  // one that died with its connection is silent.
+  async function runQueueCommand(
+    sessionId: string,
+    method: string,
+    params: Record<string, unknown>,
+  ): Promise<QueueOutcome> {
+    const conn = acp;
+    if (!conn || get().connState !== "open") return { ok: false, silent: true };
+    const key = queueBusyKey(
+      sessionId,
+      method,
+      typeof params.queueItemId === "string" ? params.queueItemId : undefined,
+    );
+    set((s) => ({ queueBusy: { ...s.queueBusy, [key]: true } }));
+    try {
+      const result = (await conn.request(method, {
+        sessionId,
+        ...params,
+      })) as { ack?: { status?: string; reasonCode?: string }; view?: unknown } | null;
+      if (acp !== conn) return { ok: false, silent: true };
+      applyQueueView(sessionId, result?.view);
+      return { ok: true, ack: result?.ack };
+    } catch (e) {
+      const silent = acp !== conn;
+      if (!silent) void get().refreshServerQueue(sessionId);
+      const reason = e instanceof AcpRequestError ? e.data?.reasonCode : undefined;
+      return {
+        ok: false,
+        silent,
+        reason: typeof reason === "string" ? reason : undefined,
+      };
+    } finally {
+      if (acp === conn) {
+        set((s) => {
+          if (!s.queueBusy[key]) return {};
+          const queueBusy = { ...s.queueBusy };
+          delete queueBusy[key];
+          return { queueBusy };
+        });
+      }
+    }
+  }
+
+  // Run a queue command the user asked for and report its rejection — unless
+  // it died with its connection, which is the banner's to explain.
+  async function userQueueCommand(
+    sessionId: string,
+    method: string,
+    params: Record<string, unknown>,
+  ): Promise<QueueOutcome> {
+    const out = await runQueueCommand(sessionId, method, params);
+    if (!out.ok && !out.silent) notifyQueueFailure(out.reason);
+    return out;
+  }
+
+  // The ids of what is queued right now — what a held-queue choice is asked
+  // against (upstream refuses one made against a queue that has since moved).
+  const heldQueueIds = (sessionId: string): string[] =>
+    (get().serverQueues[sessionId]?.queue.items ?? []).map((item) => item.queueItemId);
+
+  // The composer's send while a queued item is being rewritten in place.
+  // "edited": the rewrite landed. "retry": refused for a passing reason — the
+  // edit stays open with its text back in the composer. "invalid": the target
+  // left the queue (or its lock changed hands) — the text is owed as a new
+  // message.
+  async function submitQueueEdit(
+    editing: NonNullable<AppState["queueEditing"]>,
+    text: string,
+  ): Promise<"edited" | "retry" | "invalid"> {
+    const { sessionId, queueItemId } = editing;
+    const item = get().serverQueues[sessionId]?.queue.items.find(
+      (i) => i.queueItemId === queueItemId,
+    );
+    const ours = queueEditorIdOf();
+    const lockTheirs = !!item?.editLock && item.editLock.editorId !== ours;
+    // The lock ACK and its view are not ordered, so an absent lock counts as
+    // lost only once a view has confirmed ours.
+    const lockLost = editing.lockSeen && !item?.editLock;
+    if (!item || lockTheirs || lockLost) {
+      set({ queueEditing: null });
+      return "invalid";
+    }
+    set({ queueEditing: { ...editing, phase: "saving" } });
+    const out = await runQueueCommand(sessionId, "_zcode/queue/edit", {
+      queueItemId,
+      newText: text,
+      editorId: ours,
+    });
+    if (get().queueEditing?.queueItemId !== queueItemId) {
+      // Cancelled while the save was in flight: a rewrite that did not land
+      // is still owed to the composer.
+      if (!out.ok || out.ack?.status === "noop") {
+        prefillSeq += 1;
+        set({ composerPrefill: { text, nonce: prefillSeq } });
+      }
+      return "edited";
+    }
+    const reason = out.ok ? undefined : out.reason;
+    const gone =
+      (out.ok && out.ack?.status === "noop") ||
+      reason === "queue.itemMissing" ||
+      reason === "guard.queueEditLockLost" ||
+      reason === "guard.queueItemNotEditable";
+    if (!out.ok && !gone) {
+      set({ queueEditing: { ...editing, phase: "editing" } });
+      prefillSeq += 1;
+      set({ composerPrefill: { text, nonce: prefillSeq } });
+      if (!out.silent) notifyQueueFailure(out.reason);
+      return "retry";
+    }
+    set({ queueEditing: null });
+    return gone ? "invalid" : "edited";
   }
 
   /**
@@ -1183,6 +1807,8 @@ export const useAppStore = create<AppState>((set, get) => {
   // store write keeps render cost O(bursts) instead of O(chunks).
   let updateQueue: { sessionId: string; u: SessionUpdate; meta?: unknown }[] =
     [];
+  // Subagent children fold on the same tick as the parent's batch.
+  let childQueue: { childId: string; u: SessionUpdate; meta?: unknown }[] = [];
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
   // While a session/load_earlier request is in flight its updates must be
   // PREPENDED, not appended — buffer them until the request resolves.
@@ -1216,6 +1842,7 @@ export const useAppStore = create<AppState>((set, get) => {
 
   function dropQueuedUpdates(): void {
     updateQueue = [];
+    childQueue = [];
     collectingEarlier = false;
     earlierBuffer = [];
     latePageBuffer = [];
@@ -1326,9 +1953,25 @@ export const useAppStore = create<AppState>((set, get) => {
       flushTimer = null;
     }
     const batch = updateQueue;
-    if (batch.length === 0) return;
+    const children = childQueue;
     updateQueue = [];
+    childQueue = [];
+    if (batch.length === 0 && children.length === 0) return;
     set((state) => {
+      let childTranscripts = state.childTranscripts;
+      if (children.length > 0) {
+        // Each child folds its own batch in order; only the children that
+        // changed get a new array (the sheet subscribes per child).
+        const edited = new Map<string, ChatMessage[]>();
+        for (const { childId, u: upd, meta } of children) {
+          const base = edited.get(childId) ?? state.childTranscripts[childId] ?? [];
+          const r = applyOne(base, upd, meta);
+          if (r?.messages) edited.set(childId, r.messages);
+        }
+        if (edited.size > 0) {
+          childTranscripts = { ...state.childTranscripts, ...Object.fromEntries(edited) };
+        }
+      }
       let messages = state.messages;
       let planEntries = state.planEntries;
       let configOptions = state.configOptions;
@@ -1353,9 +1996,10 @@ export const useAppStore = create<AppState>((set, get) => {
         currentModeId,
         usage,
         availableCommands,
+        ...(childTranscripts !== state.childTranscripts ? { childTranscripts } : {}),
       };
     });
-    cacheActiveSnapshot();
+    if (batch.length > 0) cacheActiveSnapshot();
   }
 
   function applyUpdate(
@@ -1364,11 +2008,92 @@ export const useAppStore = create<AppState>((set, get) => {
     meta?: unknown,
   ): void {
     updateQueue.push({ sessionId, u, meta });
+    scheduleUpdateFlush();
+  }
+
+  // A subagent child's update (addressed to the child session id) folds into
+  // that child's read-only transcript on the same coalescing tick.
+  function applyChildUpdate(
+    childId: string,
+    u: SessionUpdate,
+    meta?: unknown,
+  ): void {
+    childQueue.push({ childId, u, meta });
+    scheduleUpdateFlush();
+  }
+
+  function scheduleUpdateFlush(): void {
     if (flushTimer) return;
     flushTimer = setTimeout(() => {
       flushTimer = null;
       flushUpdateBatch();
     }, 120);
+  }
+
+  // Background work is session-level state, not transcript: it applies at
+  // once, outside the page/replay buffers above (a resume replays the live
+  // items after the transcript, so nothing here is replay-shaped).
+  function applyBackground(sessionId: string, update: SessionUpdate): void {
+    // A subagent's announcement (it carries capabilities; a mirror update
+    // does not) precedes a full replay of its transcript — on a resume, to
+    // that connection alone. What the client held for the child is
+    // superseded, live frames still queued included.
+    if (update.sessionUpdate === "subagent_update" && update.capabilities !== undefined) {
+      const childId = typeof update.sessionId === "string" ? update.sessionId : "";
+      if (childId) {
+        childQueue = childQueue.filter((c) => c.childId !== childId);
+        if (get().childTranscripts[childId]) {
+          const childTranscripts = { ...get().childTranscripts };
+          delete childTranscripts[childId];
+          set({ childTranscripts });
+        }
+      }
+    }
+    const prev = get().background[sessionId] ?? EMPTY_BACKGROUND;
+    const next = applyBackgroundUpdate(prev, update);
+    for (const t of next.tasks) {
+      if (t.type === "subagent") childParent.set(t.sessionId, sessionId);
+    }
+    if (next === prev) return;
+    set((s) => ({ background: { ...s.background, [sessionId]: next } }));
+  }
+
+  // Patch or remove (change → null) one task of a session's list; no store
+  // write when the task is gone or nothing changed.
+  function updateBackgroundTask(
+    sessionId: string,
+    task: BackgroundTask,
+    change: (t: BackgroundTask) => BackgroundTask | null,
+  ): void {
+    const id = taskItemId(task);
+    set((s) => {
+      const state = s.background[sessionId];
+      if (!state) return {};
+      let changed = false;
+      const tasks = state.tasks.flatMap((t) => {
+        if (taskItemId(t) !== id) return [t];
+        const next = change(t);
+        if (next === null || next !== t) changed = true;
+        return next === null ? [] : [next];
+      });
+      if (!changed) return {};
+      return { background: { ...s.background, [sessionId]: { ...state, tasks } } };
+    });
+  }
+
+  // A turn ended while the local prompt was still being answered (V2).
+  const turnEndedWhileLocal = new Set<string>();
+
+  // Turn end: the spinner goes, the view is cached, the quota dock refreshes
+  // and the queued follow-up goes out (ADR-0011: V2 answers `session/prompt`
+  // at insertion, so the idle snapshot — not the prompt response — ends the
+  // turn for the sender too).
+  function settleTurnEnd(sessionId: string): void {
+    if (sessionId !== get().activeSessionId) return;
+    set({ isRunning: false });
+    cacheActiveSnapshot();
+    void get().refreshQuotaDock();
+    flushPending();
   }
 
   // ---- connection lifecycle ----
@@ -1405,6 +2130,32 @@ export const useAppStore = create<AppState>((set, get) => {
     params: Record<string, unknown>,
   ): ApprovalContext | undefined {
     return resolveApprovalContext(params, get().messages);
+  }
+
+  // A V2 permission request carries the tool call it is about. The live
+  // tool_call_update may still sit in the coalescing batch, or never have
+  // reached this transcript (the ask was re-delivered after a reconnect, or
+  // the card's update is held behind a page load); fold the subject in so
+  // the transcript shows the card the dialog asks about. A card that exists
+  // is the live path's to update — the subject is the request's view of the
+  // call, not the stream's. Skipped during a replay: that rebuilds the
+  // transcript, and its held updates build the card after.
+  function foldPermissionToolCall(
+    sessionId: string,
+    toolCall: Record<string, unknown> | null,
+  ): void {
+    const toolCallId = typeof toolCall?.toolCallId === "string" ? toolCall.toolCallId : "";
+    if (!toolCallId || sessionId !== get().activeSessionId || get().loadingSession) return;
+    if (findToolCallPart(get().messages, toolCallId)) return;
+    set((s) => {
+      const r = applyOne(s.messages, {
+        sessionUpdate: "tool_call_update",
+        status: "pending",
+        ...toolCall,
+      });
+      return r?.messages ? { messages: r.messages } : {};
+    });
+    cacheActiveSnapshot();
   }
 
   // Parses an elicitation/create form into renderable fields: the bridge's
@@ -1486,6 +2237,27 @@ export const useAppStore = create<AppState>((set, get) => {
         unreadBySession,
       };
     });
+    // Its background work and subagent transcripts go with it.
+    set((s) => {
+      const bg = s.background[sessionId];
+      if (!bg) return {};
+      const background = { ...s.background };
+      delete background[sessionId];
+      const childTranscripts = { ...s.childTranscripts };
+      for (const t of bg.tasks) {
+        if (t.type === "subagent") delete childTranscripts[t.sessionId];
+      }
+      return { background, childTranscripts };
+    });
+    // Its server queue view goes with it; an edit under way on one of its
+    // items ends here (the queue itself is upstream's to drop).
+    if (get().queueEditing?.sessionId === sessionId) set({ queueEditing: null });
+    set((s) => {
+      if (!s.serverQueues[sessionId]) return {};
+      const serverQueues = { ...s.serverQueues };
+      delete serverQueues[sessionId];
+      return { serverQueues };
+    });
     if (get().activeSessionId === sessionId) get().closeSession();
     set({ notice: "notice.sessionClosed" });
     removeSessionCache(sessionId);
@@ -1516,7 +2288,7 @@ export const useAppStore = create<AppState>((set, get) => {
         resolve(alive);
       };
       const timer = setTimeout(() => done(false), timeoutMs);
-      conn.request("$/zcode/ping").then(
+      conn.request("_zcode/ping").then(
         () => done(true),
         (e: Error) => done(e.message !== "connection not open"),
       );
@@ -1636,6 +2408,8 @@ export const useAppStore = create<AppState>((set, get) => {
         // re-fetches it here, so clearing would blank the card until the
         // next app start.
         sessionStates: {},
+        ...backgroundResetPatch(),
+        ...queueResetPatch(),
         loadingSession: false,
         isRunning: false,
       });
@@ -1757,8 +2531,16 @@ export const useAppStore = create<AppState>((set, get) => {
           // until events arrive (active session's turnActive is restored by
           // loadSession's replay). Stale notices (e.g. from the dropped
           // connection's failed requests) die with it — the replay has
-          // already superseded whatever they complained about.
-          set({ connState: "open", sessionStates: {}, notice: null });
+          // already superseded whatever they complained about. Background
+          // work and the queue view reset with it: the resume replays what
+          // is still live. A queue edit in progress stays (its lock is ours).
+          set({
+            connState: "open",
+            sessionStates: {},
+            ...backgroundResetPatch(),
+            ...queueViewResetPatch(),
+            notice: null,
+          });
         } else if (state === "closed") {
           if (get().instanceId === instanceId) {
             // The pending permission/elicitation requests die with the
@@ -1778,6 +2560,9 @@ export const useAppStore = create<AppState>((set, get) => {
       onUpdate: (sessionId, update, meta) => {
         if (stale()) return;
         lastWireActivityAt = Date.now();
+        if (BACKGROUND_KINDS.has(update.sessionUpdate)) {
+          applyBackground(sessionId, update);
+        }
         // Page updates ride the earlier buffer; live-turn updates streaming
         // during the page request append normally instead of being prepended
         // to the top with the page. On a marker-capable bridge (0.44.1+) the
@@ -1816,8 +2601,29 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         applyUpdate(sessionId, update, meta);
       },
+      // An update addressed to a subagent child session (the connection
+      // asks before routing): its transcript only — never the parent's
+      // activity, unread badge or turn state.
+      isChildSession: (sessionId) => childParent.has(sessionId),
+      onChildUpdate: (childId, update, meta) => {
+        if (stale()) return;
+        lastWireActivityAt = Date.now();
+        applyChildUpdate(childId, update, meta);
+      },
       onTurnState: (sessionId, running, turn) => {
         if (stale()) return;
+        // A turn started (from here or another client): a completion on
+        // offer was continuing a draft the conversation has moved past.
+        if (running && get().prediction?.sessionId === sessionId) clearPrediction();
+        // Every attach opens with a loading snapshot and closes with an idle
+        // one (V1 sent no turn state on a load), so "just finished" and the
+        // unread count name a turn this client saw RUNNING — opening a
+        // session is not a turn that just ended.
+        const loading = running && turn?.loading != null;
+        const inAttach = attachLoading.has(sessionId);
+        if (loading) attachLoading.add(sessionId);
+        else attachLoading.delete(sessionId);
+        const turnEnded = !running && !inAttach && get().sessionStates[sessionId]?.running === true;
         setActivity(
           sessionId,
           running
@@ -1826,16 +2632,19 @@ export const useAppStore = create<AppState>((set, get) => {
                 awaitingPermission: false,
                 finishedAt: undefined,
               }
-            : {
-                running: false,
-                awaitingPermission: false,
-                finishedAt: Date.now(),
-              },
+            : turnEnded
+              ? {
+                  running: false,
+                  awaitingPermission: false,
+                  finishedAt: Date.now(),
+                }
+              : // Not a turn end: keep whatever window an earlier real end opened.
+                { running: false, awaitingPermission: false },
         );
         // Unread badge (requirements 0.4): a turn that settled in a session
         // the user is not looking at counts one unread event there. The
         // active session never counts — its viewport owns its own marker.
-        if (!running && sessionId !== get().activeSessionId) {
+        if (turnEnded && sessionId !== get().activeSessionId) {
           set((s) => ({
             unreadBySession: {
               ...s.unreadBySession,
@@ -1864,14 +2673,33 @@ export const useAppStore = create<AppState>((set, get) => {
             turn.llmMs,
           );
         }
-        // End-of-turn arrives BEFORE the prompt response for locally sent
-        // turns (the bridge notifies in its finally, responds on return) —
-        // those own their state in runPrompt's finally. Restored/foreign
-        // turns have no local prompt in flight: settle here and flush.
-        if (localPromptActive) return;
-        set({ isRunning: false });
-        cacheActiveSnapshot();
-        flushPending();
+        // A turn that ended while this client's own prompt was still being
+        // answered (V2 answers at insertion, so this is a sub-millisecond
+        // race at worst) is settled by runPrompt once its response lands.
+        if (localPromptActive) {
+          turnEndedWhileLocal.add(sessionId);
+          return;
+        }
+        settleTurnEnd(sessionId);
+      },
+      onQueueChanged: (sessionId, view) => {
+        if (stale()) return;
+        const wasRouting = routingOf(get().serverQueues[sessionId]);
+        if (!applyQueueView(sessionId, view)) return;
+        releaseOrphanEditLocks(sessionId);
+        // A routing change can free an outbox draft (an image one waits for
+        // a session that would start a turn with it).
+        if (routingOf(get().serverQueues[sessionId]) !== wasRouting) flushPending();
+      },
+      onSuggestions: (sessionId, texts) => {
+        if (stale()) return;
+        // An empty list withdraws (the bridge sends one whenever it has
+        // nothing confident to offer); at most three chips are shown.
+        if (texts.length === 0) {
+          if (get().suggestions?.sessionId === sessionId) set({ suggestions: null });
+          return;
+        }
+        set({ suggestions: { sessionId, texts: texts.slice(0, 3) } });
       },
       onWorkflowListChanged: () => {
         if (stale()) return;
@@ -1888,6 +2716,9 @@ export const useAppStore = create<AppState>((set, get) => {
           const options = Array.isArray(req.params.options)
             ? (req.params.options as PermissionOption[])
             : [];
+          const toolCall = permissionToolCall(req.params);
+          // The card first, then the dialog that asks about it.
+          foldPermissionToolCall(sessionId, toolCall);
           setActivity(sessionId, { awaitingPermission: true });
           set((s) => ({
             permissions: {
@@ -1907,12 +2738,9 @@ export const useAppStore = create<AppState>((set, get) => {
           // ask once so a blocked approval never waits in silence (the
           // backgrounded/locked-phone case is the bridge's push, not ours).
           if (get().activeSessionId !== sessionId) {
-            const raw = req.params as {
-              toolCall?: { title?: unknown };
-              toolName?: unknown;
-            };
+            const raw = req.params as { toolName?: unknown };
             const title =
-              (typeof raw.toolCall?.title === "string" && raw.toolCall.title) ||
+              (typeof toolCall?.title === "string" && toolCall.title) ||
               (typeof raw.toolName === "string" && raw.toolName) ||
               "tool";
             get().notify(`approval requested: ${title.slice(0, 60)}`);
@@ -1981,11 +2809,9 @@ export const useAppStore = create<AppState>((set, get) => {
       if (stale()) return;
       connectingSince = 0;
       set({
-        fsCapable: init.agentCapabilities?._meta?.zcode?.fs === true,
-        rewindCapable: init.agentCapabilities?._meta?.zcode?.rewind === true,
-        pageMarkerCapable: bridgeSupportsPageMarker(
-          (init.agentInfo as { version?: unknown } | undefined)?.version,
-        ),
+        fsCapable: init.capabilities?._meta?.zcode?.fs === true,
+        rewindCapable: init.capabilities?._meta?.zcode?.rewind === true,
+        pageMarkerCapable: bridgeSupportsPageMarker(init.info?.version),
       });
       const active = get().activeSessionId;
       if (active) {
@@ -1998,9 +2824,27 @@ export const useAppStore = create<AppState>((set, get) => {
         // retires it locally.
         await get().loadSession(active, { intent: "auto" });
       }
-    } catch {
+    } catch (e) {
       connectingSince = 0;
-      if (get().instanceId === instanceId) scheduleReconnect();
+      if (get().instanceId !== instanceId) return;
+      if (e instanceof BridgeTooOldError) {
+        // A bridge that cannot speak V2 keeps answering the same way: the
+        // update prompt owns recovery (retryConnection, or another
+        // instance), never a backoff loop.
+        connSeq++;
+        acp = null;
+        pendingResponds.clear();
+        pendingElicitResponds.clear();
+        set({
+          connState: "unsupported",
+          permissions: {},
+          elicitations: {},
+          sessionStates: {},
+          ...backgroundResetPatch(),
+        });
+        return;
+      }
+      scheduleReconnect();
     }
   }
 
@@ -2032,6 +2876,13 @@ export const useAppStore = create<AppState>((set, get) => {
     activeSessionId: null,
     messages: [],
     pendingPrompts: loadPending(),
+    serverQueues: {},
+    queueBusy: {},
+    queueEditing: null,
+    heldChoice: null,
+    suggestions: null,
+    prediction: null,
+    changeDetail: null,
     planEntries: null,
     isRunning: false,
     permissions: {},
@@ -2052,6 +2903,9 @@ export const useAppStore = create<AppState>((set, get) => {
     quotaDock: null,
     usageStatsAt: null,
     sessionStates: {},
+    background: {},
+    childTranscripts: {},
+    subagentSheet: null,
     quotaUnavailable: false,
     fsCapable: false,
     pageMarkerCapable: false,
@@ -2445,13 +3299,18 @@ export const useAppStore = create<AppState>((set, get) => {
           mcpServers: [],
         })) as {
           sessionId: string;
-          configOptions?: ConfigOption[];
-          modes?: { currentModeId?: string };
+          // V2 options carry `configId`; the store keeps its `id` spelling.
+          configOptions?: Array<Omit<ConfigOption, "id"> & { configId?: string; id?: string }>;
+          availableCommands?: SlashCommand[];
         };
+        const configOptions = configOptionsFromWire(result.configOptions);
         set((s) => ({
           activeSessionId: result.sessionId,
-          configOptions: result.configOptions ?? [],
-          currentModeId: result.modes?.currentModeId ?? null,
+          configOptions,
+          // V2 folds the mode into the option list (no separate modes block).
+          currentModeId:
+            configOptions.find((o) => o.id === "mode")?.currentValue ?? null,
+          ...(result.availableCommands ? { availableCommands: result.availableCommands } : {}),
           loadingSession: false,
           // Discovery skips the conversation until its first prompt — seed
           // it locally so the session list shows it right away.
@@ -2534,6 +3393,13 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         return;
       }
+      // V2 `session/close` ends THIS connection's view of the conversation
+      // (nothing more is sent for it here); the hub call above is what
+      // retires it on the bridge and tombstones it across surfaces. Best-
+      // effort: the conversation may already be gone from the bridge.
+      if (acp && get().connState === "open") {
+        void acp.request("session/close", { sessionId }).catch(() => undefined);
+      }
       // The local half of the close: tombstone + row drop + leaving the
       // conversation if it is the one on screen (the connection stays). The
       // bridge's own broadcast reaches us too and does the same — idempotent.
@@ -2590,6 +3456,8 @@ export const useAppStore = create<AppState>((set, get) => {
         availableCommands: [],
         // usageStats stays (hub-level quota, not instance-scoped).
         sessionStates: {},
+        ...backgroundResetPatch(),
+        ...queueResetPatch(),
         loadingSession: false,
         isRunning: false,
       });
@@ -2675,15 +3543,21 @@ export const useAppStore = create<AppState>((set, get) => {
       const leavingElicit = leaving ? get().elicitations[leaving] : undefined;
       if (leavingPerm) pendingResponds.delete(leavingPerm.requestId);
       if (leavingElicit) pendingElicitResponds.delete(leavingElicit.requestId);
+      // A queued item being rewritten is handed back unfrozen; its view is
+      // re-read the next time the session opens.
+      if (get().queueEditing?.sessionId === leaving) get().cancelQueueEdit();
+      if (get().heldChoice?.sessionId === leaving) set({ heldChoice: null });
       set((s) => {
         // Other sessions' pending dialogs stay: a request raised in session
         // A keeps waiting in the bridge's first-response-wins race, and the
         // awaitingPermission badge points the user back into A to answer.
         const permissions = { ...s.permissions };
         const elicitations = { ...s.elicitations };
+        const serverQueues = { ...s.serverQueues };
         if (s.activeSessionId) {
           delete permissions[s.activeSessionId];
           delete elicitations[s.activeSessionId];
+          delete serverQueues[s.activeSessionId];
         }
         return {
           activeSessionId: null,
@@ -2691,6 +3565,7 @@ export const useAppStore = create<AppState>((set, get) => {
           planEntries: null,
           permissions,
           elicitations,
+          serverQueues,
           notice: null,
           replayCursor: null,
           hasMore: false,
@@ -2702,6 +3577,7 @@ export const useAppStore = create<AppState>((set, get) => {
           cacheHit: null,
           turnStats: null,
           availableCommands: [],
+          subagentSheet: null,
           loadingSession: false,
           isRunning: false,
         };
@@ -2807,25 +3683,27 @@ export const useAppStore = create<AppState>((set, get) => {
       try {
         const ws = instanceWorkspace();
         const conn = acp;
+        // ACP V2 (ADR-0011): the attach is `session/resume`. No `replayFrom`
+        // = the bridge's metadata-only attach (response metadata only, no
+        // replay); a tail replay rides the bridge's private cursor type
+        // (`_zcode_tail`, turn-aligned message count — V2 requires the `_`
+        // prefix on cursors it does not define). The replay ends with a
+        // `replay_complete` update before the response. An "auto" intent
+        // rides in _meta: the bridge then refuses to re-arm a remotely
+        // closed conversation and flags the answer (sessionClosedAnswer).
         const load = (limit: number) =>
-          conn.request("session/load", {
+          conn.request("session/resume", {
             sessionId,
-            // cwd is REQUIRED by the SDK's session/load schema (no default) —
-            // omitting it fails with -32602 Invalid params, e.g. when the hub
-            // list is still stale right after a wake reconnect. The bridge
-            // ignores the value on load (roots are backend-authoritative), so
-            // an unknown workspace sends a "/" placeholder.
+            // cwd is REQUIRED by the schema (no default) — omitting it fails
+            // with -32602 Invalid params, e.g. when the hub list is still
+            // stale right after a wake reconnect. The bridge ignores the
+            // value (roots are backend-authoritative), so an unknown
+            // workspace sends a "/" placeholder.
             cwd: ws ?? "/",
             mcpServers: [],
-            // Tail replay: the limit rides in _meta (top-level unknown keys
-            // are stripped by the SDK schema). Counts messages, turn-aligned.
-            // limit 0 is the bridge's metadata-only attach: response metadata
-            // only, no replay notifications. An "auto" intent rides along
-            // (the user default stays implicit — the old wire shape): the
-            // bridge then refuses to re-arm a remotely closed conversation
-            // and flags the answer instead (sessionClosedAnswer).
+            ...(limit > 0 ? { replayFrom: { type: "_zcode_tail", limit } } : {}),
             _meta: {
-              zcode: { limit, ...(intent === "auto" ? { intent } : {}) },
+              zcode: { ...(intent === "auto" ? { intent } : {}) },
             },
           });
 
@@ -2890,7 +3768,7 @@ export const useAppStore = create<AppState>((set, get) => {
             );
             setActivity(sessionId, { running: false });
             if (get().activeSessionId === sessionId) cacheActiveSnapshot();
-            flushPending();
+            settleAttach(sessionId);
             return;
           }
 
@@ -2961,7 +3839,7 @@ export const useAppStore = create<AppState>((set, get) => {
               setActivity(sessionId, { running: tailMeta?.turnActive === true });
               flushUpdateBatch();
               cacheActiveSnapshot();
-              flushPending();
+              settleAttach(sessionId);
               return;
             }
             // Replay-only `_meta.zcode.mid` marks the batch: live updates
@@ -3019,7 +3897,7 @@ export const useAppStore = create<AppState>((set, get) => {
                 setActivity(sessionId, { running: turnActive });
                 for (const it of spillover)
                   applyUpdate(sessionId, it.u, it.meta);
-                flushPending();
+                settleAttach(sessionId);
                 cacheActiveSnapshot();
                 return;
               }
@@ -3111,10 +3989,10 @@ export const useAppStore = create<AppState>((set, get) => {
             if (!updateOnScreen(it.u, get().messages))
               applyUpdate(sessionId, it.u, it.meta);
         }
-        // History is live: send whatever queued while the replay streamed
-        // (flushPending no-ops while a restored turn is running — its
-        // turnState end event does the flushing then).
-        flushPending();
+        // History is live: re-read the queue and send whatever queued while
+        // the replay streamed (flushPending no-ops while a restored turn is
+        // running — its turnState end event does the flushing then).
+        settleAttach(sessionId);
       } catch (e) {
         if (staleLoad()) return;
         // Drop the in-flight batch AND the partially-applied replay: the
@@ -3161,7 +4039,7 @@ export const useAppStore = create<AppState>((set, get) => {
       earlierBuffer = [];
       earlierStreamLastAt = Date.now();
       try {
-        const result = await acp.request("session/load_earlier", {
+        const result = await acp.request("_zcode/session/load_earlier", {
           sessionId,
           before: s.replayCursor,
           limit: EARLIER_PAGE_LIMIT,
@@ -3235,14 +4113,18 @@ export const useAppStore = create<AppState>((set, get) => {
       const s = get();
       if (!acp || s.connState !== "open" || !s.activeSessionId) return;
       try {
+        // V2 types the value (`type` beside it); V1 took a bare one. Every
+        // option the bridge advertises is an id-valued select (model / mode /
+        // thought level). Verified against the SDK's V2 schema: a bare value
+        // answers -32602 there, unlike on the V1 face.
         const result = await acp.request("session/set_config_option", {
           sessionId: s.activeSessionId,
           configId,
+          type: "id",
           value,
         });
-        const opts = (result as { configOptions?: ConfigOption[] } | null)
-          ?.configOptions;
-        if (Array.isArray(opts)) set({ configOptions: opts });
+        const opts = (result as { configOptions?: unknown } | null)?.configOptions;
+        if (Array.isArray(opts)) set({ configOptions: configOptionsFromWire(opts) });
         // The bridge also broadcasts config_option_update / current_mode_update
         // to every client (editor included) — the store picks those up too.
       } catch (e) {
@@ -3361,29 +4243,49 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     // Attach-only client: sessions are created in the editor, never here.
-    // ACP allows one prompt at a time: while a turn is running, history is
-    // still replaying, or the connection is down (phone slept mid-session),
-    // new text queues as pending instead — the post-reconnect attach's
-    // loadSession flushes it. The composer is cleared before this runs, so
-    // dropping instead of queueing would lose the draft for good.
+    // While connected a prompt goes straight to the server: on an idle
+    // session it starts the turn, during one it joins the server queue or is
+    // guided into the running turn by the session's follow-up mode (upstream
+    // decides; the answer's `delivery` says which). The local pendingPrompts
+    // are the outbox for what cannot reach the server queue yet — the
+    // connection is down, history is still replaying (phone woke mid-session),
+    // or the draft carries images while the server would not start a turn
+    // with them (the queued path is text-only). The composer is cleared
+    // before this runs, so dropping instead of parking would lose the draft.
     sendPrompt: async (text, images) => {
       const s = get();
-      if (!s.activeSessionId) {
+      const sid = s.activeSessionId;
+      if (!sid) {
         set({ notice: "notice.noSession" });
         return;
       }
+      // The composer is rewriting a queued item in place: its send edits that
+      // item. A target that left the queue turns the text into a new message.
+      const editing = s.queueEditing;
+      if (editing && editing.sessionId === sid && editing.phase !== "locking") {
+        if ((await submitQueueEdit(editing, text)) === "invalid") await get().sendPrompt(text);
+        return;
+      }
       const draft: PromptDraft = { text, images: images ?? [] };
-      if (!acp || s.connState !== "open" || s.isRunning || s.loadingSession) {
-        setQueue(s.activeSessionId, [
-          ...(s.pendingPrompts[s.activeSessionId] ?? []),
-          draft,
-        ]);
+      if (
+        !acp ||
+        s.connState !== "open" ||
+        s.loadingSession ||
+        (draft.images.length > 0 && (s.isRunning || routingOf(s.serverQueues[sid]) !== "startNow"))
+      ) {
+        setQueue(sid, [...(s.pendingPrompts[sid] ?? []), draft]);
+        return;
+      }
+      if (routingOf(s.serverQueues[sid]) === "choice") {
+        // The server queue is paused and holds items (upstream's held
+        // state): the user chooses clear-and-send or keep-and-send first.
+        set({ heldChoice: { sessionId: sid, draft, queueItemIds: heldQueueIds(sid) } });
         return;
       }
       await get().runPrompt(draft);
     },
 
-    runPrompt: async (draft) => {
+    runPrompt: async (draft, opts) => {
       const s = get();
       if (
         !acp ||
@@ -3392,6 +4294,11 @@ export const useAppStore = create<AppState>((set, get) => {
         s.loadingSession
       )
         return;
+      // A prompt going out ends what was on offer in the composer: the
+      // continuation continued an unsent draft, and next-input suggestions
+      // are for an idle, empty composer (the bridge re-offers at the next idle).
+      clearPrediction();
+      if (s.suggestions) set({ suggestions: null });
       // Live turns never echo the user's message back (only replay does), so
       // insert it optimistically; replay replaces the whole history anyway.
       // Always a NEW message: two prompts sent back-to-back are two turns
@@ -3416,7 +4323,6 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       set((state) => ({ messages: [...state.messages, msg] }));
       const sessionId = s.activeSessionId;
-      const startedAt = Date.now();
       set({ isRunning: true });
       localPromptActive = true;
       // A server-rejected prompt (compaction busy window, "a prompt is
@@ -3424,8 +4330,10 @@ export const useAppStore = create<AppState>((set, get) => {
       // goes back to the HEAD of the queue — the next settle or a
       // force-send flushes it. No auto-flush below: a still-rejecting
       // bridge would livelock the queue into a reject-resend loop.
-      let rejected = false;
       try {
+        // V2: the request answers `{messageId}` as soon as the input is
+        // inserted; the turn runs on and the idle `state_update` settles it
+        // (usage and clocks ride that snapshot).
         const result = (await acp.request("session/prompt", {
           sessionId,
           prompt: [
@@ -3436,34 +4344,110 @@ export const useAppStore = create<AppState>((set, get) => {
               mimeType: img.mimeType,
             })),
           ],
+          // Delivery hints the user asked for; absent, upstream routes by
+          // the session's follow-up mode.
+          ...(opts?.requestedDelivery || opts?.heldQueueDisposition
+            ? {
+                _meta: {
+                  zcode: {
+                    ...(opts.requestedDelivery
+                      ? { requestedDelivery: opts.requestedDelivery }
+                      : {}),
+                    ...(opts.heldQueueDisposition
+                      ? { heldQueueDisposition: opts.heldQueueDisposition }
+                      : {}),
+                    ...(opts.heldQueueItemIds?.length
+                      ? { expectedHeldQueueItemIds: opts.heldQueueItemIds }
+                      : {}),
+                  },
+                },
+              }
+            : {}),
         })) as {
-          usage?: unknown;
-          _meta?: { zcode?: { usage?: { llmMs?: unknown } } };
+          messageId?: string;
+          _meta?: { zcode?: { delivery?: string } };
         } | null;
-        // Per-turn usage rides the prompt response (UNSTABLE ACP field) AND,
-        // on new bridges, the turn-end broadcast — both fold through the
-        // same helper. Turns that report no cache numbers keep the previous
-        // rate. The stopwatch is the fallback denominator; on new bridges
-        // the response's `_meta.zcode.usage.llmMs` (bridge ADR-0037) is the
-        // LLM-only clock and replaces it.
-        applyTurnUsage(
-          sessionId,
-          result?.usage,
-          Math.max((Date.now() - startedAt) / 1000, 0.1),
-          typeof result?._meta?.zcode?.usage?.llmMs === "number"
-            ? result._meta.zcode.usage.llmMs
-            : undefined,
-        );
+        // Inserted: from here the state snapshots own the turn.
+        localPromptActive = false;
+        const delivery = result?._meta?.zcode?.delivery;
+        if (delivery === "queued" || delivery === "guided") {
+          // The input joined the server queue (shown from queue_changed) or
+          // the running turn: the optimistic bubble has no turn of its own.
+          set((state) => ({
+            messages: state.messages.filter((m) => m.id !== msg.id),
+          }));
+          if (!get().sessionStates[sessionId]?.running) set({ isRunning: false });
+          return;
+        }
+        if (typeof result?.messageId === "string" && result.messageId) {
+          const wireId = result.messageId;
+          // The bridge echoes the inserted message under the backend's id
+          // (the same id the history replay carries): adopt it so the echo
+          // merges into this bubble instead of opening a second one. The
+          // echo is sent at the turn's start and can flush before this
+          // answer lands — it then opened the message itself, and this
+          // bubble takes its place.
+          set((state) => ({
+            messages: state.messages.flatMap((m) => {
+              if (m.id === msg.id) return [{ ...m, id: wireId, mid: wireId }];
+              return m.id === wireId ? [] : [m];
+            }),
+          }));
+        }
+        if (turnEndedWhileLocal.delete(sessionId)) settleTurnEnd(sessionId);
       } catch (e) {
         if (isTransientConnError(e)) {
           // A dropped connection kills the in-flight prompt, but the
           // reconnect replay rebuilds the truth — stay quiet and let the
           // banner speak. The turn may have run, so the draft is NOT
-          // re-queued (a re-send could duplicate it).
-        } else {
-          rejected = true;
+          // re-queued (a re-send could duplicate it). No request of ours is
+          // in flight any more: leaving the flag up would make a later
+          // force-send wait on a settle that never comes.
+          localPromptActive = false;
+        } else if (
+          e instanceof AcpRequestError &&
+          e.data?.reasonCode === "heldQueueDispositionRequired"
+        ) {
+          // The server queue is paused and holds items (upstream's held
+          // state): the user chooses clear-and-send or keep-and-send first,
+          // against the queue as it stands now.
+          localPromptActive = false;
           set((state) => ({
             messages: state.messages.filter((m) => m.id !== msg.id),
+            isRunning: false,
+            heldChoice: { sessionId, draft, queueItemIds: heldQueueIds(sessionId) },
+          }));
+        } else if (
+          e instanceof AcpRequestError &&
+          e.data?.reasonCode === "guard.heldQueueConfirmationStale"
+        ) {
+          // The queue moved while the choice was open (another client added
+          // or removed items): ask again, against what is queued now.
+          localPromptActive = false;
+          set((state) => ({
+            messages: state.messages.filter((m) => m.id !== msg.id),
+            isRunning: false,
+            heldChoice: { sessionId, draft, queueItemIds: heldQueueIds(sessionId) },
+            notice: "notice.heldQueueChanged",
+          }));
+        } else if (
+          e instanceof AcpRequestError &&
+          e.data?.reasonCode === "attachmentsNotQueued"
+        ) {
+          // The bridge carries text alone into a busy session (the queued
+          // path is the v4 sendText): the draft waits in the outbox for the
+          // send that can carry it, once the session is free.
+          localPromptActive = false;
+          set((state) => ({
+            messages: state.messages.filter((m) => m.id !== msg.id),
+            isRunning: false,
+          }));
+          setQueue(sessionId, [draft, ...(get().pendingPrompts[sessionId] ?? [])]);
+        } else {
+          localPromptActive = false;
+          set((state) => ({
+            messages: state.messages.filter((m) => m.id !== msg.id),
+            isRunning: false,
           }));
           setQueue(sessionId, [
             draft,
@@ -3471,18 +4455,21 @@ export const useAppStore = create<AppState>((set, get) => {
           ]);
           set({ notice: `prompt failed: ${(e as Error).message}` });
         }
-      } finally {
-        localPromptActive = false;
-        set({ isRunning: false });
-        cacheActiveSnapshot();
-        // Quota moved with the turn — refresh the dock line (TUI does the
-        // same at every turn end; hub caches 15s so retries stay cheap).
-        void get().refreshQuotaDock();
-        // Auto-flush: the queue is FIFO, and each settled turn sends the next.
-        // A concurrent re-attach defers to loadSession's own flush instead.
-        // A rejected prompt skips it — its draft just went back to the head.
-        if (!rejected) flushPending();
       }
+    },
+
+    // The held-queue choice (V2 follow-up delivery): resend the draft with
+    // the disposition — against the queue the choice showed — or drop it.
+    answerHeldChoice: async (disposition) => {
+      const choice = get().heldChoice;
+      if (!choice) return;
+      set({ heldChoice: null });
+      if (disposition === "cancel") return;
+      if (get().activeSessionId !== choice.sessionId) return;
+      await get().runPrompt(choice.draft, {
+        heldQueueDisposition: disposition,
+        heldQueueItemIds: choice.queueItemIds,
+      });
     },
 
     forceSendPending: (index) => {
@@ -3490,20 +4477,35 @@ export const useAppStore = create<AppState>((set, get) => {
       const sid = s.activeSessionId;
       if (!sid) return;
       const queue = s.pendingPrompts[sid] ?? [];
-      if (queue.length === 0) return;
+      if (queue.length === 0) {
+        // Nothing of ours is waiting: promote the server queue's first item
+        // that is at rest and not frozen for an editor.
+        const head = s.serverQueues[sid]?.queue.items.find(
+          (item) => isQueueItemAtRest(item) && !item.editLock,
+        );
+        if (head) void get().queueSendNow(sid, head.queueItemId);
+        return;
+      }
       // During replay there is no turn to interrupt; the queue fires on load.
       if (s.loadingSession) return;
       // Disconnected: runPrompt would silently swallow the draft — the
-      // post-reconnect flush owns the queue until the socket is back.
+      // post-reconnect flush owns the outbox until the socket is back.
       if (s.connState !== "open") return;
-      // Any bubble's button sends THAT draft, not the head: move it to the
-      // front (order of the rest is untouched). Own running turn: cancel and
-      // let the settle-flush pick it up. Foreign/restored turn: cancel AND
-      // flush now — its settle goes to the connection that prompted it.
+      // Any bubble's button sends THAT draft, not the head (the order of the
+      // rest is untouched). Under a running turn, text preempts on the
+      // server — upstream's send-now is one atomic step, no client-side
+      // cancel. An image draft cannot ride that path, so it takes the old
+      // way: cancel, then send on the settle.
       const i = Math.min(Math.max(index ?? 0, 0), queue.length - 1);
-      const reordered = [queue[i], ...queue.filter((_, j) => j !== i)];
+      const draft = queue[i]!;
+      const rest = queue.filter((_, j) => j !== i);
+      if (s.isRunning && draft.images.length === 0) {
+        setQueue(sid, rest);
+        void get().runPrompt(draft, { requestedDelivery: "startNow" });
+        return;
+      }
       if (s.isRunning) {
-        setQueue(sid, reordered);
+        setQueue(sid, [draft, ...rest]);
         get().cancelTurn();
         if (!localPromptActive) {
           // Foreign/restored turn: the prompt response goes to the prompting
@@ -3515,10 +4517,10 @@ export const useAppStore = create<AppState>((set, get) => {
           cacheActiveSnapshot();
           flushPending();
         }
-      } else {
-        setQueue(sid, reordered.slice(1));
-        void get().runPrompt(reordered[0]);
+        return;
       }
+      setQueue(sid, rest);
+      void get().runPrompt(draft);
     },
 
     discardPending: (index) => {
@@ -3554,12 +4556,264 @@ export const useAppStore = create<AppState>((set, get) => {
       });
     },
 
+    // ---- the server prompt queue (ADR-0011 R6) ----
+
+    refreshServerQueue: async (sessionId) => {
+      const conn = acp;
+      if (!conn || get().connState !== "open") return;
+      try {
+        const result = (await conn.request("_zcode/queue/get", {
+          sessionId,
+        })) as { view?: unknown } | null;
+        if (acp !== conn) return;
+        applyQueueView(sessionId, result?.view);
+        releaseOrphanEditLocks(sessionId);
+      } catch {
+        // The next push carries the view.
+      }
+    },
+
+    queueSendNow: async (sessionId, queueItemId) => {
+      if (!queueAllows(get().serverQueues[sessionId], "sendQueuedNow")) return;
+      await userQueueCommand(sessionId, "_zcode/queue/sendNow", { queueItemId });
+    },
+
+    queueReorder: async (sessionId, queueItemId, direction) => {
+      const target = reorderTarget(
+        get().serverQueues[sessionId]?.queue.items ?? [],
+        queueItemId,
+        direction,
+      );
+      if (target)
+        await userQueueCommand(sessionId, "_zcode/queue/reorder", {
+          queueItemId,
+          ...target,
+        });
+    },
+
+    queueDelete: async (sessionId, queueItemId) => {
+      await userQueueCommand(sessionId, "_zcode/queue/delete", { queueItemId });
+    },
+
+    queueSetAutoDrain: async (sessionId, autoDrain) => {
+      await userQueueCommand(sessionId, "_zcode/queue/setAutoDrain", { autoDrain });
+    },
+
+    queueSetFollowupMode: async (sessionId, mode) => {
+      if (!queueAllows(get().serverQueues[sessionId], "setFollowupMode")) return;
+      await userQueueCommand(sessionId, "_zcode/queue/setMode", { mode });
+    },
+
+    queueReleaseEdit: async (sessionId, queueItemId) => {
+      await userQueueCommand(sessionId, "_zcode/queue/releaseEdit", { queueItemId });
+    },
+
+    requestPrediction,
+    clearPrediction,
+
+    // ---- change detail and file rewind (V2 `_zcode/rewind/*`) ----
+
+    openChangeDetail: (sessionId, turnRef) => {
+      const conn = acp;
+      if (!conn) return;
+      const base = { sessionId, turnRef };
+      // The sheet belongs to the turn it was opened on; an answer for a turn
+      // the user already left is dropped.
+      const stale = () => get().changeDetail?.turnRef !== turnRef;
+      set({ changeDetail: { ...base, status: "loading", files: [] } });
+      void conn.request("_zcode/rewind/file_changes", { sessionId, ...turnRef }).then(
+        (result) => {
+          if (stale()) return;
+          set({ changeDetail: { ...base, status: "ready", ...parseChangeDetail(result) } });
+        },
+        (e: Error) => {
+          if (stale()) return;
+          set({ changeDetail: { ...base, status: "error", files: [], error: e.message } });
+        },
+      );
+    },
+
+    closeChangeDetail: () => set({ changeDetail: null }),
+
+    previewFileRewind: async () => {
+      const d = get().changeDetail;
+      const conn = acp;
+      if (!d || !conn || d.previewLoading || d.applying) return;
+      set({ changeDetail: { ...d, preview: undefined, previewLoading: true } });
+      try {
+        const preview = parseRewindPreview(
+          await conn.request("_zcode/rewind/preview", {
+            sessionId: d.sessionId,
+            ...d.turnRef,
+          }),
+        );
+        if (get().changeDetail?.turnRef !== d.turnRef) return;
+        set({ changeDetail: { ...get().changeDetail!, preview, previewLoading: false } });
+      } catch {
+        if (get().changeDetail?.turnRef !== d.turnRef) return;
+        set({ changeDetail: { ...get().changeDetail!, preview: null, previewLoading: false } });
+      }
+    },
+
+    applyFileRewind: async () => {
+      const d = get().changeDetail;
+      const conn = acp;
+      if (!d || !conn || !d.preview?.canApply || d.applying) return;
+      set({ changeDetail: { ...d, applying: true } });
+      try {
+        const result = (await conn.request("_zcode/rewind/apply", {
+          sessionId: d.sessionId,
+          ...d.turnRef,
+        })) as { ack?: { status?: unknown; message?: unknown } } | null;
+        if (result?.ack?.status !== "accepted") {
+          throw new Error(String(result?.ack?.status ?? "rewind was not applied"));
+        }
+        if (get().changeDetail?.turnRef === d.turnRef) set({ changeDetail: null });
+        // The restore runs as a turn of its own: it streams in like any reply.
+        set({ notice: "notice.filesRestored" });
+      } catch (e) {
+        if (get().changeDetail?.turnRef !== d.turnRef) return;
+        set({ changeDetail: { ...get().changeDetail!, applying: false } });
+        get().notify(`restore files failed: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    },
+
+    forkFrom: async (sessionId, cursorId) => {
+      const conn = acp;
+      const instanceId = get().instanceId;
+      if (!conn || !instanceId || get().connState !== "open") {
+        set({ notice: "notice.forkOffline" });
+        return false;
+      }
+      try {
+        // cwd is REQUIRED by the V2 schema (as on session/resume). The bridge
+        // ignores it here — a fork runs where its source does — so a stale hub
+        // list may fall back to "/".
+        const result = (await conn.request("session/fork", {
+          sessionId,
+          cwd: instanceWorkspace() ?? "/",
+          cursorId,
+        })) as { sessionId?: unknown } | null;
+        const forked = typeof result?.sessionId === "string" ? result.sessionId : "";
+        if (!forked) throw new Error("fork returned no session");
+        // The fork lives on the bridge that made it — the one we are on.
+        await get().openSession(instanceId, forked);
+        return true;
+      } catch (e) {
+        set({ notice: `fork failed: ${e instanceof Error ? e.message : String(e)}` });
+        return false;
+      }
+    },
+
+    archiveSession: async (instanceId, sessionId, archived) => {
+      const client = hub();
+      if (!client) return false;
+      try {
+        await client.archiveSession(instanceId, sessionId, archived);
+        return true;
+      } catch (e) {
+        set({
+          notice: `${archived ? "archive" : "unarchive"} failed: ${e instanceof Error ? e.message : String(e)}`,
+        });
+        return false;
+      }
+    },
+
+    startQueueEdit: async (sessionId, queueItemId) => {
+      const s = get();
+      const item = s.serverQueues[sessionId]?.queue.items.find(
+        (i) => i.queueItemId === queueItemId,
+      );
+      // The composer edits the open session; a frozen or departing item has
+      // no edit entry.
+      if (!item || !isQueueItemEditable(item) || s.activeSessionId !== sessionId) return;
+      // One rewrite at a time: an edit already open is cancelled (its lock
+      // released) before this one is asked for.
+      if (s.queueEditing) get().cancelQueueEdit();
+      set({ queueEditing: { sessionId, queueItemId, phase: "locking", lockSeen: false } });
+      const out = await runQueueCommand(sessionId, "_zcode/queue/lockEdit", {
+        queueItemId,
+        editorId: queueEditorIdOf(),
+      });
+      const editing = get().queueEditing;
+      // Cancelled (or replaced) while the lock was in flight: that path
+      // already sent the release, which lands after the lock upstream.
+      if (editing?.sessionId !== sessionId || editing.queueItemId !== queueItemId) return;
+      if (!out.ok || out.ack?.status === "noop") {
+        set({ queueEditing: null });
+        if (!out.ok && !out.silent) notifyQueueFailure(out.reason);
+        return;
+      }
+      // The lock's ACK and the view that shows it are not ordered: trust
+      // whichever is already here.
+      const locked = get().serverQueues[sessionId]?.queue.items.some(
+        (i) => i.queueItemId === queueItemId && i.editLock?.editorId === queueEditorIdOf(),
+      );
+      set({
+        queueEditing: { sessionId, queueItemId, phase: "editing", lockSeen: locked },
+      });
+      prefillSeq += 1;
+      set({ composerPrefill: { text: item.text ?? "", nonce: prefillSeq } });
+    },
+
+    cancelQueueEdit: () => {
+      const editing = get().queueEditing;
+      if (!editing) return;
+      set({ queueEditing: null });
+      // The lock goes back even while it is still being asked for: commands
+      // of one session run in order upstream, so the release lands after it.
+      void runQueueCommand(editing.sessionId, "_zcode/queue/releaseEdit", {
+        queueItemId: editing.queueItemId,
+      });
+    },
+
     cancelTurn: () => {
       const s = get();
       if (!acp || !s.activeSessionId) return;
       // session/cancel is a NOTIFICATION in ACP (no id, no response).
       acp.notify("session/cancel", { sessionId: s.activeSessionId });
     },
+
+    cancelBackground: async (task) => {
+      const conn = acp;
+      const sid = get().activeSessionId;
+      if (!conn || !sid || get().connState !== "open") return;
+      try {
+        if (task.type === "terminal") {
+          await conn.request("terminal/cancel", {
+            sessionId: sid,
+            terminalId: task.terminalId,
+          });
+        } else if (task.type === "tool_call") {
+          await conn.request("tool_call/cancel", {
+            sessionId: sid,
+            toolCallId: task.toolCallId,
+          });
+        } else {
+          conn.notify("session/cancel", { sessionId: task.sessionId });
+        }
+        // Handed over — the final update confirms. The control goes now so a
+        // second tap cannot race a second request.
+        updateBackgroundTask(sid, task, (t) => ({ ...t, cancellable: false }));
+      } catch (e) {
+        if (e instanceof AcpRequestError && e.code === -32602) {
+          // Unknown or already finished — the bridge's one answer for both.
+          // A card still showing the item live missed its end: drop it.
+          updateBackgroundTask(sid, task, () => null);
+          return;
+        }
+        if (!isTransientConnError(e)) {
+          get().notify(`stop failed: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
+    },
+
+    dismissBackground: (task) => {
+      const sid = get().activeSessionId;
+      if (sid) updateBackgroundTask(sid, task, () => null);
+    },
+
+    openSubagent: (sessionId) => set({ subagentSheet: sessionId }),
 
     // Rewind extensions — see the interface comment. The optimistic
     // isRunning closes the composer gap until the bridge's own busy raise
@@ -3570,7 +4824,7 @@ export const useAppStore = create<AppState>((set, get) => {
       if (!acp || s.connState !== "open" || !sid) return;
       set({ isRunning: true });
       try {
-        await acp.request("session/edit_user_message", {
+        await acp.request("_zcode/session/edit_user_message", {
           sessionId: sid,
           messageId,
           newText,
@@ -3602,7 +4856,7 @@ export const useAppStore = create<AppState>((set, get) => {
       if (!acp || s.connState !== "open" || !sid) return;
       set({ isRunning: true });
       try {
-        await acp.request("session/retry_turn", {
+        await acp.request("_zcode/session/retry_turn", {
           sessionId: sid,
           ...(messageId ? { messageId } : {}),
         });
@@ -3616,6 +4870,13 @@ export const useAppStore = create<AppState>((set, get) => {
         if (!isTransientConnError(e))
           set({ notice: `retry failed: ${(e as Error).message}` });
       }
+    },
+
+    retryConnection: () => {
+      const s = get();
+      if (s.connState !== "unsupported" || !s.profile || !s.instanceId) return;
+      set({ connState: "connecting" });
+      void openConnection(s.profile, s.instanceId);
     },
 
     abortConnection: () => {
@@ -3653,6 +4914,8 @@ export const useAppStore = create<AppState>((set, get) => {
         rewindCapable: false,
         rewindMark: null,
         sessionStates: {},
+        ...backgroundResetPatch(),
+        ...queueResetPatch(),
         loadingSession: false,
         isRunning: false,
       });
@@ -3840,22 +5103,35 @@ export const useAppStore = create<AppState>((set, get) => {
         );
         return res !== null;
       }
+      // No owning instance to route through: the run must be one this
+      // connection already lists for the session. V2 has no
+      // `session/cancelBackgroundTask`; a run is cancelled through its tool
+      // call, and the registration's task id is what ties it to the run id.
       const conn = acp;
       if (!conn) {
         get().notify("stop run failed: not connected");
         return false;
       }
+      const task = get().background[sessionId]?.tasks.find(
+        (t): t is WorkflowTask => t.type === "tool_call" && t.taskId === runId && t.cancellable,
+      );
+      if (!task) {
+        get().notify("stop run failed: run not found or already settled");
+        return false;
+      }
       try {
-        const result = (await conn.request("session/cancelBackgroundTask", {
+        await conn.request("tool_call/cancel", {
           sessionId,
-          taskId: runId,
-        })) as { cancelled?: boolean } | null;
-        if (result?.cancelled !== true) {
-          get().notify("stop run failed: run not found or already settled");
-          return false;
-        }
+          toolCallId: task.toolCallId,
+        });
+        updateBackgroundTask(sessionId, task, (t) => ({ ...t, cancellable: false }));
         return true;
       } catch (e) {
+        if (e instanceof AcpRequestError && e.code === -32602) {
+          // Unknown or already finished: a card still showing the run live
+          // missed its end.
+          updateBackgroundTask(sessionId, task, () => null);
+        }
         get().notify(
           `stop run failed: ${e instanceof Error ? e.message : String(e)}`,
         );

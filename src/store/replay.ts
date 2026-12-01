@@ -22,6 +22,15 @@ import {
 export const REPLAY_TAIL_LIMIT = 30;
 export const EARLIER_PAGE_LIMIT = 50;
 
+// V2 spells the option id `configId`; the store keeps its `id` spelling. Every
+// wire entry point (attach answer, option update, set answer) goes through here.
+export function configOptionsFromWire(raw: unknown): ConfigOption[] {
+  if (!Array.isArray(raw)) return [];
+  return (raw as Array<Omit<ConfigOption, "id"> & { configId?: string; id?: string }>).map(
+    ({ configId, id, ...rest }) => ({ ...rest, id: id ?? configId ?? "" }),
+  );
+}
+
 // Per-session replay cache: a wake-reconnect or a switch back paints the
 // snapshot instantly and reconciles with a metadata-only attach (limit 0)
 // instead of a full tail replay. Module-level on purpose — it never drives a
@@ -335,6 +344,34 @@ export function applyOne(
 } | null {
   const kind = u.sessionUpdate;
 
+  if (kind === "user_message" || kind === "agent_message" || kind === "agent_thought") {
+    // A whole message (V2): the bridge echoes an inserted user message under
+    // the backend's id — the sender's optimistic bubble already shows that
+    // text under the id it adopted from the prompt response, so an identical
+    // text part means "already rendered".
+    const role = kind === "user_message" ? "user" : "assistant";
+    const text = contentText(u.content);
+    if (!text) return null;
+    const wireId = typeof u.messageId === "string" && u.messageId ? u.messageId : null;
+    const existing = wireId ? msgs.find((m) => m.id === wireId) : undefined;
+    if (existing?.parts.some((p) => p.type === "text" && p.text === text)) {
+      return null;
+    }
+    let next = appendChunkMessage(
+      msgs,
+      u,
+      role,
+      text,
+      kind === "agent_thought" ? "thought" : "text",
+    );
+    if (role === "user" && wireId) {
+      // A live user message is addressable too (V2: the wire id IS the
+      // backend's message id) — the rewind gate reads `mid`.
+      const i = next.findIndex((m) => m.id === wireId && !m.mid);
+      if (i >= 0) next = patchMessage(next, i, { ...next[i], mid: wireId });
+    }
+    return { messages: next };
+  }
   if (kind === "user_message_chunk" || kind === "agent_message_chunk") {
     const role = kind === "user_message_chunk" ? "user" : "assistant";
     const text = contentText(u.content);
@@ -365,7 +402,13 @@ export function applyOne(
       messages: appendChunkMessage(msgs, u, "assistant", text, "thought"),
     };
   }
-  if (kind === "tool_call") {
+  // V2 has only `tool_call_update` (upsert semantics): an update for a card
+  // nobody created yet is the creation (streaming arguments arrive this way).
+  if (
+    kind === "tool_call" ||
+    (kind === "tool_call_update" &&
+      !findToolCallPartIndex(msgs, String(u.toolCallId ?? "")))
+  ) {
     const updateMeta = u._meta as
       | {
           claudeCode?: { toolName?: unknown };
@@ -380,19 +423,26 @@ export function applyOne(
       typeof updateMeta.zcode.kind === "string"
         ? updateMeta.zcode.kind
         : null;
+    // Streaming arguments (V2 `_meta.zcode.partialInput`).
+    const partialInput = (
+      updateMetaOf(u)?.zcode as { partialInput?: unknown } | undefined
+    )?.partialInput;
     // The bridge ships the plan/question text as the tool_call's initial
     // content — keep it in detail so approval cards can show it.
     const part = {
       type: "tool-call" as const,
       toolCallId: String(u.toolCallId ?? ""),
-      toolName: String(u.title ?? "tool"),
+      toolName: String(u.title ?? u.name ?? "tool"),
       detail: contentText(u.content),
       status: String(u.status ?? "pending"),
       ...(typeof u.kind === "string" ? { kind: u.kind } : {}),
       ...(fold ? { foldKind: fold } : {}),
       ...(typeof meta?.toolName === "string"
         ? { rawName: meta.toolName }
-        : {}),
+        : typeof u.name === "string"
+          ? { rawName: u.name }
+          : {}),
+      ...(typeof partialInput === "string" ? { partialInput } : {}),
       ...(() => {
         // Filled at creation only: an update never carries rawInput.
         const ri = rawInputText(u.rawInput);
@@ -478,10 +528,17 @@ export function applyOne(
     // Terminal-channel Bash (enabled while an editor client is attached):
     // output streams as _meta.terminal_output.data deltas — append them so
     // the card keeps its output; the terminal_exit update then only closes.
-    const termData = (
-      u._meta as { terminal_output?: { data?: unknown } } | undefined
-    )?.terminal_output?.data;
+    const updateMeta = u._meta as
+      | {
+          terminal_output?: { data?: unknown };
+          zcode?: { terminalOutput?: { data?: unknown }; partialInput?: unknown };
+          claudeCode?: { toolName?: unknown };
+        }
+      | undefined;
+    // V1 spelled it `_meta.terminal_output`; V2 keeps it under `_meta.zcode`.
+    const termData = updateMeta?.terminal_output?.data ?? updateMeta?.zcode?.terminalOutput?.data;
     const termText = typeof termData === "string" ? termData : null;
+    const partialInput = updateMeta?.zcode?.partialInput;
     // Non-terminal tools may carry a rawOutput string without content blocks.
     const rawOut = typeof u.rawOutput === "string" ? u.rawOutput : null;
     // An update carrying content blocks REPLACES the whole collection
@@ -512,6 +569,16 @@ export function applyOne(
                   ? p.detail + termText
                   : chunk || rawOut || p.detail,
                 status: status ?? p.status,
+                // V2 upserts: a later update may complete the card's identity.
+                ...(typeof u.title === "string" ? { toolName: u.title } : {}),
+                ...(typeof u.kind === "string" ? { kind: u.kind } : {}),
+                ...(typeof u.name === "string" ? { rawName: u.name } : {}),
+                ...(!p.rawInput && rawInputText(u.rawInput)
+                  ? { rawInput: rawInputText(u.rawInput) }
+                  : {}),
+                ...(partialInput !== undefined
+                  ? { partialInput: typeof partialInput === "string" ? partialInput : null }
+                  : {}),
                 ...(hasContent
                   ? { diffs: diffBlocks.length ? diffBlocks : undefined }
                   : {}),
@@ -525,10 +592,15 @@ export function applyOne(
     }
     return null;
   }
-  if (kind === "plan") {
+  if (kind === "plan" || kind === "plan_update") {
     // Plan updates are full snapshots; render the latest one as a live
-    // status area outside the message stream.
-    const raw = Array.isArray(u.entries) ? u.entries : [];
+    // status area outside the message stream. (V2 nests the entries under
+    // `plan`.)
+    const raw = Array.isArray(u.entries)
+      ? u.entries
+      : Array.isArray((u.plan as { entries?: unknown[] } | undefined)?.entries)
+        ? (u.plan as { entries: unknown[] }).entries
+        : [];
     const entries = raw
       .map((e) => {
         const entry = e as { content?: string; status?: string };
@@ -542,10 +614,11 @@ export function applyOne(
       .filter((e) => e.content);
     return { planEntries: entries.length ? entries : null };
   }
+  if (kind === "plan_removed") {
+    return { planEntries: null };
+  }
   if (kind === "config_option_update") {
-    const opts = Array.isArray(u.configOptions)
-      ? (u.configOptions as ConfigOption[])
-      : null;
+    const opts = Array.isArray(u.configOptions) ? configOptionsFromWire(u.configOptions) : null;
     return opts ? { configOptions: opts } : null;
   }
   if (kind === "current_mode_update") {
@@ -573,8 +646,109 @@ export function applyOne(
     );
     return { availableCommands: commands };
   }
+  if (kind === "cursor_update") {
+    // A fork cursor after a user message (V2): remember it on the message so
+    // "fork from here" can name it.
+    const anchor = u.anchor as { type?: string; messageId?: unknown } | undefined;
+    if (
+      anchor?.type !== "user_message" ||
+      typeof anchor.messageId !== "string" ||
+      typeof u.cursorId !== "string"
+    )
+      return null;
+    let changed = false;
+    const messages = msgs.map((m) => {
+      if (m.id !== anchor.messageId || m.cursorId === u.cursorId) return m;
+      changed = true;
+      return { ...m, cursorId: u.cursorId as string };
+    });
+    return changed ? { messages } : null;
+  }
+  if (kind === "_zcode_turn_summary") {
+    // The turn header's file-change summary, on the user message that
+    // started the turn; `rowId` + `entityId` address the detail and rewind
+    // queries. The entity is the message's backend id — replayed messages
+    // carry it as `mid` too, so both spellings match.
+    if (typeof u.entityId !== "string") return null;
+    const turnRef =
+      typeof u.rowId === "number"
+        ? { rowId: u.rowId, entityId: u.entityId }
+        : undefined;
+    let changed = false;
+    const messages = msgs.map((m) => {
+      if (m.id !== u.entityId && m.mid !== u.entityId) return m;
+      if (m.fileChanges === u.fileChanges && m.turnRef === turnRef) return m;
+      changed = true;
+      return {
+        ...m,
+        fileChanges: u.fileChanges as ChatMessage["fileChanges"],
+        ...(turnRef ? { turnRef } : {}),
+      };
+    });
+    return changed ? { messages } : null;
+  }
+  if (kind === "compaction_update") {
+    // A compaction's lifecycle row: created when it starts, updated in place
+    // when it ends. A completion that arrives without a start (the client
+    // joined mid-compaction) still leaves a divider.
+    const id = typeof u.compactionId === "string" && u.compactionId ? u.compactionId : "compact";
+    const status = String(u.status ?? "");
+    if (status !== "in_progress" && status !== "completed" && status !== "failed" && status !== "cancelled")
+      return null;
+    const error =
+      (u.error as { message?: unknown } | null)?.message ??
+      (typeof u.error === "string" ? u.error : undefined);
+    const part = {
+      type: "compaction" as const,
+      id,
+      status,
+      ...(status === "completed" && contentText(u.summary)
+        ? { summary: contentText(u.summary) }
+        : {}),
+      ...(typeof error === "string" ? { error } : {}),
+    } satisfies ChatPart;
+    // Newest rows sit at the end: search backwards for the running row.
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const at = msgs[i].parts.findIndex((p) => p.type === "compaction" && p.id === id);
+      if (at < 0) continue;
+      return {
+        messages: patchMessage(msgs, i, {
+          ...msgs[i],
+          parts: msgs[i].parts.map((p, j) => (j === at ? part : p)),
+        }),
+      };
+    }
+    const fresh = newMessage("assistant");
+    return { messages: [...msgs, { ...fresh, parts: [part] }] };
+  }
+  if (kind === "notice") {
+    // A notice line in the transcript; an empty one renders nothing.
+    const text = [u.title, u.description].filter((t) => typeof t === "string").join(" — ");
+    if (!text) return null;
+    const notice = {
+      type: "notice" as const,
+      severity: String(u.severity ?? "info"),
+      text,
+    } satisfies ChatPart;
+    const last = msgs[msgs.length - 1];
+    const lastPart = last?.parts[last.parts.length - 1];
+    if (last?.role === "assistant" && lastPart?.type === "notice") {
+      return {
+        messages: msgs.slice(0, -1).concat({
+          ...last,
+          parts: [...last.parts, notice],
+        }),
+      };
+    }
+    const fresh = newMessage("assistant");
+    return { messages: [...msgs, { ...fresh, parts: [notice] }] };
+  }
   // Unknown kinds (additive-only contract): ignore.
   return null;
+}
+
+function updateMetaOf(u: SessionUpdate): { zcode?: Record<string, unknown> } | undefined {
+  return u._meta as { zcode?: Record<string, unknown> } | undefined;
 }
 
 // ---- session re-entry: merging a tail replay into the painted view ----

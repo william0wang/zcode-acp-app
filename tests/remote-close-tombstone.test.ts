@@ -41,11 +41,11 @@ class FakeWebSocket {
     this.sent.push(frame);
     if (frame.method === "initialize") {
       this.reply(frame.id, {
-        protocolVersion: 1,
-        agentCapabilities: {},
-        agentInfo: { name: "zcode-acp-server", version: "0.44.1" },
+        protocolVersion: 2,
+        capabilities: {},
+        info: { name: "zcode-acp-server", version: "0.44.1" },
       });
-    } else if (frame.method === "session/load") {
+    } else if (frame.method === "session/resume") {
       const intent = (frame.params?._meta as { zcode?: { intent?: unknown } } | undefined)
         ?.zcode?.intent;
       const autoClosed = intent === "auto" && FakeWebSocket.retired.has(String(frame.params?.sessionId));
@@ -135,7 +135,7 @@ test("the session_closed broadcast retires the row and leaves the conversation; 
   // reaches our socket. We leave the conversation and the row is gone.
   ws.server({
     jsonrpc: "2.0",
-    method: "$/zcode/session_closed",
+    method: "_zcode/session_closed",
     params: { sessionId: "sess_1" },
   });
   expect(store.getState().activeSessionId).toBeNull();
@@ -150,7 +150,7 @@ test("the session_closed broadcast retires the row and leaves the conversation; 
   // A copy for a session we do not hold is a no-op beyond the row drop.
   ws.server({
     jsonrpc: "2.0",
-    method: "$/zcode/session_closed",
+    method: "_zcode/session_closed",
     params: { sessionId: "sess_other" },
   });
   expect(store.getState().activeSessionId).toBeNull();
@@ -167,7 +167,7 @@ test("the session_closed broadcast retires the row and leaves the conversation; 
   // The user default stays implicit: a picked session's load carries no
   // intent key at all (the old wire shape an old bridge expects).
   const userLoad = FakeWebSocket.current!.sent.find(
-    (f) => f.method === "session/load" && f.params?.sessionId === "sess_1",
+    (f) => f.method === "session/resume" && f.params?.sessionId === "sess_1",
   )!;
   expect(
     (userLoad.params?._meta as { zcode?: Record<string, unknown> })?.zcode?.intent,
@@ -194,7 +194,7 @@ test("a missed broadcast is caught by the AUTO reconnect replay: sessionClosed r
       expect(
         FakeWebSocket.current!.sent.some(
           (f) =>
-            f.method === "session/load" &&
+            f.method === "session/resume" &&
             f.params?.sessionId === "sess_1" &&
             (f.params?._meta as { zcode?: { intent?: string } })?.zcode?.intent === "auto",
         ),

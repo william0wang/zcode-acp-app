@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
   type ReactNode,
+  type RefObject,
 } from "react";
 import {
   ActionBarPrimitive,
@@ -36,15 +37,20 @@ import {
   ChevronUp,
   Columns2,
   Copy,
+  FileDiff,
   FilePen,
   FileText,
   Folder,
+  GitBranch,
   Globe,
   History,
   ImagePlus,
   Layers,
   ListChecks,
+  Paperclip,
+  Pause,
   Pencil,
+  Play,
   Quote,
   RotateCcw,
   Search,
@@ -58,8 +64,17 @@ import {
 import { useTranslation } from "react-i18next";
 import "highlight.js/styles/github-dark.css";
 import { useAppStore } from "../store/appStore";
+import {
+  isQueueItemAtRest,
+  isQueueItemEditable,
+  queueAllows,
+  queueBusyKey,
+  queueItemText,
+} from "../store/serverQueue";
 import { MarkdownText } from "../components/Markdown";
+import { ChangeDetailSheet } from "../components/ChangeDetailSheet";
 import { Spinner } from "../components/Spinner";
+import { useLongPress } from "../components/SessionList";
 import { Sheet } from "../ui";
 import { haptic } from "../lib/haptic";
 import { MAX_IMAGES, attachmentDataUrl, prepareImage } from "../lib/image";
@@ -69,9 +84,30 @@ import type {
   AttachmentDraft,
   ChatMessage,
   FsEntry,
+  ServerQueueItem,
+  ServerQueueView,
+  ToolCallPart,
 } from "../lib/types";
 
 // ACP chat model -> assistant-ui message model (the ACP runtime adapter).
+
+// A tool part as ToolCard reads it (`args` must be JSON-clean: diffs ride as
+// a serialized array). Shared with the subagent transcript sheet.
+export function toolCardArgs(p: ToolCallPart): ToolCardArgs {
+  return {
+    detail: p.detail,
+    title: p.toolName,
+    // ACP status, for the aggregated tool-run summary (the assistant-ui
+    // part status says nothing about a call the app marked failed).
+    status: p.status,
+    ...(p.kind ? { kind: p.kind } : {}),
+    ...(p.rawName ? { rawName: p.rawName } : {}),
+    ...(p.rawInput ? { rawInput: p.rawInput } : {}),
+    ...(p.partialInput ? { partialInput: p.partialInput } : {}),
+    ...(p.foldKind ? { foldKind: p.foldKind } : {}),
+    ...(p.diffs ? { diffs: JSON.stringify(p.diffs) } : {}),
+  };
+}
 
 // The runtime re-converts EVERY message on every store write (replay batches,
 // streaming deltas). Without a cache each conversion mints fresh objects, so
@@ -99,23 +135,25 @@ const convertMessage = (m: ChatMessage): ThreadMessageLike => {
       if (p.type === "image") {
         return { type: "image" as const, image: p.image };
       }
+      if (p.type === "notice") {
+        // A divider line (V2 notice): plain text, marked so the row can
+        // render it in the muted system style.
+        return { type: "text" as const, text: p.text, _meta: { notice: p.severity } };
+      }
+      if (p.type === "compaction") {
+        // The row carries its own state in _meta; the summary is not the
+        // part's text, or the message's copy action would offer it.
+        return {
+          type: "text" as const,
+          text: "",
+          _meta: { compaction: { status: p.status, summary: p.summary, error: p.error } },
+        };
+      }
       return {
         type: "tool-call" as const,
         toolCallId: p.toolCallId,
         toolName: p.toolName,
-        // args must be JSON-clean: diffs ride as a serialized array.
-        args: {
-          detail: p.detail,
-          title: p.toolName,
-          // ACP status, for the aggregated tool-run summary (the assistant-ui
-          // part status says nothing about a call the app marked failed).
-          status: p.status,
-          ...(p.kind ? { kind: p.kind } : {}),
-          ...(p.rawName ? { rawName: p.rawName } : {}),
-          ...(p.rawInput ? { rawInput: p.rawInput } : {}),
-          ...(p.foldKind ? { foldKind: p.foldKind } : {}),
-          ...(p.diffs ? { diffs: JSON.stringify(p.diffs) } : {}),
-        },
+        args: toolCardArgs(p),
         result: p.status === "completed" ? p.detail : p.status,
       };
     }),
@@ -154,7 +192,9 @@ const TOOL_FOLD_META: Record<string, { icon: LucideIcon; className: string }> =
     "tool-transcript": { icon: History, className: "text-dim" },
   };
 
-interface ToolCardArgs {
+// A type alias, not an interface: assistant-ui's `args` wants a JSON object
+// (an index signature), which only an object-literal type carries implicitly.
+type ToolCardArgs = {
   detail?: string;
   kind?: string;
   rawName?: string;
@@ -163,7 +203,8 @@ interface ToolCardArgs {
   status?: string;
   foldKind?: string;
   diffs?: string;
-}
+  partialInput?: string;
+};
 
 function parseDiffs(raw: string | undefined): AcpDiffContent[] {
   if (!raw) return [];
@@ -313,7 +354,9 @@ function ToolCardBody({
   );
 }
 
-function ToolCard({ part }: { part: { toolName: string; args?: unknown } }) {
+// Exported for the subagent transcript sheet (`SubagentSheet`), which
+// renders a child session's tool cards read-only.
+export function ToolCard({ part }: { part: { toolName: string; args?: unknown } }) {
   const { t } = useTranslation();
   const a = (part.args ?? {}) as ToolCardArgs;
   const detail = a.detail ?? "";
@@ -337,10 +380,13 @@ function ToolCard({ part }: { part: { toolName: string; args?: unknown } }) {
         );
   // A live call with no output yet: the input is all there is to show — a
   // sub-agent dispatch streams nothing until it finishes, so without this
-  // its expanded card is an empty fold.
+  // its expanded card is an empty fold. While the arguments themselves are
+  // still streaming (V2 `_meta.zcode.partialInput`) the JSON received so far
+  // stands in for them.
   const liveInput =
     !foldKind && !detail && isRunningStatus(a.status ?? "")
-      ? (a.rawInput ?? null)
+      ? (a.rawInput ??
+        (typeof a.partialInput === "string" && a.partialInput ? a.partialInput : null))
       : null;
   return (
     <details className="group my-2 max-w-full overflow-hidden rounded-xl bg-hover text-xs">
@@ -581,6 +627,8 @@ const UserMessage = memo(function UserMessage({
   notice,
   images,
   editMid,
+  turnSummary,
+  cursorId,
 }: {
   collapsed?: boolean;
   notice?: { status: string; summary: string };
@@ -589,14 +637,28 @@ const UserMessage = memo(function UserMessage({
   /** Rewind handle when this is the latest user message on a rewind-capable
    *  bridge — presence arms the edit-resend action (requirements 0.1). */
   editMid?: string;
+  /** The turn this message started changed files (V2 turn summary), with
+   *  the handle its change-detail sheet needs. */
+  turnSummary?: {
+    additions?: number;
+    deletions?: number;
+    files?: number;
+    turnRef: { rowId: number; entityId: string };
+  };
+  /** The fork cursor announced after this message: arms "fork from here". */
+  cursorId?: string;
 }) {
   const { t } = useTranslation();
   const notify = useAppStore((s) => s.notify);
   const setComposerPrefill = useAppStore((s) => s.setComposerPrefill);
   const onEditMessage = useAppStore((s) => s.editUserMessage);
+  const activeSessionId = useAppStore((s) => s.activeSessionId);
+  const openChangeDetail = useAppStore((s) => s.openChangeDetail);
+  const forkFrom = useAppStore((s) => s.forkFrom);
   const [zoom, setZoom] = useState<number | null>(null);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
+  const [actions, setActions] = useState(false);
   // An image-only prompt has no text for the copy action to write — hide the
   // dead button (desktop parity: workbench.rs gates the same way).
   const hasText = useAuiState((s) =>
@@ -610,17 +672,27 @@ const UserMessage = memo(function UserMessage({
       .join("\n"),
   );
 
-  // Long-press copy: the bubble is plain text, so the rendered text is the
-  // source (assistant-side copying uses ActionBarPrimitive on markdown source).
-  const copyFrom = (e: React.MouseEvent<HTMLElement>) => {
-    e.preventDefault();
-    const text = e.currentTarget.innerText.trim();
-    if (!text) return;
+  // Copy: from the trailing button, or from the long-press sheet. The bubble
+  // is plain text, so the parts are the source (assistant-side copying uses
+  // ActionBarPrimitive on markdown source).
+  const copyText = (value: string) => {
+    if (!value.trim()) return;
     void navigator.clipboard
-      .writeText(text)
+      .writeText(value)
       .then(() => notify(t("chat.copied")))
       .catch(() => notify(t("chat.copyFailed")));
   };
+  // Long-press opens the bubble's actions — mobile's context menu, the same
+  // gesture as the session rows. Forking needs the cursor the bridge
+  // announced after this message; without one the sheet is copy-only.
+  const press = useLongPress(
+    hasText
+      ? () => {
+          haptic();
+          setActions(true);
+        }
+      : undefined,
+  );
   if (notice) {
     return (
       <MessagePrimitive.Root className="flex min-w-0 justify-center">
@@ -660,7 +732,7 @@ const UserMessage = memo(function UserMessage({
   return (
     <MessagePrimitive.Root className="flex min-w-0 animate-msg-in flex-col items-end">
       <div
-        onContextMenu={copyFrom}
+        {...press}
         className="max-w-[85%] min-w-0 break-words whitespace-pre-wrap rounded-[22px] rounded-br-md bg-raised px-4 py-2.5 text-sm text-ink select-none"
       >
         <MessagePrimitive.Parts>
@@ -730,6 +802,61 @@ const UserMessage = memo(function UserMessage({
           )}
         </ActionBarPrimitive.Root>
       )}
+      {/* The turn this message started changed files (V2 turn summary): the
+          chip opens the change-detail sheet, with the file rewind from there. */}
+      {turnSummary && activeSessionId && (
+        <button
+          type="button"
+          onClick={() => {
+            haptic();
+            openChangeDetail(activeSessionId, turnSummary.turnRef);
+          }}
+          className="mt-1 flex items-center gap-1.5 self-end rounded-full border border-hairline bg-surface px-2.5 py-1 text-2xs text-dim active:bg-active"
+        >
+          <FileDiff className="size-3 text-info" />
+          {t("chat.changedFiles", { n: turnSummary.files ?? 0 })}
+          {Boolean(turnSummary.additions) && (
+            <span className="font-medium text-success">+{turnSummary.additions}</span>
+          )}
+          {Boolean(turnSummary.deletions) && (
+            <span className="font-medium text-danger">−{turnSummary.deletions}</span>
+          )}
+        </button>
+      )}
+      {actions && (
+        <Sheet open blocking onClose={() => setActions(false)}>
+          <div className="flex flex-col gap-2 pb-1 pt-3">
+            <button
+              onClick={() => {
+                copyText(text);
+                setActions(false);
+              }}
+              className="rounded-xl bg-ink px-4 py-3 text-sm font-semibold text-canvas active:brightness-90"
+            >
+              {t("chat.copy")}
+            </button>
+            {cursorId && activeSessionId && (
+              <button
+                onClick={() => {
+                  haptic();
+                  setActions(false);
+                  void forkFrom(activeSessionId, cursorId);
+                }}
+                className="flex items-center justify-center gap-2 rounded-xl bg-raised px-4 py-3 text-sm font-medium text-ink ring-1 ring-inset ring-hairline hover:bg-hover active:bg-active"
+              >
+                <GitBranch className="size-4 text-faint" />
+                {t("chat.forkHere")}
+              </button>
+            )}
+            <button
+              onClick={() => setActions(false)}
+              className="rounded-xl bg-raised px-4 py-3 text-sm font-medium text-ink ring-1 ring-inset ring-hairline hover:bg-hover active:bg-active"
+            >
+              {t("common.cancel")}
+            </button>
+          </div>
+        </Sheet>
+      )}
       {zoom != null && images && (
         <Lightbox
           open
@@ -786,6 +913,57 @@ const UserMessage = memo(function UserMessage({
   );
 });
 
+// A context compaction in the transcript (V2 `compaction_update`): a spinner
+// row while it runs, a divider once it ended. Only a replayed compaction
+// carries its summary — the live completion reports the outcome alone.
+function CompactionRow({
+  status,
+  summary,
+  error,
+}: {
+  status: string;
+  summary?: string;
+  error?: string;
+}) {
+  const { t } = useTranslation();
+  if (status === "in_progress") {
+    return (
+      <div className="flex items-center justify-center gap-2 py-1.5 text-xs text-faint">
+        <Spinner className="size-3.5" />
+        {t("chat.compacting")}
+      </div>
+    );
+  }
+  const label =
+    status === "failed"
+      ? t("chat.compactionFailed")
+      : status === "cancelled"
+        ? t("chat.compactionCancelled")
+        : t("chat.compacted");
+  return (
+    <div className="flex flex-col items-center gap-1 py-1 text-xs text-faint">
+      <div className="flex w-full items-center gap-3">
+        <span className="h-px flex-1 bg-hairline" />
+        {status === "completed" && summary ? (
+          <details className="group max-w-[85%]">
+            <summary className="flex cursor-pointer select-none list-none items-center gap-1 [&::-webkit-details-marker]:hidden">
+              <ChevronDown className="size-3 shrink-0 transition-transform group-open:rotate-180" />
+              {label}
+            </summary>
+            <div className="mt-1.5 max-h-64 overflow-y-auto whitespace-pre-wrap rounded-xl bg-raised px-3 py-2 text-left text-dim">
+              {summary}
+            </div>
+          </details>
+        ) : (
+          <span className={status === "failed" ? "text-warning" : undefined}>{label}</span>
+        )}
+        <span className="h-px flex-1 bg-hairline" />
+      </div>
+      {status === "failed" && error && <span className="text-warning">{error}</span>}
+    </div>
+  );
+}
+
 // Assistant replies render full-width without a bubble — markdown (code,
 // lists) reads far better unconfined; only the user side gets a bubble.
 // A trailing copy action (library primitive, ADR 0004) copies the message's
@@ -838,8 +1016,22 @@ const AssistantMessage = memo(function AssistantMessage({
                 return part.text ? (
                   <p className="whitespace-pre-wrap">{part.text}</p>
                 ) : null;
-              case "text":
+              case "text": {
+                // A compaction row rides a text part (see convertMessage).
+                const compaction = (
+                  part as { _meta?: { compaction?: { status: string; summary?: string; error?: string } } }
+                )._meta?.compaction;
+                if (compaction) {
+                  return (
+                    <CompactionRow
+                      status={compaction.status}
+                      summary={compaction.summary}
+                      error={compaction.error}
+                    />
+                  );
+                }
                 return part.text ? <MarkdownText text={part.text} /> : null;
+              }
               case "tool-call":
                 return <ToolCard part={part} />;
               case "indicator":
@@ -924,17 +1116,38 @@ function Composer() {
   const { t } = useTranslation();
   const commands = useAppStore((s) => s.availableCommands);
   const isRunning = useAppStore((s) => s.isRunning);
+  const activeSessionId = useAppStore((s) => s.activeSessionId);
   const sendPrompt = useAppStore((s) => s.sendPrompt);
   const forceSendPending = useAppStore((s) => s.forceSendPending);
   const notify = useAppStore((s) => s.notify);
   const fsCapable = useAppStore((s) => s.fsCapable);
   const fsList = useAppStore((s) => s.fsList);
   const instanceId = useAppStore((s) => s.instanceId);
-  // Queue depth of the active session — an empty-composer Enter with a
-  // non-empty queue force-sends its head instead of doing nothing.
-  const pendingCount = useAppStore((s) =>
-    s.activeSessionId ? (s.pendingPrompts[s.activeSessionId]?.length ?? 0) : 0,
+  // What is waiting to be sent — the outbox plus upstream's queue: an
+  // empty-composer Enter with anything queued send-nows the first of it.
+  const pendingCount = useAppStore((s) => {
+    if (!s.activeSessionId) return 0;
+    return (
+      (s.pendingPrompts[s.activeSessionId]?.length ?? 0) +
+      (s.serverQueues[s.activeSessionId]?.queue.items.length ?? 0)
+    );
+  });
+  // Queue edit mode (ADR-0011 R6): the composer rewrites a queued item in
+  // place — upstream's composer edit mode. The item is frozen in the queue
+  // meanwhile; a send goes to the edit, not to a new prompt.
+  const queueEditing = useAppStore((s) => s.queueEditing);
+  const cancelQueueEdit = useAppStore((s) => s.cancelQueueEdit);
+  const queueView = useAppStore((s) =>
+    s.activeSessionId != null ? s.serverQueues[s.activeSessionId] : undefined,
   );
+  const editOn =
+    queueEditing != null &&
+    queueEditing.sessionId === activeSessionId &&
+    queueEditing.phase !== "locking";
+  const editTarget =
+    editOn && queueView
+      ? queueView.queue.items.find((i) => i.queueItemId === queueEditing.queueItemId)
+      : undefined;
   const { value, setText } = unstable_useComposerInput();
   const [highlight, setHighlight] = useState(0);
   const [dismissedToken, setDismissedToken] = useState<string | null>(null);
@@ -957,12 +1170,66 @@ function Composer() {
   const [images, setImages] = useState<AttachmentDraft[]>([]);
   const galleryRef = useRef<HTMLInputElement | null>(null);
 
+  // Draft completion (V2 `_zcode/input_prediction`, ADR-0011 R7): every
+  // change to the draft asks the store, which waits out the typing pause.
+  const connState = useAppStore((s) => s.connState);
+  const suggestions = useAppStore((s) => s.suggestions);
+  const prediction = useAppStore((s) => s.prediction);
+  const requestPrediction = useAppStore((s) => s.requestPrediction);
+  useEffect(() => {
+    if (!activeSessionId || editOn || connState !== "open") return;
+    requestPrediction(value);
+  }, [value, activeSessionId, editOn, connState, requestPrediction]);
+  // The offer counts only for exactly the draft it continued.
+  const ghost =
+    prediction &&
+    prediction.sessionId === activeSessionId &&
+    prediction.draft === value &&
+    value.length > 0 &&
+    !editOn
+      ? prediction
+      : null;
+  const ghostRef = useRef<HTMLDivElement | null>(null);
+  const acceptGhost = () => {
+    if (!ghost) return;
+    haptic();
+    setText(ghost.draft + ghost.text);
+  };
+
   // The workflow "create via conversation" entry stages its prompt here
   // (server ADR-0029: prefill the draft, never auto-send). Consumed exactly
   // once — the clear must happen in the same commit, or a re-render would
   // re-apply the text over whatever the user typed in between.
   const composerPrefill = useAppStore((s) => s.composerPrefill);
   const clearComposerPrefill = useAppStore((s) => s.clearComposerPrefill);
+  // The draft being typed is stashed on the way into a queue edit and
+  // restored on the way out (the rewrite itself was cleared for sending, or
+  // handed back as a new message). Declared above the prefill effect: both
+  // fire in the same commit, and the stash must read the composer before
+  // the item's text replaces it.
+  const editWasOn = useRef(false);
+  const editStash = useRef<{
+    sessionId: string;
+    text: string;
+    images: AttachmentDraft[];
+  } | null>(null);
+  useEffect(() => {
+    if (editOn === editWasOn.current) return;
+    editWasOn.current = editOn;
+    if (editOn) {
+      editStash.current = { sessionId: activeSessionId ?? "", text: value, images };
+      setImages([]);
+    } else if (editStash.current) {
+      // Never into another session's composer.
+      if (editStash.current.sessionId === activeSessionId) {
+        setText(editStash.current.text);
+        setImages(editStash.current.images);
+      }
+      editStash.current = null;
+    }
+    // value/images are read at the transition only.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editOn]);
   useEffect(() => {
     if (!composerPrefill) return;
     setText(composerPrefill.text);
@@ -1113,6 +1380,13 @@ function Composer() {
       }
       return;
     }
+    // Tab accepts the draft completion on offer (a tap on it does the same).
+    if (ghost && e.key === "Tab" && !e.shiftKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      acceptGhost();
+      return;
+    }
     if (!open) {
       if (e.key === "Enter" && !e.shiftKey) {
         if (COARSE_POINTER) {
@@ -1173,6 +1447,12 @@ function Composer() {
   };
 
   const addFiles = async (files: FileList | File[]) => {
+    // A queued item is rewritten with text alone: its attachments stay as
+    // they are (the queued path carries references this client cannot mint).
+    if (editOn) {
+      notify(t("chat.queueEditNoImages"));
+      return;
+    }
     const picked: AttachmentDraft[] = [];
     for (const f of Array.from(files)) {
       if (images.length + picked.length >= MAX_IMAGES) {
@@ -1300,6 +1580,51 @@ function Composer() {
           ))}
         </div>
       )}
+      {/* The edit strip (upstream's composer edit mode): the send below
+          rewrites the frozen queue item; Cancel hands it back unfrozen and
+          restores the draft that was being typed. */}
+      {editOn && (
+        <div className="mb-2 flex items-center gap-2 rounded-2xl bg-raised px-3 py-2 ring-1 ring-inset ring-hairline">
+          <Pencil className="size-3.5 shrink-0 text-faint" />
+          <span className="min-w-0 flex-1 text-xs text-dim">
+            {editTarget ? t("chat.queueEditingQueued") : t("chat.queueEditTargetGone")}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              haptic();
+              cancelQueueEdit();
+            }}
+            className="shrink-0 text-xs font-medium text-dim active:text-ink"
+          >
+            {t("common.cancel")}
+          </button>
+        </div>
+      )}
+      {/* Next-input suggestions (V2 `prompt_suggestions_update`): offered
+          for an idle session with an empty composer; a tap sends one. */}
+      {suggestions &&
+        suggestions.sessionId === activeSessionId &&
+        !isRunning &&
+        !editOn &&
+        value.trim() === "" &&
+        images.length === 0 && (
+          <div className="mb-2 flex gap-1.5 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+            {suggestions.texts.map((text) => (
+              <button
+                key={text}
+                type="button"
+                onClick={() => {
+                  haptic();
+                  void sendPrompt(text);
+                }}
+                className="max-w-[75vw] shrink-0 truncate rounded-full border border-hairline bg-surface px-3 py-1.5 text-xs text-dim active:bg-active"
+              >
+                {text}
+              </button>
+            ))}
+          </div>
+        )}
       <ComposerPrimitive.Root
         onKeyDownCapture={onKeyDownCapture}
         className="flex items-end gap-1.5 rounded-[26px] bg-raised p-1.5 pl-4 ring-1 ring-inset ring-hairline"
@@ -1317,35 +1642,69 @@ function Composer() {
         />
         {/* type="button" — inside the composer <form>, an untyped button
             defaults to submit and would fire the draft off on tap. */}
-        <button
-          type="button"
-          onClick={() => galleryRef.current?.click()}
-          aria-label={t("chat.attach")}
-          className="flex size-9 shrink-0 items-center justify-center rounded-full text-dim hover:bg-hover active:bg-active"
-        >
-          <ImagePlus className="size-5" />
-        </button>
+        {!editOn && (
+          <button
+            type="button"
+            onClick={() => galleryRef.current?.click()}
+            aria-label={t("chat.attach")}
+            className="flex size-9 shrink-0 items-center justify-center rounded-full text-dim hover:bg-hover active:bg-active"
+          >
+            <ImagePlus className="size-5" />
+          </button>
+        )}
         {/* leading-5 + py-2 = 36px: the single-line input matches the size-9
             buttons exactly, so items-end aligns them instead of dropping
             them below the inherited-1.5 text line. */}
-        <ComposerPrimitive.Input
-          ref={inputRef}
-          rows={1}
-          placeholder={t("chat.inputPlaceholder")}
-          onPaste={onPaste}
-          onCompositionStart={() => (composingRef.current = true)}
-          onCompositionEnd={() => {
-            composingRef.current = false;
-            composeEndedAtRef.current = Date.now();
-          }}
-          // select covers caret moves (click, arrow keys); input covers
-          // typing — Android WebView does not fire select per keystroke, and
-          // a caret stuck at 0 strands the "/" menu at the draft's start
-          // (the one position where 0 happens to be correct).
-          onSelect={(e) => setCaret(e.currentTarget.selectionStart ?? 0)}
-          onInput={(e) => setCaret(e.currentTarget.selectionStart ?? 0)}
-          className="max-h-32 min-h-9 flex-1 resize-none bg-transparent py-2 text-[15px] leading-5 text-ink placeholder:text-faint focus:outline-none"
-        />
+        <div className="relative min-w-0 flex-1">
+          <ComposerPrimitive.Input
+            ref={inputRef}
+            rows={1}
+            placeholder={t("chat.inputPlaceholder")}
+            onPaste={onPaste}
+            onCompositionStart={() => (composingRef.current = true)}
+            onCompositionEnd={() => {
+              composingRef.current = false;
+              composeEndedAtRef.current = Date.now();
+            }}
+            // select covers caret moves (click, arrow keys); input covers
+            // typing — Android WebView does not fire select per keystroke, and
+            // a caret stuck at 0 strands the "/" menu at the draft's start
+            // (the one position where 0 happens to be correct).
+            onSelect={(e) => setCaret(e.currentTarget.selectionStart ?? 0)}
+            onInput={(e) => setCaret(e.currentTarget.selectionStart ?? 0)}
+            // The completion layer has no scrollbar of its own: it follows
+            // the text once the draft outgrows the field.
+            onScroll={(e) => {
+              if (ghostRef.current) ghostRef.current.scrollTop = e.currentTarget.scrollTop;
+            }}
+            className="block w-full max-h-32 min-h-9 resize-none bg-transparent px-0.5 py-2 text-[15px] leading-5 text-ink placeholder:text-faint focus:outline-none"
+          />
+          {/* The draft completion (V2 input prediction) is laid out after an
+              invisible copy of the draft, in the field's own box and
+              typography, so it reads as grey text where the caret is. The
+              field itself is untouched: its text, selection, caret and IME
+              composition stay the platform's. Tap or Tab accepts. */}
+          {ghost && (
+            <div
+              ref={ghostRef}
+              aria-hidden
+              className="pointer-events-none absolute inset-0 overflow-hidden px-0.5 py-2 text-[15px] leading-5"
+            >
+              <span className="invisible select-none whitespace-pre-wrap break-words">
+                {ghost.draft}
+              </span>
+              <button
+                type="button"
+                tabIndex={-1}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={acceptGhost}
+                className="pointer-events-auto cursor-pointer whitespace-pre-wrap break-words text-faint"
+              >
+                {ghost.text}
+              </button>
+            </div>
+          )}
+        </div>
         {/* While a turn runs the Send stays a Send: a draft queues as pending
             (sendPrompt routes it), never a dead button. Cancel stops the turn.
             Plain button on purpose — ComposerPrimitive.Send disables itself
@@ -1381,9 +1740,13 @@ function Composer() {
   );
 }
 
-// Queued follow-ups while a turn runs or a replay is still loading: dimmed
-// user bubbles that go out by themselves when the turn settles / the session
-// attaches — or right away via force-send (which interrupts the current turn).
+// What is waiting to be sent. While connected the list is upstream's own
+// queue (`_zcode/queue_changed`, ADR-0011 R6): each item a dimmed user bubble
+// with its actions — send now, edit in place, move, delete — under a line for
+// the queue's pause state. Below it the outbox: drafts this client could not
+// hand over yet (offline, replaying, or images the queued path cannot carry)
+// — they go out by themselves once it can, or right away via force-send
+// (which interrupts the current turn).
 function PendingPrompts() {
   const { t } = useTranslation();
   const activeSessionId = useAppStore((s) => s.activeSessionId);
@@ -1393,19 +1756,36 @@ function PendingPrompts() {
   const editPending = useAppStore((s) => s.editPending);
   const loadingSession = useAppStore((s) => s.loadingSession);
   const connState = useAppStore((s) => s.connState);
+  const view = useAppStore((s) =>
+    s.activeSessionId != null ? s.serverQueues[s.activeSessionId] : undefined,
+  );
   const lastRef = useRef<HTMLDivElement | null>(null);
-  // Per-session queue (persisted across switches/restarts) — show only the
-  // active session's drafts.
+  // Per-session (the server view and the outbox are both keyed by session,
+  // and the outbox is persisted across switches/restarts) — show only the
+  // active session's.
+  const items = view?.queue.items ?? [];
   const pendingPrompts =
     (activeSessionId != null ? pendingMap[activeSessionId] : undefined) ?? [];
+  const count = items.length + pendingPrompts.length;
 
   useEffect(() => {
     lastRef.current?.scrollIntoView({ block: "end" });
-  }, [pendingPrompts.length]);
+  }, [count]);
 
-  if (pendingPrompts.length === 0) return null;
+  if (count === 0) return null;
   return (
     <>
+      {view && !view.queue.autoDrain && items.length > 0 && <PausedQueueRow view={view} />}
+      {items.map((item, i) => (
+        <QueuedItem
+          key={item.queueItemId}
+          item={item}
+          view={view!}
+          index={i}
+          count={items.length}
+          lastRef={pendingPrompts.length === 0 && i === items.length - 1 ? lastRef : undefined}
+        />
+      ))}
       {pendingPrompts.map((draft, i) => (
         <div
           key={i}
@@ -1427,10 +1807,10 @@ function PendingPrompts() {
               </div>
             )}
             <span className="mt-1 flex items-center justify-end gap-3 text-2xs">
-              <span className="text-faint">{t("chat.pending")}</span>
+              <span className="text-faint">{t("chat.outboxWaiting")}</span>
               {/* No force-send while replaying (no turn to interrupt — the
-                  queue fires on its own once the attach lands) or while
-                  disconnected (the post-reconnect flush owns the queue). */}
+                  outbox hands itself over once the attach lands) or while
+                  disconnected (the post-reconnect flush owns it). */}
               {!loadingSession && connState === "open" && (
                 <button
                   onClick={() => forceSendPending(i)}
@@ -1459,6 +1839,168 @@ function PendingPrompts() {
         </div>
       ))}
     </>
+  );
+}
+
+// The queue is paused (a stop, a hand pause, or an error): nothing in it goes
+// out by itself until the user resumes it.
+function PausedQueueRow({ view }: { view: ServerQueueView }) {
+  const { t } = useTranslation();
+  const sessionId = useAppStore((s) => s.activeSessionId);
+  const queueSetAutoDrain = useAppStore((s) => s.queueSetAutoDrain);
+  const busy = useAppStore((s) =>
+    sessionId ? s.queueBusy[queueBusyKey(sessionId, "_zcode/queue/setAutoDrain")] === true : false,
+  );
+  const reasonText = {
+    stopped: t("chat.queuePausedStopped"),
+    manual: t("chat.queuePausedManual"),
+    error: t("chat.queuePausedError"),
+  }[view.queue.pauseReason ?? "manual"];
+  return (
+    <div className="flex items-center gap-2 px-1 py-1 text-2xs text-faint">
+      <Pause className="size-3 shrink-0" />
+      <span className="min-w-0 flex-1">{reasonText}</span>
+      <button
+        onClick={() => {
+          haptic();
+          void queueSetAutoDrain(sessionId ?? "", true);
+        }}
+        disabled={busy || sessionId == null}
+        className="flex h-6 shrink-0 items-center gap-1 font-medium text-dim active:text-ink disabled:opacity-30"
+      >
+        <Play className="size-3" />
+        {t("chat.queueResume")}
+      </button>
+    </div>
+  );
+}
+
+// One item of the server queue. The actions follow upstream's own rules: an
+// item frozen for an editor offers only "release" (unless this composer is
+// the editor), one on its way into a turn offers nothing, a queued /compact
+// cannot be edited, and `availability` has the final say.
+function QueuedItem({
+  item,
+  view,
+  index,
+  count,
+  lastRef,
+}: {
+  item: ServerQueueItem;
+  view: ServerQueueView;
+  index: number;
+  count: number;
+  lastRef?: RefObject<HTMLDivElement | null>;
+}) {
+  const { t } = useTranslation();
+  const sessionId = useAppStore((s) => s.activeSessionId);
+  const busy = useAppStore((s) => s.queueBusy[item.queueItemId] === true);
+  const editingHere = useAppStore((s) => s.queueEditing?.queueItemId === item.queueItemId);
+  const queueSendNow = useAppStore((s) => s.queueSendNow);
+  const queueReorder = useAppStore((s) => s.queueReorder);
+  const queueDelete = useAppStore((s) => s.queueDelete);
+  const startQueueEdit = useAppStore((s) => s.startQueueEdit);
+  const queueReleaseEdit = useAppStore((s) => s.queueReleaseEdit);
+  const atRest = isQueueItemAtRest(item);
+  const lockedElsewhere = !!item.editLock && !editingHere;
+  const attachments = Array.isArray(item.attachments) ? item.attachments.length : 0;
+  const iconButton =
+    "flex size-7 items-center justify-center rounded-full text-faint hover:bg-hover active:bg-active disabled:opacity-30";
+  const run = (fn: () => void) => () => {
+    haptic();
+    fn();
+  };
+  const status = !view.queue.autoDrain
+    ? t("chat.queuePausedShort")
+    : atRest
+      ? t("chat.queueWaiting")
+      : t("chat.queueSending");
+  return (
+    <div ref={lastRef} className="flex min-w-0 justify-end opacity-60">
+      <div className="flex max-w-[85%] min-w-0 flex-col break-words whitespace-pre-wrap rounded-[22px] rounded-br-md bg-raised px-4 py-2.5 text-sm text-ink">
+        {queueItemText(item, t("chat.queueCompactItem")) && (
+          <span>{queueItemText(item, t("chat.queueCompactItem"))}</span>
+        )}
+        {attachments > 0 && (
+          <span className="mt-1 flex items-center gap-1 text-2xs text-faint">
+            <Paperclip className="size-3" />
+            {attachments}
+          </span>
+        )}
+        <span className="mt-1 flex items-center justify-end gap-1 text-2xs">
+          <span className="mr-auto text-faint">
+            {`#${index + 1} · ${status}`}
+          </span>
+          {busy ? (
+            <Spinner className="mx-2 my-2 size-3 border" />
+          ) : lockedElsewhere ? (
+            <>
+              <span className="text-faint">{t("chat.queueLockedElsewhere")}</span>
+              <button
+                onClick={run(() => void queueReleaseEdit(sessionId ?? "", item.queueItemId))}
+                className="flex h-7 items-center rounded-full px-1.5 font-medium text-dim active:text-ink"
+              >
+                {t("chat.queueUnlock")}
+              </button>
+            </>
+          ) : editingHere ? (
+            <span className="flex h-7 items-center gap-1 text-faint">
+              <Pencil className="size-3" />
+              {t("chat.queueEditingBelow")}
+            </span>
+          ) : (
+            <>
+              {atRest && queueAllows(view, "sendQueuedNow") && (
+                <button
+                  onClick={run(() => void queueSendNow(sessionId ?? "", item.queueItemId))}
+                  className="flex h-7 items-center gap-1 rounded-full px-1.5 font-medium text-dim hover:bg-hover active:bg-active"
+                >
+                  <Zap className="size-3" />
+                  {t("chat.sendNow")}
+                </button>
+              )}
+              {isQueueItemEditable(item) && queueAllows(view, "queueEdit") && (
+                <button
+                  onClick={run(() => void startQueueEdit(sessionId ?? "", item.queueItemId))}
+                  aria-label={t("chat.editQueued")}
+                  title={t("chat.editQueued")}
+                  className={iconButton}
+                >
+                  <Pencil className="size-3.5" />
+                </button>
+              )}
+              <button
+                onClick={run(() => void queueReorder(sessionId ?? "", item.queueItemId, -1))}
+                disabled={!atRest || index === 0}
+                aria-label={t("chat.queueMoveUp")}
+                title={t("chat.queueMoveUp")}
+                className={iconButton}
+              >
+                <ArrowUp className="size-3.5" />
+              </button>
+              <button
+                onClick={run(() => void queueReorder(sessionId ?? "", item.queueItemId, 1))}
+                disabled={!atRest || index === count - 1}
+                aria-label={t("chat.queueMoveDown")}
+                title={t("chat.queueMoveDown")}
+                className={iconButton}
+              >
+                <ArrowDown className="size-3.5" />
+              </button>
+              <button
+                onClick={run(() => void queueDelete(sessionId ?? "", item.queueItemId))}
+                disabled={!atRest}
+                aria-label={t("chat.discard")}
+                title={t("chat.discard")}
+                className={iconButton}
+              >
+                <X className="size-3.5" />
+              </button>
+            </>
+          )}
+        </span>
+      </div>
+    </div>
   );
 }
 
@@ -1514,6 +2056,23 @@ function Thread({
   const rewindCapable = useAppStore((s) => s.rewindCapable);
   const rewindMark = useAppStore((s) => s.rewindMark);
   const retryTurn = useAppStore((s) => s.retryTurn);
+
+  // Per user message: the turn's file changes with its query handle, and the
+  // fork cursor announced after it (V2). Same stable-identity pattern as the
+  // attachment map.
+  const userTurns = useMemo(() => {
+    const summaries = new Map<
+      string,
+      NonNullable<Parameters<typeof UserMessage>[0]["turnSummary"]>
+    >();
+    const cursors = new Map<string, string>();
+    for (const m of messages) {
+      if (m.role !== "user") continue;
+      if (m.fileChanges && m.turnRef) summaries.set(m.id, { ...m.fileChanges, turnRef: m.turnRef });
+      if (m.cursorId) cursors.set(m.id, m.cursorId);
+    }
+    return { summaries, cursors };
+  }, [messages]);
 
   // Latest-role targets for the rewind actions (latest-only is the wire
   // contract — the buttons exist only there, so the UI never offers an
@@ -1689,6 +2248,8 @@ function Thread({
                   collapsed={collapsedIds.has(message.id)}
                   notice={taskNotices.get(message.id)}
                   images={userImages.get(message.id)}
+                  turnSummary={userTurns.summaries.get(message.id)}
+                  cursorId={userTurns.cursors.get(message.id)}
                   editMid={
                     rewindCapable &&
                     message.id === lastUserId &&
@@ -1894,6 +2455,7 @@ export function ChatView() {
         taskNotices={taskNotices}
         userImages={userImages}
       />
+      <ChangeDetailSheet />
     </AssistantRuntimeProvider>
   );
 }

@@ -39,15 +39,15 @@ class FakeWebSocket {
     this.sent.push(frame);
     if (frame.method === "initialize") {
       this.reply(frame.id, {
-        protocolVersion: 1,
-        agentCapabilities: {},
-        agentInfo: { name: "zcode-acp-server", version: "0.44.0" },
+        protocolVersion: 2,
+        capabilities: {},
+        info: { name: "zcode-acp-server", version: "0.44.0" },
       });
-    } else if (frame.method === "session/load") {
+    } else if (frame.method === "session/resume") {
       this.reply(frame.id, {
         replayMeta: { cursor: "c0", hasMore: true, totalMessages: 99 },
       });
-    } else if (frame.method === "session/load_earlier") {
+    } else if (frame.method === "_zcode/session/load_earlier") {
       this.earlier.push(frame.id as number);
     }
   }
@@ -147,7 +147,7 @@ test("an old bridge (no markers) falls back to buffering the whole window", asyn
   const applied = store.getState().loadEarlier();
   await vi.waitFor(() =>
     expect(
-      ws.sent.some((f) => f.method === "session/load_earlier"),
+      ws.sent.some((f) => f.method === "_zcode/session/load_earlier"),
     ).toBe(true),
   );
 

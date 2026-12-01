@@ -46,7 +46,7 @@ class FakeWebSocket {
     const frame = JSON.parse(data) as Frame;
     this.sent.push(frame);
     if (frame.method === "initialize") {
-      this.reply(frame.id, { protocolVersion: 1, agentCapabilities: {} });
+      this.reply(frame.id, { protocolVersion: 2, capabilities: {} });
     }
   }
 
@@ -240,14 +240,14 @@ test("streaming traffic suppresses the open-state liveness probe", async () => {
   store.getState().wakeProbe();
   await vi.advanceTimersByTimeAsync(0);
   expect(store.getState().connState).toBe("open");
-  expect(ws.sent.filter((f) => f.method === "$/zcode/ping")).toHaveLength(0);
+  expect(ws.sent.filter((f) => f.method === "_zcode/ping")).toHaveLength(0);
 
   // After 30s of silence the probe runs; an unanswered ping (5s budget)
   // tears the zombie down so the reconnect loop takes over.
   await vi.advanceTimersByTimeAsync(31_000);
   store.getState().wakeProbe();
   await vi.advanceTimersByTimeAsync(0);
-  expect(ws.sent.filter((f) => f.method === "$/zcode/ping")).toHaveLength(1);
+  expect(ws.sent.filter((f) => f.method === "_zcode/ping")).toHaveLength(1);
   await vi.advanceTimersByTimeAsync(5_000);
   expect(store.getState().connState).toBe("reconnecting");
 });

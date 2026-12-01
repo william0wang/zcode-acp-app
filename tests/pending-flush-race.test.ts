@@ -41,8 +41,8 @@ class FakeWebSocket {
   send(data: string): void {
     const frame = JSON.parse(data) as Frame;
     if (frame.method === "initialize") {
-      this.reply(frame.id, { protocolVersion: 1, agentCapabilities: {} });
-    } else if (frame.method === "session/load") {
+      this.reply(frame.id, { protocolVersion: 2, capabilities: {} });
+    } else if (frame.method === "session/resume") {
       this.reply(frame.id, {});
     } else if (frame.method === "session/prompt") {
       this.prompts.push(frame.id as number);
@@ -124,8 +124,9 @@ test("queued follow-up bubble must land AFTER the running turn's content", async
   void store.getState().sendPrompt("A", []);
   await vi.waitFor(() => expect(store.getState().isRunning).toBe(true));
 
-  // Queue B while the turn runs.
-  void store.getState().sendPrompt("B", []);
+  // B waits in the outbox while the turn runs (an image draft: a text
+  // follow-up goes straight to the server's queue — ADR-0011 R6).
+  void store.getState().sendPrompt("B", [{ mimeType: "image/png", data: "aGk=" }]);
   expect(store.getState().pendingPrompts["sess_1"]?.[0]?.text).toBe("B");
 
   const ws = FakeWebSocket.current!;
@@ -141,16 +142,23 @@ test("queued follow-up bubble must land AFTER the running turn's content", async
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text },
         },
-      },
-    });
-  chunk("HEAD-OF-TURN-A");
-  chunk("TAIL-OF-TURN-A");
-  ws.server({
-    jsonrpc: "2.0",
-    method: "$/zcode/turnState",
-    params: { sessionId: "sess_1", running: false },
-  });
-  ws.settlePrompt(); // A settles -> finally flushes the queue -> B is sent
+        },
+      });
+    // The turn-end snapshot (V2 answers `session/prompt` at insertion; the
+    // idle `state_update` ends the turn — ADR-0011).
+    const turnEnd = () =>
+      ws.server({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "sess_1",
+          update: { sessionUpdate: "state_update", state: "idle" },
+        },
+      });
+    chunk("HEAD-OF-TURN-A");
+    chunk("TAIL-OF-TURN-A");
+    turnEnd();
+    ws.settlePrompt(); // A settles -> the queue flushes -> B is sent
 
   // Let a (broken) coalescing timer fire, then freeze B's turn.
   await new Promise((r) => setTimeout(r, 250));

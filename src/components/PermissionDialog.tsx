@@ -5,6 +5,7 @@ import remarkGfm from "remark-gfm";
 import { ListChecks, Terminal } from "lucide-react";
 import { Sheet } from "../ui";
 import { haptic } from "../lib/haptic";
+import { permissionOptionClass } from "../chat/permissionOptions";
 import {
   useAppStore,
   type ApprovalContext,
@@ -43,15 +44,6 @@ function rawInputHighlights(
   } catch {
     return [];
   }
-}
-
-function optionClass(kind: string | undefined): string {
-  if (kind === "allow_once") return "bg-ink text-canvas active:brightness-90";
-  if (kind === "allow_always")
-    return "bg-info-wash text-info ring-1 ring-inset ring-info/40 active:brightness-125";
-  if (kind?.startsWith("reject"))
-    return "bg-danger-wash text-danger ring-1 ring-inset ring-danger/40 active:brightness-125";
-  return "bg-raised text-ink ring-1 ring-inset ring-hairline";
 }
 
 function ActionButtons({
@@ -98,7 +90,7 @@ function ActionButtons({
         <button
           key={o.optionId}
           onClick={() => onAnswer(o.optionId)}
-          className={`rounded-xl px-4 py-3 text-sm font-medium ${optionClass(o.kind)}`}
+          className={`rounded-xl px-4 py-3 text-sm font-medium ${permissionOptionClass(o.kind)}`}
         >
           {o.name || o.kind || o.optionId}
         </button>

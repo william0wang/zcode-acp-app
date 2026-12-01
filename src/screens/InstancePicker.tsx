@@ -28,6 +28,7 @@ export function InstancePicker() {
   const connState = useAppStore((s) => s.connState);
   const notice = useAppStore((s) => s.notice);
   const dismissNotice = useAppStore((s) => s.dismissNotice);
+  const retryConnection = useAppStore((s) => s.retryConnection);
   const refreshInstances = useAppStore((s) => s.refreshInstances);
   const openSession = useAppStore((s) => s.openSession);
   const configOpen = useAppStore((s) => s.configOpen);
@@ -128,6 +129,17 @@ export function InstancePicker() {
         <p className="mx-4 mb-2 shrink-0 rounded-lg bg-warning-wash px-3 py-2 text-xs text-warning ring-1 ring-warning/30">
           {t("chat.reconnecting")}
         </p>
+      )}
+      {connState === "unsupported" && (
+        <div className="mx-4 mb-2 flex shrink-0 items-center justify-between gap-2 rounded-lg bg-warning-wash px-3 py-2 text-xs text-warning ring-1 ring-warning/30">
+          <span>{t("chat.backendTooOldTitle")}</span>
+          <button
+            onClick={retryConnection}
+            className="shrink-0 font-medium underline underline-offset-2"
+          >
+            {t("common.retry")}
+          </button>
+        </div>
       )}
       {notice && (
         <div className="mx-4 mb-2 flex shrink-0 items-center justify-between gap-2 rounded-lg bg-hover px-3 py-2 text-xs text-dim">

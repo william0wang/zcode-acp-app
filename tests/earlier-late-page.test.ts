@@ -44,20 +44,20 @@ class FakeWebSocket {
     const frame = JSON.parse(data) as Frame;
     if (frame.method === "initialize") {
       this.reply(frame.id, {
-        protocolVersion: 1,
-        agentCapabilities: {},
-        agentInfo: {
+        protocolVersion: 2,
+        capabilities: {},
+        info: {
           name: "zcode-acp-server",
           version: FakeWebSocket.legacy ? "0.43.0" : "0.44.1",
         },
       });
-    } else if (frame.method === "session/load") {
+    } else if (frame.method === "session/resume") {
       this.tail();
       this.reply(frame.id, {
         sessionId: "sess_1",
         replayMeta: { cursor: "c_tail", hasMore: true, totalMessages: 10 },
       });
-    } else if (frame.method === "session/load_earlier") {
+    } else if (frame.method === "_zcode/session/load_earlier") {
       const page = this.page();
       const respond = () =>
         this.reply(frame.id, {
