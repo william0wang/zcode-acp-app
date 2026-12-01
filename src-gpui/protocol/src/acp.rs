@@ -94,14 +94,30 @@ fn unwrap_text(v: &Value) -> Option<String> {
     None
 }
 
-fn is_diff_content(v: &Value) -> bool {
-    v.as_object()
-        .map(|o| {
-            o.get("type").and_then(Value::as_str) == Some("diff")
-                && o.get("newText").map(Value::is_string).unwrap_or(false)
-                && o.get("path").map(Value::is_string).unwrap_or(false)
-        })
-        .unwrap_or(false)
+/// One diff item in its display form. V1 carried `path` / `oldText` /
+/// `newText` on the item itself; ACP V2 carries `changes` plus a `patch`, and
+/// the bridge keeps the exact texts in `_meta.zcode.diff` for its own
+/// renderers (server ADR-0039). Both placements are read, V2 first.
+fn diff_display_form(v: &Value) -> Option<AcpDiffContent> {
+    let o = v.as_object()?;
+    if o.get("type").and_then(Value::as_str) != Some("diff") {
+        return None;
+    }
+    let kept = o
+        .get("_meta")
+        .and_then(|m| m.get("zcode"))
+        .and_then(|z| z.get("diff"));
+    let field = |key: &str| {
+        kept.and_then(|k| k.get(key))
+            .and_then(Value::as_str)
+            .or_else(|| o.get(key).and_then(Value::as_str))
+    };
+    Some(AcpDiffContent {
+        r#type: "diff".to_string(),
+        path: field("path")?.to_string(),
+        old_text: field("oldText").map(str::to_string),
+        new_text: field("newText")?.to_string(),
+    })
 }
 
 fn blocks_of(content: &Value) -> Vec<&Value> {
@@ -129,8 +145,7 @@ pub fn content_text(content: &Value) -> String {
 pub fn content_diff_blocks(content: &Value) -> Vec<AcpDiffContent> {
     blocks_of(content)
         .into_iter()
-        .filter(|b| is_diff_content(b))
-        .filter_map(|b| serde_json::from_value(b.clone()).ok())
+        .filter_map(diff_display_form)
         .collect()
 }
 
@@ -140,6 +155,8 @@ pub fn content_diff_blocks(content: &Value) -> Vec<AcpDiffContent> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigOption {
+    /// `id` on the V1 wire, `configId` on V2 — the same option either way.
+    #[serde(alias = "configId")]
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -215,5 +232,41 @@ mod tests {
         assert_eq!(blocks[0].path, "/a");
         assert_eq!(blocks[0].old_text, None);
         assert_eq!(blocks[1].old_text.as_deref(), Some("o"));
+    }
+
+    #[test]
+    fn content_diff_blocks_reads_the_v2_display_form() {
+        // V2: `changes` + the bridge's `_meta.zcode.diff`; a block without the
+        // kept texts has no display form.
+        let blocks = content_diff_blocks(&json!([
+            {
+                "type": "diff",
+                "changes": [{ "operation": "modify", "path": "/a" }],
+                "_meta": { "zcode": { "diff": { "path": "/a", "oldText": "o", "newText": "n" } } }
+            },
+            {
+                "type": "diff",
+                "changes": [{ "operation": "add", "path": "/b" }],
+                "_meta": { "zcode": { "diff": { "path": "/b", "oldText": null, "newText": "n" } } }
+            },
+            { "type": "diff", "changes": [{ "operation": "modify", "path": "/c" }] }
+        ]));
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].path, "/a");
+        assert_eq!(blocks[0].old_text.as_deref(), Some("o"));
+        assert_eq!(blocks[1].path, "/b");
+        assert_eq!(blocks[1].old_text, None);
+    }
+
+    #[test]
+    fn config_option_accepts_the_v2_config_id() {
+        let v2: ConfigOption = serde_json::from_value(json!({
+            "configId": "model", "category": "model", "currentValue": "gpt"
+        }))
+        .unwrap();
+        assert_eq!(v2.id, "model");
+        assert_eq!(v2.category.as_deref(), Some("model"));
+        let v1: ConfigOption = serde_json::from_value(json!({ "id": "mode" })).unwrap();
+        assert_eq!(v1.id, "mode");
     }
 }

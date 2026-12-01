@@ -233,9 +233,13 @@ pub struct Workbench {
     /// quota glance, floating above the surfaces below without reflowing
     /// them. The only drawer left — the settings half became the overlay.
     pub(crate) quota_drawer: bool,
-    /// The right session panel: the active session's file browser. View-local
-    /// like the left dock, with its own splitter.
+    /// The right session panel: the active session's file browser and its
+    /// background work. View-local like the left dock, with its own splitter.
     session_panel_open: bool,
+    /// Which page the right session panel shows.
+    session_panel_page: SessionPanelPage,
+    /// Background rows whose output tail is unfolded (task keys).
+    background_open: std::collections::HashSet<String>,
     session_dock_sizes: Entity<ResizableState>,
     /// Per-tab embedded terminals (view-local, never wire state): each tab
     /// owns its own dock, spawned lazily on that tab's first open — the
@@ -564,6 +568,16 @@ enum PartView {
         diff_src: Vec<protocol::acp::AcpDiffContent>,
         diffs: Vec<DiffBlock>,
     },
+    /// A context compaction row (V2 `compaction_update`): a divider naming
+    /// the outcome, a spinner while it runs. A replayed compaction carries
+    /// its summary behind the label (`expanded` is the manual fold); the
+    /// live completion reports the outcome alone.
+    Compaction {
+        status: String,
+        summary: Option<String>,
+        error: Option<String>,
+        expanded: bool,
+    },
     /// Prompt-attachment echo: the raster decoded once from the part's data
     /// URL. SVG (and anything gpui cannot rasterize) stays on the stub.
     Image { src: Arc<gpui::Image> },
@@ -699,6 +713,12 @@ fn new_part_view(part: &ChatPart, role: ChatRole, cx: &mut Context<Workbench>) -
             expanded: false,
             diff_src: tc.diffs.clone().unwrap_or_default(),
             diffs: blocks_of(tc.diffs.as_deref().unwrap_or(&[])),
+        },
+        ChatPart::Compaction(c) => PartView::Compaction {
+            status: c.status.clone(),
+            summary: c.summary.clone(),
+            error: c.error.clone(),
+            expanded: false,
         },
     }
 }
@@ -1263,6 +1283,181 @@ fn render_rewind_chip(kind: RewindKind, theme: &component::Theme) -> AnyElement 
         .into_any_element()
 }
 
+/// Lines of a compaction summary shown behind the divider label (the TS
+/// card's `max-h-64` scroll window, as a clamp: an inner scroller here hands
+/// the wheel to the list, see the thought card).
+const COMPACTION_SUMMARY_LINES: usize = 24;
+
+/// A context compaction in the transcript (V2 `compaction_update`): a
+/// spinner row while it runs, a divider naming the outcome once it ended. A
+/// replayed compaction carries its summary, folded out behind the label; the
+/// live completion reports the outcome alone.
+fn render_compaction_row(
+    row_id: &str,
+    part_index: usize,
+    view: &PartView,
+    wb: &WeakEntity<Workbench>,
+    theme: &component::Theme,
+) -> AnyElement {
+    let PartView::Compaction {
+        status,
+        summary,
+        error,
+        expanded,
+    } = view
+    else {
+        return div().into_any_element();
+    };
+    let id = SharedString::from(format!("compaction-{row_id}-{part_index}"));
+    let muted = theme.muted_foreground;
+    if status == "in_progress" {
+        return div()
+            .id(id)
+            .test_support()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .py_1()
+            .text_size(ui_text(12.))
+            .text_color(muted)
+            .child(Spinner::new().xsmall())
+            .child(t!("chat.compacting").into_owned())
+            .into_any_element();
+    }
+    let failed = status == "failed";
+    let label: SharedString = match status.as_str() {
+        "failed" => t!("chat.compactionFailed").into_owned().into(),
+        "cancelled" => t!("chat.compactionCancelled").into_owned().into(),
+        _ => t!("chat.compacted").into_owned().into(),
+    };
+    let label_color = if failed { theme.danger } else { muted };
+    let rule = |theme: &component::Theme| div().flex_1().h_px().bg(theme.border);
+    let mut line = div()
+        .flex()
+        .w_full()
+        .items_center()
+        .gap_3()
+        .child(rule(theme));
+    let open = *expanded && status == "completed" && summary.is_some();
+    if status == "completed" && summary.is_some() {
+        let open_now = open;
+        let row_id_owned = row_id.to_owned();
+        let wb = wb.clone();
+        line = line.child(
+            div()
+                .id(id.clone())
+                .test_support()
+                .flex()
+                .items_center()
+                .gap_1()
+                .cursor_pointer()
+                .on_click(move |_, _window, cx| {
+                    if let Some(wb) = wb.upgrade() {
+                        wb.update(cx, |wb, cx| {
+                            wb.set_compaction_expanded(&row_id_owned, part_index, open_now, cx)
+                        });
+                    }
+                })
+                .child(
+                    Icon::new(IconName::ChevronDown)
+                        .small()
+                        .flex_none()
+                        .when(!open_now, |icon| {
+                            icon.rotate(radians(-std::f32::consts::FRAC_PI_2))
+                        })
+                        .text_color(muted),
+                )
+                .child(
+                    div()
+                        .text_size(ui_text(12.))
+                        .text_color(label_color)
+                        .child(label.clone()),
+                ),
+        );
+    } else {
+        line = line.child(
+            div()
+                .id(id.clone())
+                .test_support()
+                .text_size(ui_text(12.))
+                .text_color(label_color)
+                .child(label.clone()),
+        );
+    }
+    line = line.child(rule(theme));
+    let mut column = div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_1()
+        .py_1()
+        .w_full();
+    column = column.child(line);
+    if let Some(error) = error.as_ref().filter(|_| failed) {
+        column = column.child(
+            div()
+                .text_size(ui_text(12.))
+                .text_color(theme.danger)
+                .child(error.clone()),
+        );
+    }
+    if open {
+        let shown = summary
+            .as_deref()
+            .unwrap_or_default()
+            .lines()
+            .take(COMPACTION_SUMMARY_LINES)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let clipped = summary.as_deref().is_some_and(|s| s.lines().count() > COMPACTION_SUMMARY_LINES);
+        column = column.child(
+            div()
+                .id(SharedString::from(format!(
+                    "compaction-summary-{row_id}-{part_index}"
+                )))
+                .test_support()
+                .w_full()
+                .mt_1()
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .bg(theme.secondary)
+                .text_size(ui_text(12.))
+                .line_height(relative(1.5))
+                .text_color(muted)
+                .child(if clipped {
+                    format!("{shown}\n…")
+                } else {
+                    shown
+                }),
+        );
+    }
+    column.into_any_element()
+}
+
+/// A page of the right session panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionPanelPage {
+    Files,
+    /// The session's background work (ACP V2): shells, subagents, workflow
+    /// runs — the target of the status bar's "in background" count.
+    Background,
+}
+
+impl SessionPanelPage {
+    fn label(self) -> String {
+        match self {
+            Self::Files => t!("chat.panelFiles").into_owned(),
+            Self::Background => t!("chat.panelBackground").into_owned(),
+        }
+    }
+}
+
+/// Lines of a finished or running shell's output tail shown unfolded in the
+/// background page.
+const BACKGROUND_OUTPUT_LINES: usize = 40;
+
 /// Drag-and-drop payload of one tab (strip reorder): the dragged tab's id.
 /// A newtype — not a bare `u64` — so the drop targets can name exactly this
 /// drag (`on_drop::<TabDragId>`), never some other u64 payload.
@@ -1367,6 +1562,17 @@ fn sync_part_view(view: &mut PartView, part: &ChatPart, cx: &mut Context<Workben
             // Vec compare — no diffing to decide whether to diff).
             *diff_src = new_diffs.to_vec();
             *diffs = blocks_of(new_diffs);
+            true
+        }
+        (PartView::Compaction { status, summary, error, .. }, ChatPart::Compaction(c)) => {
+            // The fold state survives: the lifecycle end rewrites the row in
+            // place, so only the outcome fields take part in the check.
+            if *status == c.status && *summary == c.summary && *error == c.error {
+                return false;
+            }
+            *status = c.status.clone();
+            *summary = c.summary.clone();
+            *error = c.error.clone();
             true
         }
         _ => false,
@@ -1591,6 +1797,8 @@ impl Workbench {
             settings_last: crate::settings_overlay::SettingsSection::General,
             quota_drawer: false,
             session_panel_open: false,
+            session_panel_page: SessionPanelPage::Files,
+            background_open: std::collections::HashSet::new(),
             files_panel_session: None,
             tab_terminals: std::collections::HashMap::new(),
             remote_panes: std::collections::HashMap::new(),
@@ -2030,6 +2238,17 @@ impl Workbench {
         if self.session_panel_open {
             self.seed_files_panel();
         }
+        cx.notify();
+    }
+
+    /// Opens the right panel on its background page (the status bar's
+    /// "in background" count and the composer's chip lead here).
+    pub(crate) fn open_background_panel(&mut self, cx: &mut Context<Self>) {
+        if !self.session_panel_open {
+            self.session_panel_open = true;
+            self.seed_files_panel();
+        }
+        self.session_panel_page = SessionPanelPage::Background;
         cx.notify();
     }
 
@@ -2861,25 +3080,33 @@ impl Workbench {
             });
         }
 
-        // Sync the tail message's parts in place (streaming updates land on
-        // the last message; earlier messages are immutable replay content).
-        let mut tail_changed = false;
-        if let (Some(row), Some(msg)) = (self.rows.last_mut(), messages.last()) {
+        // Sync part views in place. Streaming lands on the last message, but
+        // on V2 an update PATCHES its entity wherever it sits — a tool card
+        // created earlier that settles after a later one, a compaction row
+        // that ends after the user already sent the next prompt — so every
+        // row is checked; an unchanged part compares equal and costs nothing.
+        let mut changed_rows: Vec<usize> = Vec::new();
+        for (index, (row, msg)) in self.rows.iter_mut().zip(messages.iter()).enumerate() {
+            let mut changed = false;
             for (view, part) in row.parts.iter_mut().zip(msg.parts.iter()) {
-                tail_changed |= sync_part_view(view, part, cx);
+                changed |= sync_part_view(view, part, cx);
             }
             if msg.parts.len() > row.parts.len() {
                 for part in &msg.parts[row.parts.len()..] {
                     row.parts.push(new_part_view(part, msg.role, cx));
                 }
-                tail_changed = true;
+                changed = true;
+            }
+            if changed {
+                changed_rows.push(index);
             }
         }
 
-        if tail_changed {
-            let last = self.rows.len().saturating_sub(1);
+        if !changed_rows.is_empty() {
             self.scroller.update(cx, |state, cx| {
-                state.remeasure_items(last..last + 1, cx);
+                for index in changed_rows {
+                    state.remeasure_items(index..index + 1, cx);
+                }
             });
         }
         if let Some(tab) = self.tab.as_mut() {
@@ -2923,7 +3150,20 @@ impl Workbench {
     fn submit_composer(&mut self, cx: &mut Context<Self>) {
         let value = self.composer.read(cx).value().to_string();
         let text = value.trim().to_string();
-        let pending = self.tab.as_ref().map(|t| t.pending.len()).unwrap_or(0);
+        // The outbox's drafts plus the server queue's items at rest — what
+        // the tray lists (a press with an empty outbox promotes the server
+        // queue's first item).
+        let pending = self
+            .tab
+            .as_ref()
+            .map(|t| {
+                t.pending.len()
+                    + t.server_queue
+                        .iter()
+                        .filter(|item| item.at_rest() && !item.edit_locked)
+                        .count()
+            })
+            .unwrap_or(0);
         if text.is_empty() && self.staged.is_empty() {
             // The agent-client convention (ChatView.tsx:679): an EMPTY
             // composer with queued follow-ups force-sends the queue head,
@@ -3240,6 +3480,23 @@ impl Workbench {
         }
     }
 
+    /// A compaction divider's summary fold (see [`render_compaction_row`]).
+    fn set_compaction_expanded(
+        &mut self,
+        row_id: &str,
+        part_index: usize,
+        expanded_now: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self.rows.iter_mut().find(|r| r.id == row_id) else {
+            return;
+        };
+        if let Some(PartView::Compaction { expanded, .. }) = row.parts.get_mut(part_index) {
+            *expanded = !expanded_now;
+            cx.notify();
+        }
+    }
+
     /// Pin one aggregated tool-run card open or shut (the TS ToolRunCard's
     /// `open` state; runs are collapsed by default).
     fn set_tool_run_open(
@@ -3381,6 +3638,24 @@ impl Workbench {
         } else {
             None
         };
+        // Background work (V2) rides the same segment: "2 sessions running ·
+        // 3 in background". While nothing runs in the foreground it opens the
+        // segment on its own — that is the session page's other thing going
+        // on, and the only number a stop button would otherwise hide.
+        let background = self.snap.background_count;
+        let activity = match (activity, background) {
+            (None, 0) => None,
+            (None, n) => Some(crate::i18n::fill(
+                &t!("chat.activityBackgroundCount"),
+                &[("count", &n.to_string())],
+            )),
+            (Some(text), 0) => Some(text),
+            (Some(text), n) => Some(format!(
+                "{} · {}",
+                text,
+                crate::i18n::fill(&t!("chat.activityBackgroundCount"), &[("count", &n.to_string())])
+            )),
+        };
         let mut bar = div()
             .flex()
             .items_center()
@@ -3413,13 +3688,26 @@ impl Workbench {
                             .child(hub.unwrap_or_else(|| label.to_string())),
                     )
                     .when_some(activity, |this, text| {
+                        let picks_background = background > 0;
+                        let wb = cx.entity();
                         this.child(
                             div()
                                 .id("status-activity")
                                 .test_support()
                                 .flex_none()
                                 .text_size(ui_text(10.))
-                                .text_color(theme.accent)
+                                .text_color(if picks_background {
+                                    theme.muted_foreground
+                                } else {
+                                    theme.accent
+                                })
+                                .when(picks_background, |this| {
+                                    // Jumps to the session page's background
+                                    // section — the number is a way in.
+                                    this.cursor_pointer().on_click(move |_, _window, cx| {
+                                        wb.update(cx, |this, cx| this.open_background_panel(cx));
+                                    })
+                                })
                                 .child(text),
                         )
                     })
@@ -3818,6 +4106,63 @@ impl Workbench {
         div()
             .flex()
             .flex_1()
+            .min_w_0()
+            .items_center()
+            .justify_center()
+            .p_8()
+            .child(card)
+            .into_any_element()
+    }
+
+    /// The parked tab of a pre-V2 bridge ([`TabPhase::Unsupported`]): the
+    /// backend on that machine needs an update before this client can talk
+    /// to it (app ADR-0011 — no V1 fallback); Retry re-handshakes once it
+    /// has one.
+    fn render_bridge_too_old(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let runtime = self.runtime.clone();
+        let tab_id = self.snap.active_tab;
+        let card = div()
+            .id("bridge-too-old")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .max_w(px(440.))
+            .w_full()
+            .p_4()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.title_bar)
+            .child(
+                div()
+                    .text_size(ui_text(14.))
+                    .text_color(theme.foreground)
+                    .child(t!("chat.backendTooOldTitle").into_owned()),
+            )
+            .child(
+                div()
+                    .text_size(ui_text(13.))
+                    .text_color(theme.muted_foreground)
+                    .child(t!("chat.backendTooOldBody").into_owned()),
+            )
+            .child(
+                div().flex().gap_2().child(
+                    Button::new("bridge-too-old-retry")
+                        .primary()
+                        .label(t!("common.retry").into_owned())
+                        .on_click(move |_, _, _| {
+                            if let Some(id) = tab_id {
+                                runtime.send(UiCommand::RetryTab { id });
+                            }
+                        }),
+                ),
+            );
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
             .min_w_0()
             .items_center()
             .justify_center()
@@ -4501,6 +4846,31 @@ impl Workbench {
             hub_addr: self.snap.hub_addr.as_deref(),
             fs_capable: self.tab.as_ref().is_some_and(|t| t.fs_capable),
         };
+        // The page switcher: the files page keeps its own header beside it.
+        let wb_pages = cx.entity();
+        let page_button = |page: SessionPanelPage| {
+            let active = self.session_panel_page == page;
+            let wb = wb_pages.clone();
+            Button::new(SharedString::from(format!(
+                "session-panel-page-{}",
+                match page {
+                    SessionPanelPage::Files => "files",
+                    SessionPanelPage::Background => "background",
+                }
+            )))
+            .ghost()
+            .xsmall()
+            .label(page.label())
+            .when(active, |b| b.selected(true))
+            .on_click(move |_, _, cx| {
+                wb.update(cx, |this, cx| {
+                    if this.session_panel_page != page {
+                        this.session_panel_page = page;
+                        cx.notify();
+                    }
+                });
+            })
+        };
         div()
             .id("session-panel")
             .test_support()
@@ -4523,7 +4893,18 @@ impl Workbench {
                     .flex_none()
                     .border_b_1()
                     .border_color(theme.border)
-                    .child(render_files_header(&self.snap.files, &files_ctx, cx))
+                    .child(page_button(SessionPanelPage::Files))
+                    .child(page_button(SessionPanelPage::Background))
+                    .when(self.session_panel_page == SessionPanelPage::Files, |this| {
+                        this.child(div().flex_1().min_w_0().child(render_files_header(
+                            &self.snap.files,
+                            &files_ctx,
+                            cx,
+                        )))
+                    })
+                    .when(self.session_panel_page != SessionPanelPage::Files, |this| {
+                        this.child(div().flex_1())
+                    })
                     .child(
                         Button::new("session-panel-close")
                             .ghost()
@@ -4535,8 +4916,8 @@ impl Workbench {
                             }),
                     ),
             )
-            .child(
-                div()
+            .child(match self.session_panel_page {
+                SessionPanelPage::Files => div()
                     .flex()
                     .flex_1()
                     .min_h_0()
@@ -4566,7 +4947,265 @@ impl Workbench {
                             .as_ref()
                             .is_some_and(|t| t.session_id.is_some()),
                         |this| this.child(render_files_panel(&self.snap.files, &files_ctx, cx)),
-                    ),
+                    )
+                    .into_any_element(),
+                SessionPanelPage::Background => self.render_background_page(cx),
+            })
+            .into_any_element()
+    }
+
+    /// The session's background work (ACP V2): one row per shell, subagent
+    /// and workflow run — what it is, how it stands, what stops it. A
+    /// finished item lingers until dismissed; a shell's row unfolds the
+    /// output tail the bridge kept.
+    fn render_background_page(&self, cx: &Context<Self>) -> AnyElement {
+        use protocol::background::{BackgroundTask, TaskPhase, TaskStatus};
+        let theme = cx.theme();
+        let tasks: Vec<BackgroundTask> = self
+            .snap
+            .active
+            .as_ref()
+            .map(|t| t.background.clone())
+            .unwrap_or_default();
+        let mut list = div()
+            .id("background-list")
+            .test_support()
+            .flex()
+            .flex_col()
+            .min_w_0();
+        if tasks.is_empty() {
+            list = list.child(
+                div()
+                    .id("background-empty")
+                    .test_support()
+                    .p_3()
+                    .text_size(ui_text(12.))
+                    .text_color(theme.muted_foreground)
+                    .child(t!("chat.backgroundNone").into_owned()),
+            );
+        }
+        for (index, task) in tasks.iter().enumerate() {
+            let key = task.key();
+            let live = task.is_live();
+            // Kind, glyph and how the item stands.
+            let (kind_label, icon, state): (SharedString, KitIconName, String) = match task {
+                BackgroundTask::Terminal(t) => {
+                    let icon = KitIconName::Terminal;
+                    let state = match t.status {
+                        TaskStatus::Running => t!("chat.activityRunning").into_owned(),
+                        TaskStatus::Failed => match t.exit_code {
+                            Some(code) => crate::i18n::fill(
+                                &t!("chat.backgroundExit"),
+                                &[("code", &code.to_string())],
+                            ),
+                            None => t!("chat.backgroundFailed").into_owned(),
+                        },
+                        TaskStatus::Cancelled => t!("chat.backgroundStopped").into_owned(),
+                        TaskStatus::Completed => match t.exit_code {
+                            Some(0) | None => t!("chat.backgroundDone").into_owned(),
+                            Some(code) => crate::i18n::fill(
+                                &t!("chat.backgroundExit"),
+                                &[("code", &code.to_string())],
+                            ),
+                        },
+                    };
+                    (t!("chat.backgroundShell").into_owned().into(), icon, state)
+                }
+                BackgroundTask::Subagent(sub) => {
+                    let state = match (&sub.stop_reason, sub.state) {
+                        (Some(reason), _) => match reason.as_str() {
+                            "error" => t!("chat.backgroundFailed").into_owned(),
+                            "cancelled" => t!("chat.backgroundStopped").into_owned(),
+                            _ => t!("chat.backgroundDone").into_owned(),
+                        },
+                        (None, TaskPhase::Idle) => t!("chat.subagentIdle").into_owned(),
+                        (None, TaskPhase::Running) => t!("chat.activityRunning").into_owned(),
+                    };
+                    (
+                        t!("chat.backgroundSubagent").into_owned().into(),
+                        KitIconName::Bot,
+                        state,
+                    )
+                }
+                BackgroundTask::Workflow(run) => {
+                    let state = match run.status {
+                        TaskStatus::Running => t!("chat.activityRunning").into_owned(),
+                        TaskStatus::Failed => t!("chat.backgroundFailed").into_owned(),
+                        TaskStatus::Cancelled => t!("chat.backgroundStopped").into_owned(),
+                        TaskStatus::Completed => t!("chat.backgroundDone").into_owned(),
+                    };
+                    (
+                        t!("chat.backgroundWorkflow").into_owned().into(),
+                        KitIconName::Workflow,
+                        state,
+                    )
+                }
+            };
+            let title: SharedString = match task.title() {
+                "" => match task {
+                    BackgroundTask::Terminal(t) => t.terminal_id.clone(),
+                    BackgroundTask::Workflow(w) => w.tool_call_id.clone(),
+                    BackgroundTask::Subagent(sub) => sub.session_id.clone(),
+                }
+                other => other.to_owned(),
+            }
+            .into();
+            let row_id = SharedString::from(format!("background-row-{index}"));
+            let runtime = self.runtime.clone();
+            let wb = cx.entity();
+            let stop_task = task.clone();
+            let dismiss_task = task.clone();
+            let mut head = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .px_2()
+                .py_1()
+                .child(
+                    Icon::new(icon)
+                        .small()
+                        .flex_none()
+                        .text_color(if live { theme.accent } else { theme.muted_foreground }),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(ui_text(10.))
+                        .text_color(theme.muted_foreground)
+                        .child(kind_label),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(ui_text(12.))
+                        .text_color(theme.foreground)
+                        .child(title),
+                )
+                .child(div().flex_none().ml_auto().when(live, |this| {
+                    this.child(Spinner::new().xsmall())
+                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(ui_text(10.))
+                        .text_color(theme.muted_foreground)
+                        .child(state),
+                );
+            if task.cancellable() {
+                head = head.child(
+                    Button::new(SharedString::from(format!("background-stop-{index}")))
+                        .ghost()
+                        .xsmall()
+                        .label(t!("chat.backgroundStop"))
+                        .on_click(move |_, _, _| {
+                            runtime.send(UiCommand::CancelBackground { task: stop_task.clone() });
+                        }),
+                );
+            } else if !live {
+                head = head.child(
+                    Button::new(SharedString::from(format!("background-dismiss-{index}")))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::CircleX)
+                        .tooltip(t!("chat.backgroundDismiss"))
+                        .on_click(move |_, _, _| {
+                            runtime.send(UiCommand::DismissBackground { task: dismiss_task.clone() });
+                        }),
+                );
+            }
+            let mut row = div()
+                .id(row_id.clone())
+                .test_support()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .border_b_1()
+                .border_color(theme.border)
+                .child(head);
+            // A shell's output: the last line as a preview, the tail behind it.
+            if let BackgroundTask::Terminal(terminal) = task {
+                let open = self.background_open.contains(&key);
+                let toggle_key = key.clone();
+                let preview: String = terminal
+                    .output
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| t!("chat.backgroundNoOutput").into_owned());
+                let body_id = SharedString::from(format!("background-output-{index}"));
+                let mut body = div()
+                    .id(body_id.clone())
+                    .test_support()
+                    .px_2()
+                    .pb_1()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .on_click(move |_, _window, cx| {
+                        wb.update(cx, |this, cx| {
+                            if !this.background_open.remove(&toggle_key) {
+                                this.background_open.insert(toggle_key.clone());
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(ui_text(10.))
+                            .font_family(theme.mono_font_family.clone())
+                            .text_color(theme.muted_foreground)
+                            .child(preview),
+                    );
+                if open {
+                    let shown: String = terminal
+                        .output
+                        .lines()
+                        .rev()
+                        .take(BACKGROUND_OUTPUT_LINES)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    body = body.child(
+                        div()
+                            .id(SharedString::from(format!("background-tail-{index}")))
+                            .test_support()
+                            .pt_1()
+                            .text_size(ui_text(12.))
+                            .line_height(relative(1.4))
+                            .font_family(theme.mono_font_family.clone())
+                            .text_color(theme.muted_foreground)
+                            .child(shown),
+                    );
+                }
+                row = row.child(body);
+            }
+            list = list.child(row);
+        }
+        div()
+            .h_full()
+            .w_full()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("background-body")
+                    .test_support()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .child(list),
             )
             .into_any_element()
     }
@@ -5691,6 +6330,16 @@ impl Workbench {
                         .child(t!("chat.tabError").into_owned()),
                 );
             }
+            // A pre-V2 bridge: parked, not retried (the tab's card says what
+            // to do) — an error color, not the muted "retrying" labels.
+            None if tab.phase == TabPhase::Unsupported => {
+                tab_view = tab_view.child(
+                    div()
+                        .text_size(ui_text(10.))
+                        .text_color(theme.danger)
+                        .child(tab.phase.label()),
+                );
+            }
             None if tab.running => {
                 tab_view = tab_view.child(
                     div()
@@ -5708,6 +6357,35 @@ impl Workbench {
                         .rounded_full()
                         .border_1()
                         .border_color(theme.warning_foreground),
+                );
+            }
+            // The session's foreground is idle while shells, subagents or
+            // workflow runs keep going (V2): a hollow muted dot and the count.
+            None if tab.background > 0 => {
+                tab_view = tab_view.child(
+                    div()
+                        .id(("tab-background", tab.id))
+                        .test_support()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .flex_none()
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .flex_none()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(theme.muted_foreground),
+                        )
+                        .when(tab.background > 1, |this| {
+                            this.child(
+                                div()
+                                    .text_size(ui_text(10.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("{}", tab.background)),
+                            )
+                        }),
                 );
             }
             None => {}
@@ -5813,6 +6491,17 @@ impl Workbench {
     fn render_chat(&self, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let mut column = div().flex().flex_col().flex_1().min_h_0().min_w_0();
+
+        // A bridge too old for this client (a pre-V2 handshake): the tab is
+        // parked, not retried — the card names the fix and offers the
+        // re-handshake.
+        if self
+            .tab
+            .as_ref()
+            .is_some_and(|t| t.phase == TabPhase::Unsupported)
+        {
+            return self.render_bridge_too_old(cx);
+        }
 
         // The load-earlier control (ChatView.tsx:1067): remaining count when
         // the bridge reported totalMessages, generic otherwise. The page
@@ -6117,7 +6806,108 @@ impl Workbench {
                 );
                 column = column.child(row);
             }
-            if !t.pending.is_empty() {
+            // Upstream's prompt queue (ACP V2 `_zcode/queue_changed`), one row
+            // per item AFTER the outbox's — the same three affordances. An
+            // item on its way into a turn, or one another editor is
+            // rewriting, offers no controls (upstream would refuse them).
+            for (index, item) in t.server_queue.iter().enumerate() {
+                let runtime = self.runtime.clone();
+                let queue_item_id = item.queue_item_id.clone();
+                let compact = item.kind.as_deref() == Some("compact");
+                let leaving = !item.at_rest();
+                let locked = item.edit_locked;
+                let tag = if leaving {
+                    t!("chat.queueSending").into_owned()
+                } else if locked {
+                    t!("chat.queueLockedElsewhere").into_owned()
+                } else {
+                    t!("chat.queueWaiting").into_owned()
+                };
+                let label = if compact {
+                    t!("chat.queueCompactItem").into_owned()
+                } else {
+                    item.text.clone().unwrap_or_default()
+                };
+                let mut row = div()
+                    .id(SharedString::from(format!("server-queue-row-{index}")))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(theme.secondary)
+                    .opacity(0.85);
+                row = row
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(ui_text(10.))
+                            .text_color(theme.muted_foreground)
+                            .child(tag),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(ui_text(13.))
+                            .text_color(theme.foreground)
+                            .child(label),
+                    );
+                if connected && !leaving && !locked {
+                    let send_runtime = runtime.clone();
+                    let id = queue_item_id.clone();
+                    row = row.child(
+                        Button::new(("server-queue-send", index))
+                            .ghost()
+                            .xsmall()
+                            .label(t!("chat.sendNow").into_owned())
+                            .tooltip(t!("chat.sendNowHint"))
+                            .on_click(move |_, _, _| {
+                                send_runtime.send(UiCommand::QueueSendNow {
+                                    queue_item_id: id.clone(),
+                                })
+                            }),
+                    );
+                    // "Edit" takes the item back out of the queue: its text
+                    // returns to the composer. A queued /compact shows a
+                    // label, not text — nothing to hand back.
+                    if !compact {
+                        let edit_runtime = runtime.clone();
+                        let id = queue_item_id.clone();
+                        row = row.child(
+                            Button::new(("server-queue-edit", index))
+                                .ghost()
+                                .xsmall()
+                                .label(t!("chat.editPending").into_owned())
+                                .tooltip(t!("chat.editQueued"))
+                                .on_click(move |_, _, _| {
+                                    edit_runtime.send(UiCommand::QueueEdit {
+                                        queue_item_id: id.clone(),
+                                    })
+                                }),
+                        );
+                    }
+                    let id = queue_item_id;
+                    row = row.child(
+                        Button::new(("server-queue-discard", index))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::CircleX)
+                            .tooltip(t!("chat.discard"))
+                            .on_click(move |_, _, _| {
+                                runtime.send(UiCommand::QueueDiscard {
+                                    queue_item_id: id.clone(),
+                                })
+                            }),
+                    );
+                }
+                column = column.child(row);
+            }
+            if !t.pending.is_empty() || !t.server_queue.is_empty() {
                 column = column.child(
                     div()
                         .text_size(ui_text(10.))
@@ -6289,6 +7079,27 @@ impl Workbench {
                     .icon(IconName::Square)
                     .tooltip(t!("chat.cancelTurn"))
                     .on_click(move |_, _, _| runtime.send(UiCommand::CancelTurn)),
+            );
+        } else if let Some(count) = self.tab.as_ref().map(|t| {
+            t.background.iter().filter(|task| task.is_live()).count()
+        }) {
+            // Idle foreground, work still going in the background (V2): no
+            // stop button — the count leads to the background page instead.
+            let wb = cx.entity();
+            controls = controls.child(
+                Button::new("composer-background")
+                    .ghost()
+                    .small()
+                    .icon(KitIconName::Terminal)
+                    .label(
+                        crate::i18n::fill(
+                            &t!("chat.activityBackgroundCount"),
+                            &[("count", &count.to_string())],
+                        ),
+                    )
+                    .on_click(move |_, _, cx| {
+                        wb.update(cx, |this, cx| this.open_background_panel(cx));
+                    }),
             );
         }
         // (One-tap compact removed 2026-11-19: the composer's "/compact"
@@ -7157,7 +7968,7 @@ fn render_user_row(
                     .bg(theme.background)
                     .child(chat_markdown_view(state, wb)),
             ),
-            PartView::ToolCall { .. } => bubble,
+            PartView::ToolCall { .. } | PartView::Compaction { .. } => bubble,
         };
     }
     let text = row_plain_text(row);
@@ -7427,6 +8238,13 @@ fn render_assistant_row(
             ),
             // Tool calls are handled by the run branch above.
             PartView::ToolCall { .. } => column,
+            PartView::Compaction { .. } => column.child(render_compaction_row(
+                &row.id,
+                part_index,
+                part,
+                wb,
+                theme,
+            )),
             PartView::ImageStub => column.child(render_image_stub(
                 theme,
                 SharedString::from(format!("img-stub-{}-{part_index}", row.id)),
@@ -9512,6 +10330,7 @@ mod ui_tests {
             running: false,
             pending: 0,
             awaiting: false,
+            background: 0,
         }];
         snap.active_tab = Some(7);
         snap
@@ -9696,6 +10515,7 @@ mod ui_tests {
                     running: false,
                     pending: 0,
                     awaiting: false,
+                    background: 0,
                 });
             }
             snap.tabs.push(TabSummary {
@@ -9707,6 +10527,7 @@ mod ui_tests {
                 running: false,
                 pending: 0,
                 awaiting: false,
+                background: 0,
             });
             snap.active_tab = active;
             snap
@@ -10297,6 +11118,8 @@ mod ui_tests {
                 loading_session: false,
                 messages: Vec::new(),
                 pending: Vec::new(),
+                server_queue: Vec::new(),
+                background: Vec::new(),
                 has_more: false,
                 total_messages: None,
                 loading_earlier: false,
@@ -10568,6 +11391,7 @@ mod ui_tests {
             running: false,
             pending: 0,
             awaiting: false,
+            background: 0,
         };
         let with_active = |id: u64| {
             let mut snap = connected_snapshot();
@@ -10988,6 +11812,8 @@ mod ui_tests {
                 },
             ],
             pending: Vec::new(),
+            server_queue: Vec::new(),
+            background: Vec::new(),
             has_more: false,
             total_messages: None,
             loading_earlier: false,
@@ -11627,5 +12453,316 @@ mod ui_tests {
             });
         })
         .unwrap();
+    }
+
+    /// A minimal active TabView for the V2 chrome checks (an attached,
+    /// connected, empty session).
+    fn active_view(phase: TabPhase) -> crate::runtime::TabView {
+        crate::runtime::TabView {
+            session_id: Some("sess_1".to_string()),
+            phase,
+            running: false,
+            loading_session: false,
+            messages: Vec::new(),
+            pending: Vec::new(),
+            server_queue: Vec::new(),
+            background: Vec::new(),
+            has_more: false,
+            total_messages: None,
+            loading_earlier: false,
+            approval: None,
+            config_options: Vec::new(),
+            usage: None,
+            cache_hit: None,
+            turn_stats: None,
+            plan_entries: None,
+            fs_capable: false,
+            rewind_capable: false,
+            rewind_mark: None,
+            approval_queue: 0,
+            available_commands: Vec::new(),
+            notice: None,
+        }
+    }
+
+    /// A tab parked on a pre-V2 bridge (TabPhase::Unsupported) paints the
+    /// "backend needs an update" card in place of the transcript, and its
+    /// Retry re-handshakes exactly that tab.
+    #[gpui_kit::test]
+    fn a_bridge_too_old_tab_shows_the_update_card_and_retry_rehandshakes(
+        cx: &mut TestAppContext,
+    ) {
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut snap = connected_snapshot();
+        snap.tabs[0].phase = TabPhase::Unsupported;
+        snap.active = Some(active_view(TabPhase::Unsupported));
+        let (handle, _wb, rt) = cx.update(|cx| open(cx, snap, 800.));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert!(window.find("bridge-too-old").visible(), "the card is up");
+            window.click("bridge-too-old-retry", cx);
+        })
+        .unwrap();
+        let recorded = rt.recorded_commands();
+        assert_eq!(recorded.len(), 1, "got {recorded:?}");
+        assert!(
+            matches!(recorded[0], UiCommand::RetryTab { id: 7 }),
+            "Retry re-handshakes the parked tab"
+        );
+    }
+
+    /// The queue tray lists upstream's queue AFTER the outbox: one row per
+    /// item with Send now / Edit / Discard, each wired to its own command. An
+    /// item another editor is rewriting, one already on its way into a turn,
+    /// and a queued /compact (a label, no text) show their state with only
+    /// the controls upstream would accept.
+    #[gpui_kit::test]
+    fn the_queue_tray_lists_server_queue_items_with_their_commands(cx: &mut TestAppContext) {
+        use protocol::session::ServerQueueItem;
+
+        let item = |id: &str, kind: Option<&str>, text: Option<&str>, dispatch: Option<&str>, locked| {
+            ServerQueueItem {
+                queue_item_id: id.to_string(),
+                kind: kind.map(str::to_string),
+                text: text.map(str::to_string),
+                dispatch_state: dispatch.map(str::to_string),
+                edit_locked: locked,
+            }
+        };
+        let row = |index: usize| {
+            gpui_kit::SharedString::from(format!("server-queue-row-{index}"))
+        };
+
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut snap = connected_snapshot();
+        let mut view = active_view(TabPhase::Connected);
+        view.server_queue = vec![
+            item("q_a", Some("sendText"), Some("first"), None, false),
+            item("q_locked", Some("sendText"), Some("theirs"), None, true),
+            item("q_leaving", Some("sendText"), Some("on its way"), Some("reserved"), false),
+            item("q_compact", Some("compact"), None, None, false),
+        ];
+        snap.active = Some(view);
+        let (handle, _wb, rt) = cx.update(|cx| open(cx, snap, 900.));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            for index in 0..4 {
+                assert!(window.find(row(index)).visible(), "row {index} is up");
+            }
+            // An item at rest: all three affordances.
+            window.click(("server-queue-send", 0usize), cx);
+            window.click(("server-queue-edit", 0usize), cx);
+            window.click(("server-queue-discard", 0usize), cx);
+            // Locked elsewhere / reserved into a turn: no controls at all.
+            for index in [1usize, 2] {
+                assert!(window.try_find(("server-queue-send", index)).is_none());
+                assert!(window.try_find(("server-queue-edit", index)).is_none());
+                assert!(window.try_find(("server-queue-discard", index)).is_none());
+            }
+            // A queued /compact can be sent or dropped, not edited.
+            assert!(window.try_find(("server-queue-send", 3usize)).is_some());
+            assert!(window.try_find(("server-queue-edit", 3usize)).is_none());
+            window.click(("server-queue-discard", 3usize), cx);
+        })
+        .unwrap();
+        let shape = |c: &UiCommand| match c {
+            UiCommand::QueueSendNow { queue_item_id } => format!("send {queue_item_id}"),
+            UiCommand::QueueEdit { queue_item_id } => format!("edit {queue_item_id}"),
+            UiCommand::QueueDiscard { queue_item_id } => format!("discard {queue_item_id}"),
+            other => format!("{other:?}"),
+        };
+        assert_eq!(
+            rt.recorded_commands().iter().map(shape).collect::<Vec<_>>(),
+            vec!["send q_a", "edit q_a", "discard q_a", "discard q_compact"],
+            "each control sends its own command for its own item"
+        );
+    }
+
+    /// A compaction is a divider row in the transcript (V2
+    /// `compaction_update`): the running row carries no summary, and a
+    /// replayed one folds its summary out behind the label. The row is
+    /// patched in place wherever it sits — V2 updates the entity, not the
+    /// tail — so a compaction that ends after the user already sent the next
+    /// prompt still settles.
+    #[gpui_kit::test]
+    fn a_compaction_row_settles_in_place_and_folds_its_summary(cx: &mut TestAppContext) {
+        use protocol::chat::{ChatMessage, ChatPart, CompactionPart};
+
+        let compaction = |status: &str, summary: Option<&str>| {
+            ChatPart::Compaction(CompactionPart {
+                id: "compact_a".to_string(),
+                status: status.to_string(),
+                summary: summary.map(str::to_string),
+                error: None,
+            })
+        };
+        let row = |id: &str, part: ChatPart| ChatMessage {
+            id: id.to_string(),
+            role: ChatRole::Assistant,
+            parts: vec![part],
+            created_at: 0,
+            collapsed: None,
+            mid: None,
+        };
+
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut snap = connected_snapshot();
+        let mut view = active_view(TabPhase::Connected);
+        view.messages = vec![
+            row("c1", compaction("in_progress", None)),
+            row("m2", ChatPart::Text {
+                text: "sent meanwhile".to_string(),
+            }),
+        ];
+        snap.active = Some(view);
+        let (handle, wb, _rt) = cx.update(|cx| open(cx, snap, 900.));
+        let label = || gpui_kit::SharedString::from("compaction-c1-0");
+        let summary = || gpui_kit::SharedString::from("compaction-summary-c1-0");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert!(window.find(label()).visible(), "the running row is up");
+            assert!(window.try_find(summary()).is_none(), "nothing to unfold yet");
+
+            // The compaction ends after the next prompt was already sent:
+            // the FIRST row changes, the tail does not.
+            wb.update(cx, |wb, cx| {
+                wb.tab.as_mut().expect("an active tab").messages[0].parts[0] =
+                    compaction("completed", Some("Earlier work, summarized."));
+                wb.apply_snapshot_inner(cx);
+            });
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert!(window.find(label()).visible());
+            assert!(
+                window.try_find(summary()).is_none(),
+                "the summary stays folded by default"
+            );
+            window.click(label(), cx);
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert!(
+                window.find(summary()).visible(),
+                "the label unfolds the summary"
+            );
+            window.click(label(), cx);
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert!(window.try_find(summary()).is_none(), "and folds it back");
+        })
+        .unwrap();
+    }
+    /// Background work shows as activity: the tab carries a hollow badge with
+    /// its count while the session's foreground is idle, the status bar's
+    /// segment says "N in background" and leads to the background page, and
+    /// the page lists each item with the control its state allows — Stop
+    /// while cancellable, dismiss once finished. A shell's row unfolds the
+    /// output tail the bridge kept.
+    #[gpui_kit::test]
+    fn background_work_shows_as_activity_and_its_page_offers_each_items_control(
+        cx: &mut TestAppContext,
+    ) {
+        use protocol::background::{BackgroundTask, TaskStatus, TerminalTask, WorkflowTask};
+
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut snap = connected_snapshot();
+        let mut view = active_view(TabPhase::Connected);
+        view.background = vec![
+            BackgroundTask::Terminal(TerminalTask {
+                terminal_id: "call_b".to_string(),
+                title: "npm test".to_string(),
+                output: "ok 1\nok 2\n".to_string(),
+                status: TaskStatus::Running,
+                exit_code: None,
+                cancellable: true,
+                task_id: Some("exec_1".to_string()),
+            }),
+            BackgroundTask::Workflow(WorkflowTask {
+                tool_call_id: "call_wf".to_string(),
+                status: TaskStatus::Completed,
+                cancellable: false,
+                task_id: Some("run_42".to_string()),
+            }),
+        ];
+        snap.active = Some(view);
+        snap.tabs[0].background = 2;
+        snap.background_count = 2;
+        let (handle, _wb, rt) = cx.update(|cx| open(cx, snap, 900.));
+        let label = |name: &str| gpui_kit::SharedString::from(name.to_string());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert!(
+                window.find(("tab-background", 7u64)).visible(),
+                "the tab badge shows the background count"
+            );
+            assert!(window.find(label("status-activity")).visible());
+            assert!(
+                window.find(label("composer-background")).visible(),
+                "the composer offers the count, not a stop button"
+            );
+            assert!(window.try_find("stop").is_none());
+
+            // The status segment opens the page.
+            window.click(label("status-activity"), cx);
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert!(window.find(label("background-list")).visible());
+            for index in 0..2 {
+                assert!(window.find(label(&format!("background-row-{index}"))).visible());
+            }
+            // A live shell: Stop; no dismiss.
+            assert!(window.find(label("background-stop-0")).visible());
+            assert!(window.try_find(label("background-dismiss-0")).is_none());
+            // A finished run: dismiss; no stop.
+            assert!(window.find(label("background-dismiss-1")).visible());
+            assert!(window.try_find(label("background-stop-1")).is_none());
+
+            // The shell's output: a preview, the tail behind a click.
+            assert!(
+                window.try_find(label("background-tail-0")).is_none(),
+                "folded by default"
+            );
+            window.click(label("background-output-0"), cx);
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert!(window.find(label("background-tail-0")).visible());
+            window.click(label("background-output-0"), cx);
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert!(window.try_find(label("background-tail-0")).is_none());
+
+            window.click(label("background-stop-0"), cx);
+            window.click(label("background-dismiss-1"), cx);
+        })
+        .unwrap();
+        let shape = |c: &UiCommand| match c {
+            UiCommand::CancelBackground { task } => format!("stop {}", task.key()),
+            UiCommand::DismissBackground { task } => format!("dismiss {}", task.key()),
+            other => format!("{other:?}"),
+        };
+        assert_eq!(
+            rt.recorded_commands().iter().map(shape).collect::<Vec<_>>(),
+            vec!["stop terminal:call_b", "dismiss tool_call:call_wf"],
+            "each control names its own item"
+        );
     }
 }

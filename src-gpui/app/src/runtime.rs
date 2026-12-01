@@ -2,7 +2,7 @@
 //! bootstrap, the discovery list, the Session History browser, and ONE TAB
 //! PER SESSION — each tab with its own WebSocket connection and its own
 //! [`SessionCore`] state machine (requirements §4: "Multi-session = one
-//! WebSocket connection per tab, each with its own `session/load`; hub
+//! WebSocket connection per tab, each with its own `session/resume`; hub
 //! clients are independent ACP contexts").
 //!
 //! Composition (requirements §5): every wire shape and semantic lives in the
@@ -14,20 +14,28 @@
 //! mirrors their state into [`RuntimeEvent::Snapshot`] for the view — it
 //! invents no protocol behavior of its own.
 //!
+//! ACP V2 only (app ADR-0011): the handshake asks for protocol 2, and a
+//! bridge answering anything else parks its tab in [`TabPhase::Unsupported`]
+//! — never a reconnect loop (it will not become V2 by retrying). The attach
+//! is `session/resume`; the bridge's private surface rides `_zcode/*`
+//! (`_zcode/session/load_earlier`, `_zcode/queue/*`, `_zcode/ping`); the
+//! running state comes off the `state_update` snapshots; `session/prompt`
+//! answers at insertion.
+//!
 //! Session semantics follow `src/store/appStore.ts`:
-//! - openSession (discovery row) → attach that session (`session/load`) on
+//! - openSession (discovery row) → attach that session (`session/resume`) on
 //!   its instance — here as a new tab with a fresh connection.
 //! - resumeProjectSession (history row) → `POST /api/instances` with the
 //!   session id so the hub incubates a resume bridge, then attach the same
 //!   id on the returned instance.
 //! - loadEarlier → the stored replay cursor passed back VERBATIM
-//!   (`session/load_earlier`, SessionCore::load_earlier).
+//!   (`_zcode/session/load_earlier`, SessionCore::load_earlier).
 //! The history browser's pagination is the ProjectHistoryDialog port:
 //! accumulated pages + the server's composite `nextCursor` passed back
 //! verbatim (`hub_client::project_sessions`).
 //!
 //! Deliberately NOT reused: `protocol::reconnect::Supervisor` (the
-//! connection-slice supervisor). It owns `session/load` with its own
+//! connection-slice supervisor). It owns the attach with its own
 //! always-full-tail semantics, which would bypass `SessionCore`'s
 //! cache-reconcile replay — and it models ONE connection, while the
 //! workbench runs one per tab. Tabs keep a plain connect-again-on-close loop
@@ -47,9 +55,10 @@ use gpui_kit::{Image, ImageFormat};
 
 use protocol::acp::SessionUpdate;
 use protocol::acp_client::{
-    load_result_session_closed, parse_session_new_result, session_load_params,
-    session_new_params, AcpConnection, AcpConnectionState, AcpHandlers, AcpInitializeResult,
-    ServerRequest, ServerResponder, SessionAttachInfo, TurnStateInfo,
+    load_result_session_closed, parse_session_new_result, session_new_params,
+    session_resume_params, set_config_params, AcpConnection, AcpConnectionState, AcpHandlers,
+    AcpInitializeResult, AcpRequestError, ConnectError, ServerRequest, ServerResponder,
+    SessionAttachInfo, StateInfo,
 };
 use protocol::approval::{ApprovalCore, ElicitAnswers, IncomingAsk, PendingAsk};
 use protocol::bootstrap::{
@@ -75,10 +84,10 @@ use protocol::hub::{
     HubHistoryPage, HubHistorySession, HubInstance, HubProject, HubUpgradeResult, InstanceOrigin,
 };
 use protocol::hub_client::{HubApiError, HubClient};
+use protocol::replay::NoticeInfo;
 use protocol::session::{
-    ForceSendOutcome, ForceSendRefusal, LoadEarlierRequest, LoadIntent, PromptRequest, RewindKind,
-    SessionCore,
-    WireRequest,
+    ForceSendOutcome, ForceSendRefusal, LoadEarlierRequest, LoadIntent, PromptFailure,
+    PromptRequest, QueueFailure, RewindKind, SendOutcome, SessionCore, WireRequest,
 };
 use protocol::settings::BackendRestartResult;
 use protocol::settings_client::{HubApiError as SettingsApiError, HubHttpClient};
@@ -201,7 +210,7 @@ const HUB_UPGRADE_NOTE_MS: u64 = 5_000;
 /// A Saved notice's on-screen window (ADR-0014 §2: immediate writes
 /// confirm briefly; the deadline is checked on tick, like the toast).
 const NOTICE_SAVED_MS: u64 = 3_000;
-/// A Connected tab silent past this gets a `$/zcode/ping` probe — a dead
+/// A Connected tab silent past this gets a `_zcode/ping` probe — a dead
 /// link (sleep, NAT expiry, network switch, wedged hub) delivers no WS
 /// event, so without the probe the tab sits deaf while the backend keeps
 /// running (mobile parity: appStore.ts `WIRE_ACTIVITY_FRESH_MS` plus the
@@ -212,7 +221,7 @@ const TAB_PROBE_AFTER_MS: u64 = 30_000;
 /// an immediate -32601; only silence (or a locally-refused send) means
 /// zombie.
 const TAB_PROBE_TIMEOUT_MS: u64 = 5_000;
-/// Auto-retry a failed `session/load` after this delay: the failure leaves
+/// Auto-retry a failed `session/resume` after this delay: the failure leaves
 /// a cleared (or stale-snapshot) view and nothing else re-issues the load
 /// while the socket stays up — the user used to have to close and reopen
 /// the tab.
@@ -260,10 +269,22 @@ pub enum UiCommand {
     },
     /// The composer's stop control: `session/cancel` on the active tab.
     CancelTurn,
-    /// The quit dialog's stop-all: `session/cancel` on EVERY tab whose turn
-    /// this app started (`local_prompt_active`), not just the active one.
-    /// Turns other clients started are not ours to stop.
+    /// The quit dialog's stop-all: `session/cancel` on EVERY session whose
+    /// running turn this app started (`SessionCore::own_turn_sessions`), not
+    /// just the active one. Turns other clients started are not ours to stop.
     CancelOwnTurns,
+    /// Stop one background item of the active tab's session (V2): a shell
+    /// through `terminal/cancel`, a workflow run through `tool_call/cancel`,
+    /// a subagent through its own `session/cancel`
+    /// (`SessionCore::cancel_background`).
+    CancelBackground {
+        task: protocol::background::BackgroundTask,
+    },
+    /// Take a finished background item off the active tab's list (the row's
+    /// dismiss control).
+    DismissBackground {
+        task: protocol::background::BackgroundTask,
+    },
     /// The tab toolbar's model/mode/thought pick (appStore `setConfigOption`):
     /// `session/set_config_option` on the active tab's session; the answer's
     /// `configOptions` plus the bridge's broadcasts refresh the chips.
@@ -352,6 +373,17 @@ pub enum UiCommand {
     /// The pending bubble's edit (ChatView.tsx:942): the draft leaves the
     /// queue and returns to the composer as a prefill (text + staged images).
     EditPending { index: usize },
+    /// "Send now" on an item of the SERVER queue (upstream's prompt queue,
+    /// `_zcode/queue/sendNow`): the item starts a turn at once.
+    QueueSendNow { queue_item_id: String },
+    /// Drop an item of the server queue (`_zcode/queue/delete`).
+    QueueDiscard { queue_item_id: String },
+    /// A server queue item returned to the composer: the item is deleted
+    /// upstream and its text re-enters the input as a prefill (there is no
+    /// in-place edit on this client — "edit" is delete + prefill).
+    QueueEdit { queue_item_id: String },
+    /// Re-handshake an Unsupported tab (its bridge was updated since).
+    RetryTab { id: u64 },
     /// The load-earlier control: one page of older history for the active
     /// tab (cursor verbatim, SessionCore::load_earlier).
     LoadEarlier,
@@ -716,15 +748,16 @@ pub enum UiCommand {
         name: Option<String>,
         instance_id: String,
     },
-    /// POST …/stop (TS `stopWorkflowRun`): the hub route first (it reaches
-    /// ANY instance), `session/cancelBackgroundTask` over the ACP socket as
-    /// the fallback — `None` (or a failed hub stop) falls through to the
-    /// connected tab's socket; 409 = already settled.
+    /// POST …/stop (TS `stopWorkflowRun`): the hub route — it reaches ANY
+    /// instance and stops the run inside the owner bridge. 409 = already
+    /// settled. With no owning instance the run must be one a tab already
+    /// lists as background work: its cancel then rides that tab's socket
+    /// (`tool_call/cancel`; V2 has no `session/cancelBackgroundTask`).
     WorkflowStopRun {
         run_id: String,
         session_id: String,
         /// The resolved owner (hub annotation → launch memory → connected
-        /// instance); `None` rides the ACP fallback directly.
+        /// instance).
         instance_id: Option<String>,
     },
     /// POST …/dismiss (TS `dismissWorkflowRun`): hide one settled journal
@@ -960,6 +993,11 @@ pub enum TabPhase {
     Connected,
     /// Socket died or the handshake failed; retrying on the tick.
     Reconnecting,
+    /// The bridge answered a pre-V2 handshake: this client speaks ACP V2
+    /// only (app ADR-0011), so the tab is NOT retried — the bridge will not
+    /// change its answer. Re-handshake it once the bridge is updated
+    /// ([`UiCommand::RetryTab`]) or close it.
+    Unsupported,
     /// Terminal for the tab (e.g. session/new refused); close or retry it.
     Failed(String),
 }
@@ -970,14 +1008,15 @@ impl TabPhase {
             TabPhase::Connecting => "connecting",
             TabPhase::Connected => "connected",
             TabPhase::Reconnecting => "reconnecting",
+            TabPhase::Unsupported => "unsupported",
             TabPhase::Failed(_) => "error",
         }
     }
 }
 
 /// A live session row in the sidebar — discovery's flat list, joined with
-/// the Session Activity the tabs' connections broadcast (CONTEXT.md:
-/// bridge-wide turnState fan-out; unknown until the next broadcast).
+/// the Session Activity the tabs' connections last saw (CONTEXT.md; on V2
+/// each connection's `state_update` snapshots — unknown until one lands).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRow {
     pub instance_id: String,
@@ -1029,6 +1068,8 @@ pub struct TabSummary {
     pub pending: usize,
     /// The tab's session has a pending approval ask (tab badge).
     pub awaiting: bool,
+    /// Background items of the tab's session still in flight (tab badge).
+    pub background: usize,
 }
 
 /// One queued draft of the active tab's pending queue (ChatView's pending
@@ -1097,8 +1138,17 @@ pub struct TabView {
     pub loading_session: bool,
     pub messages: Vec<ChatMessage>,
     /// The pending queue's drafts, in send order (ChatView's pending
-    /// bubbles render one row each).
+    /// bubbles render one row each) — the outbox for what cannot reach the
+    /// server queue yet.
     pub pending: Vec<PendingDraftView>,
+    /// Upstream's prompt queue for the active session (ACP V2: the view the
+    /// bridge pushes), in queue order. The tray lists these after the
+    /// outbox rows, each with send-now / edit / discard.
+    pub server_queue: Vec<protocol::session::ServerQueueItem>,
+    /// The active session's background work (ACP V2): shells, subagents and
+    /// workflow runs in registration order — finished ones linger until
+    /// dismissed. Each names what stops it.
+    pub background: Vec<protocol::background::BackgroundTask>,
     /// Pagination from the attach response's replayMeta — drives the
     /// load-earlier control (ChatView's "Show N earlier messages").
     pub has_more: bool,
@@ -1125,8 +1175,8 @@ pub struct TabView {
     /// TS `fsCapable`): per-session `/fs/list` exists on this bridge.
     pub fs_capable: bool,
     /// The bridge advertised the rewind extensions (`_meta.zcode.rewind`,
-    /// session/edit_user_message + session/retry_turn): gates the
-    /// edit-resend / regenerate actions; against an older bridge the
+    /// _zcode/session/edit_user_message + _zcode/session/retry_turn): gates
+    /// the edit-resend / regenerate actions; against an older bridge the
     /// buttons stay hidden (quote-to-composer remains).
     pub rewind_capable: bool,
     /// ADR-0012 boundary chip: which rewind cut the tail and at which
@@ -1549,10 +1599,14 @@ pub struct WorkbenchSnapshot {
     /// Distinct sessions whose Session Activity reads `running` across all
     /// tabs — the status bar's number.
     pub running_session_count: usize,
-    /// Tabs whose prompt this app sent is still in flight — the quit
+    /// Tabs with a running turn this app started (`SessionCore::own_turns`,
+    /// from the prompt's insertion until the session goes idle) — the quit
     /// dialog's own-task number (requirements §4): turns other clients
     /// started keep running untouched and never gate quitting.
     pub own_running_session_count: usize,
+    /// Background items still in flight across the tabs' sessions (ACP V2:
+    /// shells, subagents, workflow runs) — the status bar's second number.
+    pub background_count: usize,
     /// Ephemeral workbench toast (notify-toast semantics; e.g. an approval
     /// requested in a non-active session).
     pub toast: Option<Toast>,
@@ -1647,6 +1701,7 @@ impl WorkbenchSnapshot {
             history: HistoryPanelView::default(),
             running_session_count: 0,
             own_running_session_count: 0,
+            background_count: 0,
             toast: None,
             system_status: None,
             models_page: None,
@@ -1691,7 +1746,14 @@ enum LoopEvent {
         provider_id: String,
         model_id: String,
         result: Result<protocol::settings::ConnectivityResult, SettingsApiError>,
-    },    ConnectResult { tab: u64, result: Result<AcpInitializeResult, String> },
+    },
+    /// A tab's connect + initialize settled. The typed error matters for one
+    /// arm: [`ConnectError::TooOld`] parks the tab as Unsupported instead of
+    /// retrying (every other failure takes the reconnect ladder).
+    ConnectResult {
+        tab: u64,
+        result: Result<AcpInitializeResult, ConnectError>,
+    },
     /// A dead tab's re-incubation settled (POST /api/instances, the resume
     /// form): `Ok` carries the (new or reused) instance the tab re-points at
     /// and reconnects to; `Err` parks the tab in Failed — its backend could
@@ -1706,17 +1768,44 @@ enum LoopEvent {
         update: SessionUpdate,
         meta: Option<Value>,
     },
-    TurnState {
+    /// A V2 `state_update` snapshot: the session's running state (an open
+    /// ask and the bridge's loading state read as running), with the last
+    /// foreground work's usage and clocks on the idle one.
+    StateUpdate {
         tab: u64,
         session_id: String,
         running: bool,
-        turn: Option<TurnStateInfo>,
+        turn: Option<StateInfo>,
+    },
+    /// `_zcode/queue_changed`: upstream's prompt-queue view for the session
+    /// (the whole params object — items, autoDrain, inputRouting,
+    /// availability).
+    QueueChanged {
+        tab: u64,
+        session_id: String,
+        view: Value,
+    },
+    /// A `_zcode/queue/get` or a `_zcode/queue/*` command settled on a tab.
+    /// `command` marks the user-driven ones: their refusal is said out loud,
+    /// a re-read's is not.
+    QueueResult {
+        tab: u64,
+        session_id: String,
+        result: Result<Value, AcpRequestError>,
+        command: bool,
+    },
+    /// A background cancel settled on a tab: the request hands the item back
+    /// for the answer (`SessionCore::on_background_cancel_result`).
+    BackgroundCancelResult {
+        tab: u64,
+        task: protocol::background::BackgroundTask,
+        result: Result<Value, AcpRequestError>,
     },
     /// The tab's socket died. Only meaningful while the tab is Connected —
     /// handshake failures also fire it (via close_core) but own their
     /// retry through [`LoopEvent::ConnectResult`].
     Closed { tab: u64 },
-    /// The tab liveness probe settled (`$/zcode/ping`): `alive=false` tears a
+    /// The tab liveness probe settled (`_zcode/ping`): `alive=false` tears a
     /// silent Connected tab down exactly like an unexpected close — a
     /// half-open link never announces itself, so the probe is the only
     /// thing that catches it (mobile parity: `wakeProbe`).
@@ -1732,14 +1821,18 @@ enum LoopEvent {
         session_id: String,
         result: Result<Value, String>,
     },
+    /// `session/prompt` settled — on ACP V2 the INSERTION ack (the turn
+    /// itself reports through [`LoopEvent::StateUpdate`]). The error keeps
+    /// its `data`: the bridge names its reasons there (`reasonCode`).
     PromptResult {
         tab: u64,
         req: PromptRequest,
-        result: Result<Value, String>,
+        result: Result<Value, AcpRequestError>,
     },
-    /// A rewind request (`session/edit_user_message` / `session/retry_turn`)
-    /// settled on a tab. Ok = admission: the core reloads the rewritten tail
-    /// and arms the boundary chip; the replacement turn streams on its own.
+    /// A rewind request (`_zcode/session/edit_user_message` /
+    /// `_zcode/session/retry_turn`) settled on a tab. Ok = admission: the
+    /// core reloads the rewritten tail and arms the boundary chip; the
+    /// replacement turn streams on its own.
     RewindResult {
         tab: u64,
         kind: RewindKind,
@@ -1757,16 +1850,10 @@ enum LoopEvent {
         request: ServerRequest,
         responder: ServerResponder,
     },
-    /// `$/cancel_request`: this tab lost the Permission Race for that id.
+    /// `$/cancel_request`: this tab lost the Permission Race for that id —
+    /// on ACP V2 the only cross-client settle signal (a losing card's copy
+    /// is dismissed by it; the V1 `$/zcode/ask_settled` is gone).
     CancelRequest { tab: u64, id: u64 },
-    /// `$/zcode/ask_settled`: the ask was decided on another client (or the
-    /// bridge's wait broke) — dismiss the losing copy of the card.
-    AskSettled {
-        tab: u64,
-        session_id: String,
-        kind: Option<String>,
-        tool_call_id: Option<String>,
-    },
     // ---- hub REST (no tab) ----
     Discovery(Result<Vec<HubInstance>, HubApiError>),
     /// The hub-respawn supervisor's bootstrap settled (see
@@ -1809,7 +1896,7 @@ enum LoopEvent {
         session_id: String,
         result: Result<(), HubApiError>,
     },
-    /// The bridge's `$/zcode/session_closed` broadcast on `tab`'s socket:
+    /// The bridge's `_zcode/session_closed` broadcast on `tab`'s socket:
     /// another client retired `session_id` through the hub. Tagged with the
     /// tab because every tab dialing that bridge receives its own copy.
     SessionClosedRemotely {
@@ -2096,18 +2183,20 @@ fn loop_event_tab(ev: &LoopEvent) -> Option<u64> {
         LoopEvent::ConnHandle { tab, .. }
         | LoopEvent::ConnectResult { tab, .. }
         | LoopEvent::Update { tab, .. }
-        | LoopEvent::TurnState { tab, .. }
+        | LoopEvent::StateUpdate { tab, .. }
+        | LoopEvent::QueueChanged { tab, .. }
+        | LoopEvent::QueueResult { tab, .. }
         | LoopEvent::Closed { tab }
         | LoopEvent::ProbeResult { tab, .. }
         | LoopEvent::NewSession { tab, .. }
         | LoopEvent::LoadResult { tab, .. }
         | LoopEvent::LoadEarlierResult { tab, .. }
+        | LoopEvent::BackgroundCancelResult { tab, .. }
         | LoopEvent::PromptResult { tab, .. }
         | LoopEvent::RewindResult { tab, .. }
         | LoopEvent::SetConfigResult { tab, .. }
         | LoopEvent::ServerRequest { tab, .. }
         | LoopEvent::CancelRequest { tab, .. }
-        | LoopEvent::AskSettled { tab, .. }
         | LoopEvent::SessionClosedRemotely { tab, .. } => Some(*tab),
         _ => None,
     }
@@ -2148,21 +2237,20 @@ impl AcpHandlers for DriverHandlers {
         let _ = self.tx.send(LoopEvent::CancelRequest { tab: self.tab, id });
     }
 
-    fn on_ask_settled(&self, session_id: &str, kind: Option<&str>, tool_call_id: Option<&str>) {
-        let _ = self.tx.send(LoopEvent::AskSettled {
-            tab: self.tab,
-            session_id: session_id.to_string(),
-            kind: kind.map(str::to_string),
-            tool_call_id: tool_call_id.map(str::to_string),
-        });
-    }
-
-    fn on_turn_state(&self, session_id: &str, running: bool, turn: Option<TurnStateInfo>) {
-        let _ = self.tx.send(LoopEvent::TurnState {
+    fn on_state_update(&self, session_id: &str, running: bool, turn: Option<StateInfo>) {
+        let _ = self.tx.send(LoopEvent::StateUpdate {
             tab: self.tab,
             session_id: session_id.to_string(),
             running,
             turn,
+        });
+    }
+
+    fn on_queue_changed(&self, session_id: &str, view: &Value) {
+        let _ = self.tx.send(LoopEvent::QueueChanged {
+            tab: self.tab,
+            session_id: session_id.to_string(),
+            view: view.clone(),
         });
     }
 
@@ -2274,9 +2362,9 @@ struct Tab {
     /// `handle_loop_event` for every tab-tagged event) — the freshness the
     /// liveness probe reads.
     last_wire_activity: u64,
-    /// A `$/zcode/ping` liveness probe is in flight (one at a time per tab).
+    /// A `_zcode/ping` liveness probe is in flight (one at a time per tab).
     probe_in_flight: bool,
-    /// The failed `session/load` awaiting its auto-retry: the request plus
+    /// The failed `session/resume` awaiting its auto-retry: the request plus
     /// the epoch-ms it fires at. Kept as one slot so the schedule and its
     /// target never drift apart.
     load_retry: Option<(protocol::session::LoadRequest, u64)>,
@@ -3366,7 +3454,7 @@ impl Driver {
         let tx = self.loop_tx.clone();
         tokio::spawn(async move {
             let _ = tx.send(LoopEvent::ConnHandle { tab: tab_id, conn });
-            let result = fut.await.map_err(|e| e.to_string());
+            let result = fut.await;
             let _ = tx.send(LoopEvent::ConnectResult { tab: tab_id, result });
         });
     }
@@ -3415,7 +3503,7 @@ impl Driver {
     }
 
     /// The shared retirement of one conversation — the hub answered our own
-    /// close, or the bridge broadcast `$/zcode/session_closed` (another
+    /// close, or the bridge broadcast `_zcode/session_closed` (another
     /// client retired it). Tombstone the row against discovery, drop it from
     /// the instance list, close every tab holding it, and drop a serve
     /// bridge whose LAST advertised session just closed (self-exit,
@@ -6880,14 +6968,19 @@ impl Driver {
         // `self.loop_tx`, so the candidates (and their connections) are
         // collected under the tabs borrow first.
         let mut probes: Vec<(u64, AcpConnection)> = Vec::new();
+        // Session-level notices (`notice` updates) batched with the turn's
+        // updates: they are not transcript content, so each goes up as a
+        // toast once its batch applied.
+        let mut notices: Vec<String> = Vec::new();
         for tab in &mut self.tabs {
             tab.core.flush_update_batch(now);
             tab.core.flush_late_page(now);
             tab.core.poll_earlier_window(now);
+            notices.extend(tab.core.take_notices().iter().map(notice_text));
             // A force-send's cancelled turn that never settled: release the
             // queue here rather than leaving the button permanently inert.
             tab.core.poll_force_send_stall(now);
-            // A failed session/load retries on the live socket after its
+            // A failed session/resume retries on the live socket after its
             // delay. A session the store has since switched away from (or a
             // tab no longer Connected) drops the schedule — the reconnect's
             // auto-attach owns the catch-up there.
@@ -6898,7 +6991,7 @@ impl Driver {
                         && tab.core.active_session_id.as_deref() == Some(req.session_id.as_str())
                     {
                         traceln!(
-                            "[driver] tab {} retrying session/load for {}",
+                            "[driver] tab {} retrying session/resume for {}",
                             tab.id,
                             req.session_id
                         );
@@ -6928,21 +7021,23 @@ impl Driver {
             tokio::spawn(async move {
                 let alive = match tokio::time::timeout(
                     std::time::Duration::from_millis(TAB_PROBE_TIMEOUT_MS),
-                    conn.request("$/zcode/ping", serde_json::json!({})),
+                    conn.request("_zcode/ping", serde_json::json!({})),
                 )
                 .await
                 {
-                    // Any settle proves the round-trip — the bridge's SDK
-                    // answers unknown methods with an immediate -32601
-                    // (Sup::probe_alive semantics, reconnect.rs). A
-                    // locally-refused send, or silence past the budget,
-                    // means the socket is a zombie.
+                    // Any settle proves the round-trip — the V2 face answers
+                    // `_zcode/ping` with an empty object at once (reconnect.rs
+                    // probe_alive semantics). A locally-refused send, or
+                    // silence past the budget, means the socket is a zombie.
                     Ok(Ok(_)) => true,
                     Ok(Err(e)) => e.0 != "connection not open",
                     Err(_) => false,
                 };
                 let _ = tx.send(LoopEvent::ProbeResult { tab: tab_id, alive });
             });
+        }
+        for text in notices {
+            self.toast.notify(now, &text);
         }
         // Remote Terminal (ADR-0011): dial the control link when dark, and
         // settle running turns whose OSC 641 marker fired.
@@ -7127,9 +7222,9 @@ impl Driver {
 
     /// Sends a tab's outbox wire requests, shipping their results back
     /// through the loop channel. Wire shapes come from protocol's builders;
-    /// the two envelopes protocol does not yet expose helpers for
-    /// (`session/load_earlier`, `session/prompt`) use the exact field
-    /// spellings of the TS store.
+    /// the one envelope protocol exposes no helper for
+    /// (`_zcode/session/load_earlier`) uses the exact field spellings of the
+    /// TS store.
     fn pump_tab(&mut self, tab_id: u64) {
         // Take the outbox + connection first — the loop below borrows self
         // again for the channel clone.
@@ -7155,9 +7250,10 @@ impl Driver {
             match wire {
                 WireRequest::Load(req) => {
                     let conn = conn.clone();
-                    let params = session_load_params(&req.session_id, &cwd, req.limit as u64, req.intent);
+                    let params =
+                        session_resume_params(&req.session_id, &cwd, req.limit as u64, req.intent);
                     tokio::spawn(async move {
-                        let res = conn.request("session/load", params).await.map_err(|e| e.0);
+                        let res = conn.request("session/resume", params).await.map_err(|e| e.0);
                         let _ = tx.send(LoopEvent::LoadResult {
                             tab: tab_id,
                             req,
@@ -7170,8 +7266,10 @@ impl Driver {
                     let session_id = req.session_id.clone();
                     let params = load_earlier_params(&req);
                     tokio::spawn(async move {
-                        let res =
-                            conn.request("session/load_earlier", params).await.map_err(|e| e.0);
+                        let res = conn
+                            .request("_zcode/session/load_earlier", params)
+                            .await
+                            .map_err(|e| e.0);
                         let _ = tx.send(LoopEvent::LoadEarlierResult {
                             tab: tab_id,
                             session_id,
@@ -7181,9 +7279,11 @@ impl Driver {
                 }
                 WireRequest::Prompt(req) => {
                     let conn = conn.clone();
-                    let params = prompt_params(&req);
+                    // The envelope is SessionCore's: the content blocks plus
+                    // the delivery hints the user asked for (`_meta.zcode`).
+                    let params = req.params();
                     tokio::spawn(async move {
-                        let res = conn.request("session/prompt", params).await.map_err(|e| e.0);
+                        let res = conn.request("session/prompt", params).await;
                         let _ = tx.send(LoopEvent::PromptResult {
                             tab: tab_id,
                             req,
@@ -7204,11 +7304,8 @@ impl Driver {
                         let res = conn
                             .request(
                                 "session/set_config_option",
-                                json!({
-                                    "sessionId": session_id,
-                                    "configId": config_id,
-                                    "value": value,
-                                }),
+                                // ACP V2 types the value (see the builder).
+                                set_config_params(&session_id, &config_id, &value),
                             )
                             .await
                             .map_err(|e| e.0);
@@ -7224,7 +7321,7 @@ impl Driver {
                     tokio::spawn(async move {
                         let res = conn
                             .request(
-                                "session/edit_user_message",
+                                "_zcode/session/edit_user_message",
                                 json!({
                                     "sessionId": session_id,
                                     "messageId": message_id,
@@ -7250,10 +7347,63 @@ impl Driver {
                         if let Some(id) = message_id {
                             params["messageId"] = json!(id);
                         }
-                        let res = conn.request("session/retry_turn", params).await.map_err(|e| e.0);
+                        let res = conn
+                            .request("_zcode/session/retry_turn", params)
+                            .await
+                            .map_err(|e| e.0);
                         let _ = tx.send(LoopEvent::RewindResult {
                             tab: tab_id,
                             kind: RewindKind::Retry,
+                            result: res,
+                        });
+                    });
+                }
+                // The server queue (ACP V2): a re-read, or a user command
+                // carrying `sessionId` plus its own params.
+                WireRequest::QueueGet { session_id } => {
+                    let conn = conn.clone();
+                    tokio::spawn(async move {
+                        let res = conn
+                            .request("_zcode/queue/get", json!({ "sessionId": session_id }))
+                            .await;
+                        let _ = tx.send(LoopEvent::QueueResult {
+                            tab: tab_id,
+                            session_id,
+                            result: res,
+                            command: false,
+                        });
+                    });
+                }
+                WireRequest::QueueCommand {
+                    session_id,
+                    method,
+                    mut params,
+                } => {
+                    let conn = conn.clone();
+                    tokio::spawn(async move {
+                        params["sessionId"] = json!(session_id);
+                        let res = conn.request(&method, params).await;
+                        let _ = tx.send(LoopEvent::QueueResult {
+                            tab: tab_id,
+                            session_id,
+                            result: res,
+                            command: true,
+                        });
+                    });
+                }
+                WireRequest::CancelBackground {
+                    session_id,
+                    method,
+                    mut params,
+                    task,
+                } => {
+                    let conn = conn.clone();
+                    tokio::spawn(async move {
+                        params["sessionId"] = json!(session_id);
+                        let res = conn.request(method, params).await;
+                        let _ = tx.send(LoopEvent::BackgroundCancelResult {
+                            tab: tab_id,
+                            task,
                             result: res,
                         });
                     });
@@ -7449,42 +7599,80 @@ impl Driver {
                     t.core.on_update(now, &session_id, update, meta);
                 }
             }
-            LoopEvent::TurnState {
+            LoopEvent::StateUpdate {
                 tab,
                 session_id,
                 running,
                 turn,
             } => {
                 if let Some(t) = self.tab_mut(tab) {
-                    // SessionCore reads usage/turnMs/llmMs off the raw turn
-                    // block; rebuild that shape.
-                    let turn_value = turn.map(|t| json!({
-                        "usage": t.usage,
-                        "turnMs": t.turn_ms,
-                        "llmMs": t.llm_ms,
-                    }));
-                    t.core
-                        .on_turn_state(now, &session_id, running, turn_value.as_ref());
+                    t.core.on_state_update(now, &session_id, running, turn.as_ref());
                 }
-                // Turn end = quota refresh point (TS runPrompt's finally; the
-                // bridge force-refreshes its dock cache at the same moment).
-                if !running {
+                // A subagent child's own snapshot is its phase, not a turn
+                // of the tab's session: no refresh, no readout record.
+                let child = self
+                    .tab(tab)
+                    .is_some_and(|t| t.core.child_parent(&session_id).is_some());
+                // Turn end = quota refresh point (the bridge force-refreshes
+                // its dock cache at the same moment).
+                if !running && !child {
                     self.spawn_quota_dock();
                     // And the readout persistence point (batch T): the
-                    // just-folded usage/cache/tps become the next first-open
-                    // seed for this session.
+                    // usage/cache/tps this snapshot folded become the next
+                    // first-open seed for this session.
                     self.record_readouts(&session_id);
+                }
+            }
+            LoopEvent::BackgroundCancelResult { tab, task, result } => {
+                self.background_cancel_settled(tab, &task, &result, now);
+            }
+            // Upstream's prompt queue moved: the stored view is the tray's
+            // and the outbox's (a routing change can free a parked draft).
+            LoopEvent::QueueChanged {
+                tab,
+                session_id,
+                view,
+            } => {
+                if let Some(t) = self.tab_mut(tab) {
+                    t.core.on_queue_view(now, &session_id, &view);
+                }
+            }
+            LoopEvent::QueueResult {
+                tab,
+                session_id,
+                result,
+                command,
+            } => {
+                let mut toast_text = None;
+                if let Some(t) = self.tab_mut(tab) {
+                    match result {
+                        Ok(value) => t.core.on_queue_result(now, &session_id, &value),
+                        Err(e) => match t.core.on_queue_failed(&session_id, &e) {
+                            // A dead link says nothing — the banner speaks.
+                            QueueFailure::Transport => {}
+                            // A re-read's refusal is background noise; a
+                            // command's is an answer the user is waiting for.
+                            // The reason is upstream's code when it named one,
+                            // else the error's own wording.
+                            QueueFailure::Refused(reason) if command => {
+                                toast_text =
+                                    Some(queue_refusal_text(reason.as_deref().unwrap_or(&e.0)));
+                            }
+                            QueueFailure::Refused(_) => {}
+                        },
+                    }
+                }
+                if let Some(text) = toast_text {
+                    self.toast.notify(now, &text);
                 }
             }
             LoopEvent::NewSession { tab, result } => match result {
                 Ok(info) => {
                     if let Some(t) = self.tab_mut(tab) {
-                        // The TS createProjectSession shape: a new session
-                        // attaches with no replay.
-                        t.core.active_session_id = info.session_id.clone();
-                        t.core.config_options = info.config_options;
-                        t.core.current_mode_id = info.current_mode_id;
-                        t.core.loading_session = false;
+                        // A new session attaches with no history; the core
+                        // resets the tab's view and re-reads the fresh
+                        // session's (empty) server queue.
+                        t.core.on_new_session(&info);
                     }
                 }
                 Err(e) => {
@@ -7527,7 +7715,7 @@ impl Driver {
                             }
                         }
                         Err(e) => {
-                            traceln!("[driver] tab {tab} session/load failed: {e}");
+                            traceln!("[driver] tab {tab} session/resume failed: {e}");
                             t.core.on_load_failed(&req);
                             // The failure left a cleared (or stale-snapshot)
                             // view and nothing else re-issues the load while
@@ -7564,12 +7752,11 @@ impl Driver {
                 if let Some(t) = self.tab_mut(tab) {
                     match result {
                         Ok(value) => {
+                            // V2 answers at INSERTION, not at turn end: the
+                            // turn's usage lands on the idle `state_update`
+                            // snapshot (StateUpdate above), which is where the
+                            // readouts are persisted — nothing to fold here.
                             t.core.on_prompt_result(now, &req, &value);
-                            // The desktop-driven settle path folds the turn
-                            // usage here (the turnState end may have ridden
-                            // its own broadcast earlier) — persist whichever
-                            // landed last.
-                            self.record_readouts(&req.session_id);
                         }
                         Err(e) => {
                             // A server rejection retracts the bubble and parks
@@ -7580,11 +7767,21 @@ impl Driver {
                             // session stopped and nothing recovers it"
                             // (observed 2026-11-27). A transport failure stays
                             // quiet — the turn may have run, the reconnect
-                            // replay is the answer.
-                            if t.core.on_prompt_failed(now, Some(&req), &e) {
+                            // replay is the answer. An image draft the server
+                            // would not queue (Attachments) waits for a free
+                            // session and goes out on its own: nothing to say.
+                            let reason = match t.core.on_prompt_failed(Some(&req), &e) {
+                                Some(PromptFailure::Rejected(reason)) => Some(reason),
+                                // The paused queue: upstream's own wording
+                                // names what it wants decided first.
+                                Some(PromptFailure::Held) => Some(e.0.clone()),
+                                Some(PromptFailure::Transport | PromptFailure::Attachments)
+                                | None => None,
+                            };
+                            if let Some(reason) = reason {
                                 t.notice = Some(TabNotice {
                                     session_id: req.session_id.clone(),
-                                    reason: e.clone(),
+                                    reason: reason.clone(),
                                 });
                                 // The banner paints only in its own tab: a
                                 // rejection landing in a BACKGROUND tab would
@@ -7595,7 +7792,7 @@ impl Driver {
                                 if !is_active_tab {
                                     toast_text = Some(crate::i18n::fill(
                                         &rust_i18n::t!("notice.promptRejected"),
-                                        &[("reason", e.as_str())],
+                                        &[("reason", reason.as_str())],
                                     ));
                                 }
                             }
@@ -7610,8 +7807,8 @@ impl Driver {
                 if let Some(t) = self.tab_mut(tab) {
                     match result {
                         // Admission ack: reload + boundary chip; the busy
-                        // window spans the replacement turn (turnState owns
-                        // the composer lock from here).
+                        // window spans the replacement turn (the state
+                        // snapshots own the composer lock from here).
                         Ok(_) => t.core.on_rewind_result(kind),
                         Err(e) => {
                             traceln!("[driver] tab {tab} rewind failed: {e}");
@@ -7686,26 +7883,6 @@ impl Driver {
                         let awaiting = t.approvals.has_pending(&sid);
                         t.core.set_activity_awaiting(&sid, awaiting);
                     }
-                }
-            }
-            LoopEvent::AskSettled {
-                tab,
-                session_id,
-                kind,
-                tool_call_id,
-            } => {
-                // The ask was decided elsewhere (or the wait broke): dismiss
-                // this tab's copy of the card. Our own answers already
-                // removed their entries, so this no-ops for the winner.
-                if let Some(t) = self.tab_mut(tab) {
-                    let removed =
-                        t.approvals
-                            .on_ask_settled(&session_id, kind.as_deref(), tool_call_id.as_deref());
-                    for id in removed {
-                        t.responders.remove(&id);
-                    }
-                    let awaiting = t.approvals.has_pending(&session_id);
-                    t.core.set_activity_awaiting(&session_id, awaiting);
                 }
             }
             // ---- hub REST ----
@@ -7850,7 +8027,7 @@ impl Driver {
             },
             LoopEvent::SessionClosedRemotely { tab, session_id } => {
                 traceln!("[driver] session {session_id} closed remotely (broadcast via tab {tab})");
-                // The bridge's `$/zcode/session_closed` broadcast (martty's
+                // The bridge's `_zcode/session_closed` broadcast (martty's
                 // quit-cleanly contract): someone retired this conversation.
                 // Retire locally exactly like an own close — tab, row,
                 // tombstone — so the reconnect ladder never sees the gone
@@ -8147,7 +8324,12 @@ impl Driver {
 
     /// Initialize landed for a tab: the Desktop Presence identity is on the
     /// wire (clientInfo rides `initialize`, protocol::acp_client) — attach.
-    fn on_connect_result(&mut self, tab: u64, result: Result<AcpInitializeResult, String>, now: u64) {
+    fn on_connect_result(
+        &mut self,
+        tab: u64,
+        result: Result<AcpInitializeResult, ConnectError>,
+        now: u64,
+    ) {
         // Collect the spawn inputs before the mutable tab borrow.
         let mut fresh_session: Option<(AcpConnection, String)> = None;
         // Dead-backend revival candidate (see the Err arm): the (instance,
@@ -8196,8 +8378,11 @@ impl Driver {
                     t.load_retry = None;
                     // A fresh wire knows nothing until events arrive; the
                     // active session's activity is restored by the replay
-                    // below (appStore.ts "open" resets sessionStates).
+                    // below (appStore.ts "open" resets sessionStates). Its
+                    // server queue views are just as stale: the attach's
+                    // answer and the next push rebuild them.
                     t.core.session_states.clear();
+                    t.core.server_queues.clear();
                     t.state = TabPhase::Connected;
                     // Attach: an already-active session (reconnect) replays —
                     // CLIENT-automatic, so the load declares auto intent (the
@@ -8251,6 +8436,19 @@ impl Driver {
                             fresh_session = Some((conn, t.cwd.clone()));
                         }
                     }
+                }
+                Err(ConnectError::TooOld) => {
+                    // This client speaks ACP V2 only (app ADR-0011) and a
+                    // bridge's answer cannot change under a redial: the tab
+                    // parks and NO retry is armed. The ladder and the
+                    // re-incubation below stay out of it too — a bridge
+                    // re-incubated from the same install answers the same.
+                    // RetryTab re-handshakes once the bridge is updated.
+                    traceln!("[driver] tab {tab} bridge speaks a pre-V2 ACP; not retried");
+                    t.core.conn_open = false;
+                    t.core.session_states.clear();
+                    t.load_retry = None;
+                    t.state = TabPhase::Unsupported;
                 }
                 Err(e) => {
                     traceln!("[driver] tab {tab} connect failed: {e}");
@@ -8329,6 +8527,39 @@ impl Driver {
     }
 
     // ---- commands ----
+
+    /// Puts a server-queue command on the active tab's wire (`_zcode/queue/
+    /// sendNow`, `_zcode/queue/delete`). A command the core refuses on the
+    /// spot — upstream's availability says no — raises the toast its wire
+    /// refusal would: a button that does nothing reads as dead. A closed
+    /// connection stays silent (the banner speaks for it).
+    fn run_queue_command(
+        &mut self,
+        now: u64,
+        action: &str,
+        send: impl FnOnce(&mut SessionCore, &str) -> bool,
+    ) {
+        let mut refusal = None;
+        if let Some(t) = self.active_tab_mut() {
+            if let Some(sid) = t.core.active_session_id.clone() {
+                let sent = send(&mut t.core, &sid);
+                if !sent && t.core.conn_open {
+                    refusal = Some(
+                        t.core
+                            .server_queues
+                            .get(&sid)
+                            .and_then(|view| view.refused.get(action).map(String::as_str))
+                            .filter(|reason| !reason.is_empty())
+                            .unwrap_or(action)
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        if let Some(reason) = refusal {
+            self.toast.notify(now, &queue_refusal_text(&reason));
+        }
+    }
 
     fn handle_cmd(&mut self, cmd: UiCommand, now: u64) -> Flow {
         // Session Files state must never outlive the session it belongs to
@@ -8510,7 +8741,65 @@ impl Driver {
             }
             UiCommand::SendPrompt { text, images } => {
                 if let Some(t) = self.active_tab_mut() {
-                    t.core.send_prompt(now, &text, images);
+                    // A paused server queue with items in it (upstream's held
+                    // state) wants a clear-or-keep choice before anything
+                    // joins it: the draft waits in the outbox and the standing
+                    // notice says why — a send that silently never left reads
+                    // as a dead composer.
+                    let outcome = t.core.send_prompt(now, &text, images);
+                    if outcome == SendOutcome::Held {
+                        if let Some(sid) = t.core.active_session_id.clone() {
+                            t.notice = Some(TabNotice {
+                                session_id: sid,
+                                reason: rust_i18n::t!("notice.queueHeldReason").into_owned(),
+                            });
+                        }
+                    }
+                }
+            }
+            // The server queue's three affordances (tray rows below the
+            // outbox). A command the core refuses on the spot gets the toast
+            // its wire refusal would (run_queue_command).
+            UiCommand::QueueSendNow { queue_item_id } => {
+                self.run_queue_command(now, "sendQueuedNow", |core, sid| {
+                    core.queue_send_now(sid, &queue_item_id)
+                });
+            }
+            UiCommand::QueueDiscard { queue_item_id } => {
+                self.run_queue_command(now, "queueEdit", |core, sid| {
+                    core.queue_delete(sid, &queue_item_id)
+                });
+            }
+            UiCommand::QueueEdit { queue_item_id } => {
+                // "Edit" is delete + prefill: the item leaves the server
+                // queue and its text returns to the composer as a draft. A
+                // delete the core refuses hands nothing to the composer (the
+                // item is still upstream).
+                let mut draft = None;
+                self.run_queue_command(now, "queueEdit", |core, sid| {
+                    let Some(text) = core.queue_item_text(sid, &queue_item_id) else {
+                        return true;
+                    };
+                    if !core.queue_delete(sid, &queue_item_id) {
+                        return false;
+                    }
+                    draft = Some(PromptDraft {
+                        text,
+                        images: Vec::new(),
+                    });
+                    true
+                });
+                if let Some(draft) = draft {
+                    let _ = self.ev_tx.send(RuntimeEvent::ComposerPrefill(draft));
+                }
+            }
+            UiCommand::RetryTab { id } => {
+                // The bridge behind an Unsupported tab was updated: handshake
+                // again. Any other phase is left alone — its own ladder owns
+                // the next dial.
+                if self.tab(id).is_some_and(|t| t.state == TabPhase::Unsupported) {
+                    traceln!("[driver] tab {id} re-handshaking after a bridge update");
+                    self.spawn_connect(id);
                 }
             }
             UiCommand::CancelTurn => {
@@ -8522,14 +8811,39 @@ impl Driver {
                     }
                 }
             }
+            UiCommand::CancelBackground { task } => {
+                // An item that is not cancellable any more, or that the
+                // session no longer lists, sends nothing: the card that
+                // offered the control is about to catch up with its final
+                // update.
+                let active = self.active_tab;
+                if !self
+                    .active_tab_mut()
+                    .is_some_and(|t| t.core.cancel_background(&task))
+                {
+                    traceln!(
+                        "[driver] tab {active:?}: background item {} no longer cancellable",
+                        task.key()
+                    );
+                }
+            }
+            UiCommand::DismissBackground { task } => {
+                if let Some(t) = self.active_tab_mut() {
+                    if let Some(sid) = t.core.active_session_id.clone() {
+                        t.core.dismiss_background(&sid, &task.key());
+                    }
+                }
+            }
             UiCommand::CancelOwnTurns => {
+                // V2: the prompt answers at insertion, so "ours" is the
+                // session whose running turn our prompt started
+                // (SessionCore::own_turn_sessions) — not merely an
+                // unanswered prompt.
                 for t in &self.tabs {
-                    if let (true, Some(sid), Some(conn)) = (
-                        &t.core.local_prompt_active,
-                        &t.core.active_session_id,
-                        &t.conn,
-                    ) {
-                        conn.notify("session/cancel", json!({ "sessionId": sid }));
+                    if let Some(conn) = &t.conn {
+                        for sid in t.core.own_turn_sessions() {
+                            conn.notify("session/cancel", json!({ "sessionId": sid }));
+                        }
                     }
                 }
             }
@@ -9577,25 +9891,21 @@ impl Driver {
                 session_id,
                 instance_id,
             } => {
-                if !self.workflows.busy {
+                // No owning instance: a tab that lists the run as background
+                // work stops it over its own socket. Only a run nobody
+                // lists falls through to the hub route's error.
+                let over_socket = instance_id.as_deref().is_none_or(str::is_empty)
+                    && self.stop_listed_workflow_run(&session_id, &run_id);
+                if !over_socket && !self.workflows.busy {
                     self.workflows.busy = true;
                     let hub = self.settings_client();
                     let tx = self.loop_tx.clone();
-                    // The fallback rung: the CONNECTED tab's socket — the
-                    // ACP `session/cancelBackgroundTask` route only reaches
-                    // the bridge the socket is dialled into (TS `acp`).
-                    let acp = self
-                        .active_tab
-                        .and_then(|id| self.tab(id))
-                        .filter(|t| t.state == TabPhase::Connected)
-                        .and_then(|t| t.conn.clone());
                     tokio::spawn(async move {
-                        // Hub first (reaches ANY instance); `None` skips the
-                        // rung entirely. A failed hub stop falls through to
-                        // the ACP socket rather than reporting defeat —
-                        // EXCEPT a 409 (already settled): nothing left to
-                        // cancel, and the settle refresh below takes over.
-                        let mut result = match instance_id.as_deref() {
+                        // The hub route: it reaches ANY instance and stops
+                        // the run inside the owner bridge. A 409 (already
+                        // settled) stays as the answer: nothing is left to
+                        // cancel, and the settle refresh takes over.
+                        let result = match instance_id.as_deref() {
                             Some(iid) if !iid.is_empty() => {
                                 hub.workflow_stop(iid, &run_id, &session_id).await
                             }
@@ -9603,40 +9913,6 @@ impl Driver {
                                 "no instance owns this run".to_string(),
                             )),
                         };
-                        let settled = matches!(
-                            result,
-                            Err(ref e) if e.status() == Some(409)
-                        );
-                        if result.is_err() && !settled {
-                            if let Some(conn) = acp {
-                                let params = serde_json::json!({
-                                    "sessionId": session_id,
-                                    "taskId": run_id,
-                                });
-                                match conn.request("session/cancelBackgroundTask", params).await {
-                                    // TS reads `cancelled === true` as the
-                                    // only success shape; anything else
-                                    // keeps the hub error (or names it).
-                                    Ok(v) if v.get("cancelled") == Some(&Value::Bool(true)) => {
-                                        result = Ok(v);
-                                    }
-                                    Ok(_) => {
-                                        if result.is_err() {
-                                            result = Err(SettingsApiError::Unexpected(
-                                                "run not found or already settled".to_string(),
-                                            ));
-                                        }
-                                    }
-                                    Err(e) => {
-                                        if result.is_err() {
-                                            result = Err(SettingsApiError::Unexpected(format!(
-                                                "acp cancel: {e}"
-                                            )));
-                                        }
-                                    }
-                                }
-                            }
-                        }
                         let _ = tx.send(LoopEvent::WorkflowRunStopped(result));
                     });
                 }
@@ -9856,7 +10132,7 @@ impl Driver {
         }
         let mut rows = Vec::new();
         // Unread counts aggregate across the tabs' cores (req 0.4) — each
-        // turnState lands on the tab that owns the session's instance.
+        // idle snapshot lands on the tab that owns the session's instance.
         let mut unread: HashMap<&str, u32> = HashMap::new();
         for tab in &self.tabs {
             for (sid, n) in &tab.core.unread {
@@ -9916,6 +10192,62 @@ impl Driver {
         awaiting
     }
 
+    /// Stops a workflow run a tab already lists as background work, over
+    /// that tab's socket: the run's registration names it (the listener's
+    /// task id is the run id) and the cancel goes through its tool call.
+    /// False when no tab holds the run as a live, cancellable item.
+    fn stop_listed_workflow_run(&mut self, session_id: &str, run_id: &str) -> bool {
+        let listed = self.tabs.iter_mut().find_map(|t| {
+            let task = t
+                .core
+                .background_tasks(session_id)
+                .iter()
+                .find(|task| {
+                    matches!(
+                        task,
+                        protocol::background::BackgroundTask::Workflow(run)
+                            if run.task_id.as_deref() == Some(run_id) && run.cancellable
+                    )
+                })
+                .cloned()?;
+            t.core.cancel_background(&task).then_some(task)
+        });
+        if let Some(task) = &listed {
+            traceln!("[driver] stopping listed workflow run {run_id} ({})", task.key());
+        }
+        listed.is_some()
+    }
+
+    /// The answer to a background cancel: a refusal puts the control back
+    /// and says why; unknown work simply left the list.
+    fn background_cancel_settled(
+        &mut self,
+        tab: u64,
+        task: &protocol::background::BackgroundTask,
+        result: &Result<Value, AcpRequestError>,
+        now: u64,
+    ) {
+        let outcome = match self.tab_mut(tab) {
+            Some(t) => t
+                .core
+                .on_background_cancel_result(task, result.as_ref().map_err(|e| e)),
+            None => protocol::session::BackgroundCancelOutcome::Ignored,
+        };
+        if outcome == protocol::session::BackgroundCancelOutcome::Refused {
+            let reason = match result {
+                Err(e) => e.0.clone(),
+                Ok(_) => String::new(),
+            };
+            self.toast.notify(
+                now,
+                &crate::i18n::fill(
+                    &rust_i18n::t!("notice.backgroundStopFailed"),
+                    &[("reason", &reason)],
+                ),
+            );
+        }
+    }
+
     fn tab_view(tab: &Tab) -> TabView {
         let pending = tab
             .core
@@ -9930,6 +10262,12 @@ impl Driver {
                     .collect()
             })
             .unwrap_or_default();
+        let server_queue = tab
+            .core
+            .server_queues
+            .get(tab.core.active_session_id.as_deref().unwrap_or(""))
+            .map(|view| view.items.clone())
+            .unwrap_or_default();
         TabView {
             session_id: tab.core.active_session_id.clone(),
             phase: tab.state.clone(),
@@ -9937,6 +10275,14 @@ impl Driver {
             loading_session: tab.core.loading_session,
             messages: tab.core.messages.clone(),
             pending,
+            server_queue,
+            background: tab
+                .core
+                .active_session_id
+                .as_deref()
+                .map(|sid| tab.core.background_tasks(sid))
+                .unwrap_or_default()
+                .to_vec(),
             has_more: tab.core.has_more,
             total_messages: tab.core.total_messages,
             loading_earlier: tab.core.loading_earlier,
@@ -9993,9 +10339,10 @@ impl Driver {
             mix(tab.cwd.len() as u64, &mut sig);
             mix(messages_signature(&tab.core.messages), &mut sig);
             mix(tab.core.is_running as u64, &mut sig);
-            // The quit dialog's own-task count rides this flag — a prompt
-            // settling or starting must re-emit.
-            mix(tab.core.local_prompt_active as u64, &mut sig);
+            // The own-turn gate rides along: a turn of ours starting — and
+            // especially one ENDING (the idle snapshot) — must re-emit, or
+            // the quit dialog would count a finished turn.
+            mix(tab.core.own_turn_active() as u64, &mut sig);
             mix(tab.core.active_session_id.clone().map(|s| s.len() as u64).unwrap_or(u64::MAX), &mut sig);
             // The queue's CONTENT, not just its length — an edit/discard
             // swaps drafts without a count change.
@@ -10008,6 +10355,41 @@ impl Driver {
             {
                 mix(d.text.len() as u64, &mut sig);
                 mix(d.images.len() as u64, &mut sig);
+            }
+            // The server queue's rows (the tray below the outbox): content
+            // and dispatch state alike — an item leaving, arriving, or being
+            // reserved into a turn must all re-emit. A routing change moves
+            // the composer's held state with it.
+            if let Some(view) = tab
+                .core
+                .server_queues
+                .get(tab.core.active_session_id.as_deref().unwrap_or(""))
+            {
+                mix(view.items.len() as u64, &mut sig);
+                for item in &view.items {
+                    mix(item.queue_item_id.len() as u64, &mut sig);
+                    mix(item.text.as_ref().map(|t| t.len() as u64).unwrap_or(u64::MAX), &mut sig);
+                    mix(
+                        item.dispatch_state
+                            .as_ref()
+                            .map(|s| s.len() as u64)
+                            .unwrap_or(u64::MAX),
+                        &mut sig,
+                    );
+                    mix(item.edit_locked as u64, &mut sig);
+                }
+                mix(view.routing.map(|r| r as u64).unwrap_or(u64::MAX), &mut sig);
+            }
+            // Background work (V2): the tab badge counts the live items and
+            // the task bar shows each one's state and output growth.
+            if let Some(sid) = tab.core.active_session_id.as_deref() {
+                mix(tab.core.background_live_count(sid) as u64, &mut sig);
+                for task in tab.core.background_tasks(sid) {
+                    mix(task.key().len() as u64, &mut sig);
+                    mix(task.is_live() as u64, &mut sig);
+                    mix(task.cancellable() as u64, &mut sig);
+                    mix(background_task_fingerprint(task), &mut sig);
+                }
             }
             mix(tab.core.loading_session as u64, &mut sig);
             mix(tab.core.loading_earlier as u64, &mut sig);
@@ -10579,8 +10961,13 @@ impl Driver {
         let own_running_session_count = self
             .tabs
             .iter()
-            .filter(|t| t.core.local_prompt_active)
+            .filter(|t| t.core.own_turn_active())
             .count();
+        let background_count = self
+            .tabs
+            .iter()
+            .filter_map(|t| Some(t.core.background_live_count(t.core.active_session_id.as_deref()?)))
+            .sum();
         let awaiting = self.awaiting_sessions();
         let sessions = self.session_rows(&running, &awaiting);
         // @-mention cache slice for the ACTIVE session (req 0.7): the keys
@@ -10630,6 +11017,12 @@ impl Driver {
                     .as_deref()
                     .map(|sid| t.approvals.has_pending(sid))
                     .unwrap_or(false),
+                background: t
+                    .core
+                    .active_session_id
+                    .as_deref()
+                    .map(|sid| t.core.background_live_count(sid))
+                    .unwrap_or(0),
             })
             .collect();
         let active = self.active_tab.and_then(|id| self.tab(id)).map(|tab| {
@@ -10707,6 +11100,7 @@ impl Driver {
             history,
             running_session_count,
             own_running_session_count,
+            background_count,
             toast: self.toast.current().cloned(),
             servers: self.book.servers.clone(),
             active_server_id: self.book.active_id.clone(),
@@ -10892,16 +11286,46 @@ impl Fingerprint for TabPhase {
             TabPhase::Connected => 2,
             TabPhase::Reconnecting => 3,
             TabPhase::Failed(m) => 4u64.wrapping_mul(31).wrapping_add(m.len() as u64),
+            TabPhase::Unsupported => 5,
         }
     }
 }
 
+/// Drafts waiting to run, in send order: the outbox's, then the server
+/// queue's items at rest (what the tray lists, and what the tab badge
+/// counts).
 fn pending_count(tab: &Tab) -> usize {
-    tab.core
+    let sid = tab.core.active_session_id.as_deref().unwrap_or("");
+    let outbox = tab
+        .core
         .pending_prompts
-        .get(tab.core.active_session_id.as_deref().unwrap_or(""))
+        .get(sid)
         .map(Vec::len)
-        .unwrap_or(0)
+        .unwrap_or(0);
+    let server = tab
+        .core
+        .server_queues
+        .get(sid)
+        .map(|view| view.items.iter().filter(|item| item.at_rest()).count())
+        .unwrap_or(0);
+    outbox + server
+}
+
+/// The toast a refused queue command raises: the reason is upstream's code
+/// when it named one, else the error's own wording (or the action's name).
+fn queue_refusal_text(reason: &str) -> String {
+    crate::i18n::fill(&t!("notice.queueRefused"), &[("reason", reason)])
+}
+
+/// A V2 `notice` update as one toast line — the title, then the description
+/// when it carries one (the React transcript line's join).
+fn notice_text(notice: &NoticeInfo) -> String {
+    match notice.description.as_deref() {
+        Some(description) if !description.is_empty() => {
+            format!("{} — {}", notice.title, description)
+        }
+        _ => notice.title.clone(),
+    }
 }
 
 /// The toast a refused force-send raises. Every branch names what the user
@@ -10930,11 +11354,38 @@ fn messages_signature(messages: &[ChatMessage]) -> u64 {
                         .wrapping_mul(7)
                         .wrapping_add(tc.detail.len() as u64)
                 }
+                ChatPart::Compaction(c) => fold_str(&c.status)
+                    .wrapping_add(c.summary.as_deref().map(str::len).unwrap_or(0) as u64),
             };
             sig = sig.wrapping_mul(31).wrapping_add(part_sig);
         }
     }
     sig
+}
+
+/// A background task's own state for the snapshot signature: status, exit
+/// code, output growth, phase and stop reason — cheap lengths, the idiom of
+/// the signature around it.
+fn background_task_fingerprint(task: &protocol::background::BackgroundTask) -> u64 {
+    use protocol::background::{BackgroundTask, TaskPhase, TaskStatus};
+    let status = |s: TaskStatus| s as u64;
+    match task {
+        BackgroundTask::Terminal(t) => {
+            (status(t.status) as u64)
+                .wrapping_mul(1_000_003)
+                .wrapping_add(t.exit_code.unwrap_or(i64::MIN) as u64)
+                .wrapping_mul(1_000_003)
+                .wrapping_add(t.output.len() as u64)
+        }
+        BackgroundTask::Subagent(sub) => {
+            ((sub.state == TaskPhase::Idle) as u64)
+                .wrapping_mul(1_000_003)
+                .wrapping_add(sub.stop_reason.as_ref().map(|r| r.len() as u64).unwrap_or(u64::MAX))
+                .wrapping_mul(1_000_003)
+                .wrapping_add(sub.error.as_ref().map(|e| e.len() as u64).unwrap_or(u64::MAX))
+        }
+        BackgroundTask::Workflow(w) => status(w.status) as u64,
+    }
 }
 
 /// ProjectHistoryDialog's `describeListError` port: an older bridge lacks
@@ -11398,7 +11849,7 @@ async fn driver(cmd_rx: UnboundedReceiver<UiCommand>, ev_tx: UnboundedSender<Run
 
         // ---- Steady state: one 120ms tick, commands, and every tab's wire
         // events. Discovery rides the same loop; replay (a fresh
-        // `session/load`) is each tab's catch-up.
+        // `session/resume`) is each tab's catch-up.
         d.phase = Phase::Discovering;
         d.next_discovery_at = 0; // fire on the first tick
         // A config page the user left open through the re-bootstrap re-seeds
@@ -11475,22 +11926,15 @@ async fn driver(cmd_rx: UnboundedReceiver<UiCommand>, ev_tx: UnboundedSender<Run
     }
 }
 
-/// `session/load_earlier` envelope (appStore.ts: `{sessionId, before, limit}`
-/// — `before` is the stored cursor, passed back VERBATIM).
+/// `_zcode/session/load_earlier` envelope (appStore.ts: `{sessionId, before,
+/// limit}` — `before` is the stored cursor, passed back VERBATIM). The V2
+/// face carries pagination under its private surface; `session/load_earlier`
+/// itself is V1-only.
 fn load_earlier_params(req: &LoadEarlierRequest) -> Value {
     json!({
         "sessionId": req.session_id,
         "before": req.before,
         "limit": req.limit,
-    })
-}
-
-/// `session/prompt` envelope; the content blocks were built by SessionCore
-/// (`run_prompt`): text first, then image attachments.
-fn prompt_params(req: &PromptRequest) -> Value {
-    json!({
-        "sessionId": req.session_id,
-        "prompt": req.prompt,
     })
 }
 
@@ -11604,6 +12048,18 @@ mod tests {
         let mut inst = instance(id, workspace, sessions);
         inst.origin = InstanceOrigin::Serve;
         inst
+    }
+
+    /// A failed dial — the handshake-error shape the reconnect ladder
+    /// retries (anything but [`protocol::acp_client::ConnectError::TooOld`]).
+    fn dial_failed() -> protocol::acp_client::ConnectError {
+        protocol::acp_client::ConnectError::Initialize("dial failed".to_string())
+    }
+
+    /// A request the bridge refused, with its message and no `data` (the
+    /// shape a plain server rejection takes on the wire).
+    fn wire_err(message: &str) -> protocol::acp_client::AcpRequestError {
+        protocol::acp_client::AcpRequestError(message.to_string(), None, None)
     }
 
     fn driver() -> super::Driver {
@@ -11945,7 +12401,7 @@ mod tests {
         );
     }
 
-    /// The bridge's `$/zcode/session_closed` broadcast (another client
+    /// The bridge's `_zcode/session_closed` broadcast (another client
     /// retired the conversation through the hub): the holding tab closes and
     /// the row tombstones — the same retirement an own close performs — so
     /// the reconnect ladder never sees the gone session and the re-incubator
@@ -12048,7 +12504,7 @@ mod tests {
             d.handle_loop_event(
                 LoopEvent::ConnectResult {
                     tab,
-                    result: Err("dial failed".to_string()),
+                    result: Err(dial_failed()),
                 },
                 attempt as u64 * 10_000,
             );
@@ -12318,7 +12774,7 @@ mod tests {
 
     /// The reconnect re-attach of a remotely closed conversation (ADR-0006
     /// follow-up): the tab's socket dropped, the close happened elsewhere,
-    /// the broadcast never reached us. The re-attach's AUTO session/load
+    /// the broadcast never reached us. The re-attach's AUTO session/resume
     /// answers `_meta.zcode.sessionClosed` — the disclosure retires the tab
     /// exactly like the 409 ladder refusal, instead of letting the replay
     /// re-arm the conversation into a resurrect.
@@ -12482,7 +12938,7 @@ mod tests {
         assert!(t.retry_at.is_none());
     }
 
-    /// A failed session/load arms a bounded retry that re-issues the same
+    /// A failed session/resume arms a bounded retry that re-issues the same
     /// (session, intent) on the live socket; success resets the budget, the
     /// reconnect drops the schedule, and a session switch abandons it.
     #[tokio::test]
@@ -13010,10 +13466,10 @@ mod tests {
         );
     }
 
-    /// The quit dialog gates on turns THIS app started only: a prompt we
-    /// sent (local_prompt_active) counts, a broadcast-only running turn
-    /// another client started does not, and the prompt's own settle drops
-    /// the count again.
+    /// The quit dialog gates on turns THIS app started only. On V2 the
+    /// prompt's answer is the INSERTION ack, not the turn's end: a turn we
+    /// sent stays ours from the send until the session's idle snapshot, and a
+    /// turn another client started (broadcast activity only) never counts.
     #[tokio::test]
     async fn own_running_turns_count_only_prompts_this_app_sent() {
         let (loop_tx, _loop_rx) = unbounded_channel();
@@ -13056,8 +13512,8 @@ mod tests {
         assert_eq!(snap.running_session_count, 2, "both turns run");
         assert_eq!(snap.own_running_session_count, 1, "only OUR prompt counts");
 
-        // The prompt response settles our turn: the own count drops while
-        // the other client's turn keeps running.
+        // The insertion answer does NOT end the turn: while it runs it is
+        // still ours (V2 — on V1 this answer was the turn's end).
         let wire = d
             .tabs
             .iter_mut()
@@ -13074,15 +13530,39 @@ mod tests {
             LoopEvent::PromptResult {
                 tab: own,
                 req,
-                result: Ok(serde_json::json!({})),
+                result: Ok(serde_json::json!({
+                    "messageId": "msg_the_turn_this_prompt_started",
+                    "_meta": { "zcode": { "delivery": "started" } },
+                })),
             },
             0,
         );
         d.emit_if_changed();
         let Ok(super::RuntimeEvent::Snapshot(snap)) = ev_rx.try_recv() else {
-            panic!("expected a snapshot after the settle");
+            panic!("expected a snapshot after the insertion answer");
         };
-        assert_eq!(snap.own_running_session_count, 0, "the settled turn is no longer ours");
+        assert_eq!(
+            snap.own_running_session_count, 1,
+            "the turn our prompt started is still ours"
+        );
+        assert_eq!(snap.running_session_count, 2, "it still runs");
+
+        // The session's idle snapshot ends it: the own count drops while the
+        // other client's turn keeps running.
+        d.handle_loop_event(
+            LoopEvent::StateUpdate {
+                tab: own,
+                session_id: "s1".to_string(),
+                running: false,
+                turn: None,
+            },
+            0,
+        );
+        d.emit_if_changed();
+        let Ok(super::RuntimeEvent::Snapshot(snap)) = ev_rx.try_recv() else {
+            panic!("expected a snapshot after the turn ended");
+        };
+        assert_eq!(snap.own_running_session_count, 0, "the ended turn is no longer ours");
         assert_eq!(snap.running_session_count, 1, "the other client's turn still runs");
     }
 
@@ -13152,7 +13632,7 @@ mod tests {
                 LoopEvent::PromptResult {
                     tab,
                     req,
-                    result: Err(reason.to_string()),
+                    result: Err(wire_err(reason)),
                 },
                 0,
             );
@@ -13250,6 +13730,7 @@ mod tests {
                 prompt: vec![],
                 started_at_ms: 0,
                 bubble_id: "b1".to_string(),
+                meta: Default::default(),
             })
         };
         let shown = |d: &super::Driver| -> Option<super::TabNotice> {
@@ -13273,7 +13754,7 @@ mod tests {
             LoopEvent::PromptResult {
                 tab,
                 req,
-                result: Err("a prompt is already running for this session".to_string()),
+                result: Err(wire_err("a prompt is already running for this session")),
             },
             0,
         );
@@ -13327,7 +13808,7 @@ mod tests {
                 LoopEvent::PromptResult {
                     tab,
                     req,
-                    result: Err(reason.to_string()),
+                    result: Err(wire_err(reason)),
                 },
                 0,
             );
@@ -13377,7 +13858,7 @@ mod tests {
             LoopEvent::PromptResult {
                 tab,
                 req,
-                result: Err("busy".to_string()),
+                result: Err(wire_err("busy")),
             },
             0,
         );
@@ -13409,6 +13890,551 @@ mod tests {
         assert!(ev_rx.try_recv().is_err(), "an idle driver does not re-emit");
     }
 
+    // ---- ACP V2: the bridge too old, the server queue ----
+
+    /// A bridge answering a pre-V2 handshake is not retried: the tab parks
+    /// as Unsupported with no retry armed and no re-incubation, however many
+    /// ticks pass — it will not become V2 by being redialled, and a bridge
+    /// re-incubated from the same install answers the same. RetryTab is the
+    /// way back, once the bridge is updated.
+    #[tokio::test]
+    async fn a_bridge_too_old_for_v2_parks_the_tab_unsupported_and_is_not_retried() {
+        let mut d = driver();
+        let tab = d.open_tab("i-old".to_string(), Some("sess_1".to_string()), "/w".to_string());
+        let t = d.tab_mut(tab).unwrap();
+        t.core.conn_open = true;
+        t.core.active_session_id = Some("sess_1".to_string());
+        t.core.session_states.insert(
+            "sess_1".to_string(),
+            protocol::session::SessionActivity {
+                running: true,
+                ..Default::default()
+            },
+        );
+
+        d.handle_loop_event(
+            LoopEvent::ConnectResult {
+                tab,
+                result: Err(protocol::acp_client::ConnectError::TooOld),
+            },
+            1_000,
+        );
+        let t = d.tab(tab).unwrap();
+        assert_eq!(t.state, super::TabPhase::Unsupported);
+        assert!(t.retry_at.is_none(), "no retry is armed");
+        assert!(t.reincubated_at.is_none(), "and no re-incubation");
+        assert!(!t.core.conn_open);
+        assert!(
+            t.core.session_states.is_empty(),
+            "a refused wire's activity is not trustable"
+        );
+        assert_eq!(super::TabPhase::Unsupported.label(), "unsupported");
+
+        // Far past every backoff budget: nothing redials, the tab stays for
+        // the user to retry or close.
+        d.tick(1_000_000_000);
+        let t = d.tab(tab).unwrap();
+        assert_eq!(t.state, super::TabPhase::Unsupported);
+        assert!(t.retry_at.is_none());
+        assert!(t.reincubated_at.is_none());
+        assert_eq!(d.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), vec![tab]);
+
+        // The bridge was updated: the re-handshake takes the normal connect
+        // path. Other phases are left alone — their own ladder owns the dial.
+        d.handle_cmd(super::UiCommand::RetryTab { id: tab }, 2_000);
+        assert_eq!(d.tab(tab).unwrap().state, super::TabPhase::Connecting);
+    }
+
+    /// A server-queue view on a Connected tab (the push's params object).
+    fn background_update(kind: &str, rest: serde_json::Value) -> protocol::acp::SessionUpdate {
+        let mut rest = rest.as_object().cloned().expect("an object");
+        rest.insert("sessionUpdate".to_owned(), serde_json::json!(kind));
+        protocol::acp::SessionUpdate::with_rest(kind, rest)
+    }
+
+    fn snapshot_of(
+        ev_rx: &mut tokio::sync::mpsc::UnboundedReceiver<super::RuntimeEvent>,
+    ) -> super::WorkbenchSnapshot {
+        match ev_rx.try_recv() {
+            Ok(super::RuntimeEvent::Snapshot(snap)) => snap,
+            other => panic!("expected a snapshot, got {}", matches!(other, Err(_))),
+        }
+    }
+
+    /// A background item shows in the tab's snapshot the moment the bridge
+    /// announces it (tab badge and task list), and its Stop rides the tab's
+    /// wire with the method its kind takes. The answer settles the control.
+    #[tokio::test]
+    async fn background_items_show_in_the_snapshot_and_stop_through_their_own_method() {
+        let (mut d, mut ev_rx) = driver_with_events();
+        let tab = connected_tab(&mut d, "i1", "s1");
+        let mut update = |d: &mut super::Driver, kind: &str, rest: serde_json::Value| {
+            d.handle_loop_event(
+                LoopEvent::Update {
+                    tab,
+                    session_id: "s1".to_string(),
+                    update: background_update(kind, rest),
+                    meta: None,
+                },
+                1_000,
+            );
+        };
+        update(
+            &mut d,
+            "terminal_update",
+            serde_json::json!({
+                "terminalId": "call_b",
+                "output": { "data": "" },
+                "capabilities": { "cancel": {} },
+                "_meta": { "zcode": { "taskId": "exec_1", "title": "npm test" } },
+            }),
+        );
+        update(
+            &mut d,
+            "subagent_update",
+            serde_json::json!({
+                "sessionId": "child_1",
+                "title": "research the parser",
+                "capabilities": { "cancel": {} },
+                "state": { "state": "running" },
+            }),
+        );
+        // A child's own snapshot is no turn end of the tab's session.
+        d.handle_loop_event(
+            LoopEvent::StateUpdate {
+                tab,
+                session_id: "child_1".to_string(),
+                running: false,
+                turn: None,
+            },
+            1_100,
+        );
+        d.emit_if_changed();
+        let snap = snapshot_of(&mut ev_rx);
+        assert_eq!(snap.tabs[0].background, 2, "the tab badge counts the live items");
+        let active = snap.active.expect("an active tab");
+        assert_eq!(active.background.len(), 2);
+        assert_eq!(active.background[0].key(), "terminal:call_b");
+        assert!(active.background[0].cancellable());
+
+        // The shell stops through its terminal, the subagent through its own
+        // session/cancel.
+        d.handle_cmd(
+            super::UiCommand::CancelBackground {
+                task: active.background[0].clone(),
+            },
+            1_200,
+        );
+        d.handle_cmd(
+            super::UiCommand::CancelBackground {
+                task: active.background[1].clone(),
+            },
+            1_201,
+        );
+        let mut wire = d.tab_mut(tab).unwrap().core.take_wire();
+        wire.sort_by_key(|w| match w {
+            super::WireRequest::CancelTurn { .. } => 1,
+            _ => 0,
+        });
+        assert!(matches!(
+            wire.as_slice(),
+            [
+                super::WireRequest::CancelBackground {
+                    method: "terminal/cancel",
+                    ..
+                },
+                super::WireRequest::CancelTurn { session_id }
+            ] if session_id == "child_1"
+        ));
+        // Handed over: the control is gone until the answer says otherwise.
+        d.emit_if_changed();
+        let snap = snapshot_of(&mut ev_rx);
+        assert!(
+            snap.active.expect("active").background.iter().all(|t| !t.cancellable()),
+            "no second click can race a second request"
+        );
+
+        // Refused: the control comes back and the refusal is said.
+        d.handle_loop_event(
+            LoopEvent::BackgroundCancelResult {
+                tab,
+                task: active.background[0].clone(),
+                result: Err(protocol::acp_client::AcpRequestError(
+                    "busy".to_string(),
+                    None,
+                    Some(-32603),
+                )),
+            },
+            1_300,
+        );
+        assert!(
+            d.toast.current().is_some_and(|t| t.text.contains("busy")),
+            "the refusal is said out loud: {:?}",
+            d.toast.current().map(|t| t.text.clone())
+        );
+        // Unknown or already finished: the item leaves the list, quietly.
+        d.toast.dismiss();
+        d.handle_loop_event(
+            LoopEvent::BackgroundCancelResult {
+                tab,
+                task: active.background[0].clone(),
+                result: Err(protocol::acp_client::AcpRequestError(
+                    "no such background work".to_string(),
+                    None,
+                    Some(-32602),
+                )),
+            },
+            1_400,
+        );
+        d.emit_if_changed();
+        let snap = snapshot_of(&mut ev_rx);
+        assert_eq!(snap.tabs[0].background, 1);
+        assert_eq!(snap.active.expect("active").background.len(), 1);
+        assert!(d.toast.current().is_none());
+    }
+
+    /// A workflow page's Stop with no owning instance reaches a run a tab
+    /// already lists — through that tab's socket; a run nobody lists still
+    /// falls through to the hub route's own answer.
+    #[tokio::test]
+    async fn a_workflow_stop_with_no_instance_rides_the_tab_that_lists_the_run() {
+        let (mut d, mut ev_rx) = driver_with_events();
+        let tab = connected_tab(&mut d, "i1", "s1");
+        d.handle_loop_event(
+            LoopEvent::Update {
+                tab,
+                session_id: "s1".to_string(),
+                update: background_update(
+                    "tool_call_update",
+                    serde_json::json!({
+                        "toolCallId": "call_wf",
+                        "status": "in_progress",
+                        "capabilities": { "cancel": {} },
+                        "_meta": { "zcode": { "taskId": "run_42", "title": "nightly build" } },
+                    }),
+                ),
+                meta: None,
+            },
+            1_000,
+        );
+        d.handle_cmd(
+            super::UiCommand::WorkflowStopRun {
+                run_id: "run_42".to_string(),
+                session_id: "s1".to_string(),
+                instance_id: None,
+            },
+            1_100,
+        );
+        assert!(!d.workflows.busy, "the hub route was not taken");
+        let wire = d.tab_mut(tab).unwrap().core.take_wire();
+        assert!(matches!(
+            wire.as_slice(),
+            [super::WireRequest::CancelBackground {
+                method: "tool_call/cancel",
+                params,
+                ..
+            }] if params["toolCallId"] == "call_wf"
+        ));
+
+        // Not listed on any tab (another session's run): the hub route
+        // answers, as before.
+        d.handle_cmd(
+            super::UiCommand::WorkflowStopRun {
+                run_id: "run_other".to_string(),
+                session_id: "s9".to_string(),
+                instance_id: None,
+            },
+            1_200,
+        );
+        assert!(d.workflows.busy, "the hub route owns the answer");
+    }
+
+    fn queue_view(
+        routing: &str,
+        items: &[(&str, &str)],
+        refused: Option<(&str, &str)>,
+    ) -> serde_json::Value {
+        let mut view = serde_json::json!({
+            "queue": {
+                "items": items
+                    .iter()
+                    .map(|(id, text)| serde_json::json!({ "queueItemId": id, "kind": "sendText", "text": text }))
+                    .collect::<Vec<_>>(),
+            },
+            "inputRouting": { "mode": routing },
+        });
+        if let Some((action, reason)) = refused {
+            view["availability"] =
+                serde_json::json!({ action: { "allowed": false, "reasonCode": reason } });
+        }
+        view
+    }
+
+    /// The server queue tray's three affordances: Send now and discard put
+    /// their `_zcode/queue/*` command on the tab's wire for the active
+    /// session (the pump adds `sessionId`), and edit hands the item's text
+    /// to the composer AS it deletes the item upstream.
+    #[tokio::test]
+    async fn server_queue_commands_ride_the_tab_wire_and_edit_prefills_the_composer() {
+        let (mut d, mut ev_rx) = driver_with_events();
+        let tab = connected_tab(&mut d, "i1", "s1");
+        d.tab_mut(tab).unwrap().core.on_queue_view(
+            0,
+            "s1",
+            &queue_view("enqueue", &[("q_a", "first"), ("q_b", "second")], None),
+        );
+        let command = |d: &mut super::Driver| -> (String, serde_json::Value) {
+            match d.tab_mut(tab).unwrap().core.take_wire().as_slice() {
+                [super::WireRequest::QueueCommand { method, params, .. }] => {
+                    (method.clone(), params.clone())
+                }
+                other => panic!("expected one queue command, got {other:?}"),
+            }
+        };
+
+        d.handle_cmd(
+            super::UiCommand::QueueSendNow {
+                queue_item_id: "q_b".to_string(),
+            },
+            0,
+        );
+        assert_eq!(
+            command(&mut d),
+            (
+                "_zcode/queue/sendNow".to_string(),
+                serde_json::json!({ "queueItemId": "q_b" })
+            )
+        );
+        assert_eq!(d.toast.current(), None);
+
+        d.handle_cmd(
+            super::UiCommand::QueueDiscard {
+                queue_item_id: "q_a".to_string(),
+            },
+            0,
+        );
+        assert_eq!(
+            command(&mut d),
+            (
+                "_zcode/queue/delete".to_string(),
+                serde_json::json!({ "queueItemId": "q_a" })
+            )
+        );
+
+        // Edit = delete + prefill.
+        d.handle_cmd(
+            super::UiCommand::QueueEdit {
+                queue_item_id: "q_b".to_string(),
+            },
+            0,
+        );
+        assert_eq!(
+            command(&mut d),
+            (
+                "_zcode/queue/delete".to_string(),
+                serde_json::json!({ "queueItemId": "q_b" })
+            )
+        );
+        match ev_rx.try_recv() {
+            Ok(super::RuntimeEvent::ComposerPrefill(draft)) => {
+                assert_eq!(draft.text, "second");
+                assert!(draft.images.is_empty());
+            }
+            _ => panic!("the item's text returns to the composer as a prefill"),
+        }
+
+        // What the tray lists: the stored view's items, in queue order.
+        let view = super::Driver::tab_view(d.tab(tab).unwrap());
+        assert_eq!(
+            view.server_queue
+                .iter()
+                .map(|item| item.queue_item_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["q_a", "q_b"]
+        );
+    }
+
+    /// A queue command upstream refuses up front (its availability says no)
+    /// never reaches the wire — and the button says so instead of doing
+    /// nothing. An action upstream still allows goes out with no toast.
+    #[tokio::test]
+    async fn a_queue_command_upstream_refuses_says_so_instead_of_doing_nothing() {
+        let mut d = driver();
+        let tab = connected_tab(&mut d, "i1", "s1");
+        d.tab_mut(tab).unwrap().core.on_queue_view(
+            0,
+            "s1",
+            &queue_view(
+                "enqueue",
+                &[("q_a", "first")],
+                Some(("sendQueuedNow", "queue.paused")),
+            ),
+        );
+
+        d.handle_cmd(
+            super::UiCommand::QueueSendNow {
+                queue_item_id: "q_a".to_string(),
+            },
+            0,
+        );
+        assert!(
+            d.tab_mut(tab).unwrap().core.take_wire().is_empty(),
+            "nothing left the tab"
+        );
+        let toast = d
+            .toast
+            .current()
+            .expect("the refusal is not silent")
+            .text
+            .clone();
+        assert!(
+            toast.contains("queue.paused"),
+            "names upstream's reason: {toast}"
+        );
+
+        d.toast.dismiss();
+        d.handle_cmd(
+            super::UiCommand::QueueDiscard {
+                queue_item_id: "q_a".to_string(),
+            },
+            0,
+        );
+        assert!(matches!(
+            d.tab_mut(tab).unwrap().core.take_wire().as_slice(),
+            [super::WireRequest::QueueCommand { .. }]
+        ));
+        assert_eq!(d.toast.current(), None, "an allowed action toasts nothing");
+    }
+
+    /// A queue command the bridge refuses on the wire is answered with a
+    /// toast naming the reason (the user is waiting on a command); a refused
+    /// background re-read says nothing. Without a reason code the error's own
+    /// wording stands in.
+    #[tokio::test]
+    async fn a_refused_queue_command_toasts_and_a_refused_reread_stays_quiet() {
+        let mut d = driver();
+        let tab = connected_tab(&mut d, "i1", "s1");
+
+        d.handle_loop_event(
+            LoopEvent::QueueResult {
+                tab,
+                session_id: "s1".to_string(),
+                result: Err(wire_err("stale watermark")),
+                command: false,
+            },
+            0,
+        );
+        assert_eq!(
+            d.toast.current(),
+            None,
+            "a re-read's refusal is background noise"
+        );
+
+        d.handle_loop_event(
+            LoopEvent::QueueResult {
+                tab,
+                session_id: "s1".to_string(),
+                result: Err(protocol::acp_client::AcpRequestError(
+                    "the queue moved".to_string(),
+                    Some(serde_json::json!({
+                        "type": "zcode_command_rejected",
+                        "reasonCode": "queue.itemGone",
+                    })),
+                    None,
+                )),
+                command: true,
+            },
+            0,
+        );
+        let toast = d
+            .toast
+            .current()
+            .expect("the command's refusal is an answer")
+            .text
+            .clone();
+        assert!(toast.contains("queue.itemGone"), "{toast}");
+
+        d.toast.dismiss();
+        d.handle_loop_event(
+            LoopEvent::QueueResult {
+                tab,
+                session_id: "s1".to_string(),
+                result: Err(wire_err("unknown session")),
+                command: true,
+            },
+            0,
+        );
+        let toast = d.toast.current().expect("still answered").text.clone();
+        assert!(toast.contains("unknown session"), "{toast}");
+    }
+
+    /// A send the server queue holds (paused with items in it — upstream
+    /// wants a clear-or-keep choice first) never leaves the tab: the draft
+    /// waits in the outbox behind a standing notice that says why, and the
+    /// notice leaves when the queue moves and the draft goes out.
+    #[tokio::test]
+    async fn a_send_held_by_the_paused_server_queue_says_why_and_waits() {
+        let mut d = driver();
+        let tab = connected_tab(&mut d, "i1", "s1");
+        d.tab_mut(tab).unwrap().core.on_queue_view(
+            0,
+            "s1",
+            &queue_view("choice", &[("q_a", "stuck")], None),
+        );
+
+        d.handle_cmd(
+            super::UiCommand::SendPrompt {
+                text: "after this".to_string(),
+                images: vec![],
+            },
+            0,
+        );
+        assert!(
+            d.tab_mut(tab).unwrap().core.take_wire().is_empty(),
+            "nothing is sent into a paused queue"
+        );
+        let queued: Vec<String> = d.tab(tab).unwrap().core.pending_prompts["s1"]
+            .iter()
+            .map(|p| p.text.clone())
+            .collect();
+        assert_eq!(queued, vec!["after this".to_string()], "the draft waits");
+        let notice = super::Driver::tab_view(d.tab(tab).unwrap())
+            .notice
+            .expect("the send is not silently dropped");
+        assert!(!notice.reason.is_empty());
+        assert_eq!(notice.session_id, "s1");
+        assert_eq!(d.toast.current(), None, "the banner is the surface");
+
+        // The queue moves (back to a free session): the routing change frees
+        // the draft onto the wire as our prompt, and a prompt leaving the tab
+        // retires the notice.
+        d.handle_loop_event(
+            LoopEvent::QueueChanged {
+                tab,
+                session_id: "s1".to_string(),
+                view: queue_view("startNow", &[], None),
+            },
+            1,
+        );
+        let core = &d.tab(tab).unwrap().core;
+        assert!(
+            core.pending_prompts
+                .get("s1")
+                .map(|q| q.is_empty())
+                .unwrap_or(true),
+            "the routing change frees the held draft"
+        );
+        assert!(
+            core.is_running && core.local_prompt_active,
+            "onto the wire as our own prompt"
+        );
+        d.pump_all();
+        assert!(
+            d.tab(tab).unwrap().notice.is_none(),
+            "the notice leaves with the prompt"
+        );
+    }
+
     /// A dead backend revives instead of retrying forever: once a tab has
     /// burned its honest-retry budget AND its instance left discovery, the
     /// re-incubation arms (its own fetch talks to the test's bogus hub and
@@ -13427,7 +14453,7 @@ mod tests {
             d.handle_loop_event(
                 LoopEvent::ConnectResult {
                     tab,
-                    result: Err("dial failed".to_string()),
+                    result: Err(dial_failed()),
                 },
                 attempt as u64 * 10_000,
             );
@@ -13440,7 +14466,7 @@ mod tests {
         d.handle_loop_event(
             LoopEvent::ConnectResult {
                 tab,
-                result: Err("dial failed".to_string()),
+                result: Err(dial_failed()),
             },
             30_000,
         );
@@ -13459,7 +14485,7 @@ mod tests {
             d2.handle_loop_event(
                 LoopEvent::ConnectResult {
                     tab: tab2,
-                    result: Err("dial failed".to_string()),
+                    result: Err(dial_failed()),
                 },
                 attempt as u64 * 10_000,
             );

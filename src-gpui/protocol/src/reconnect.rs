@@ -13,6 +13,11 @@
 //! those layers on top.
 //!
 //! Timers run on the injected [`Clock`]; unit tests drive [`MockClock`].
+//!
+//! ACP V2 only (app ADR-0011): the attach is `session/resume`, the liveness
+//! probe is `_zcode/ping`, and a bridge whose handshake answers a pre-V2
+//! protocol is reported ([`SupervisorEvent::BridgeTooOld`]) instead of being
+//! retried — it will not become V2 by retrying.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,14 +27,14 @@ use tokio::sync::mpsc;
 
 use crate::acp::SessionUpdate;
 use crate::acp_client::{
-    parse_session_load_result, session_load_params, AcpConnection, AcpConnectionState,
-    AcpHandlers, ServerRequest, ServerResponder, SessionAttachInfo, TurnStateInfo,
+    parse_session_resume_result, session_resume_params, AcpConnection, AcpConnectionState,
+    AcpHandlers, ConnectError, ServerRequest, ServerResponder, SessionAttachInfo, StateInfo,
     REPLAY_TAIL_LIMIT,
 };
 use crate::clock::Clock;
+use crate::http::HttpTransport;
 use crate::hub::{ConnectionProfile, HubInstance};
 use crate::hub_client::HubClient;
-use crate::http::HttpTransport;
 use crate::session::LoadIntent;
 use crate::ws::WsFactory;
 
@@ -70,18 +75,24 @@ pub enum SupervisorEvent {
     },
     ServerRequest(ServerRequest, ServerResponder),
     CancelRequest(u64),
-    TurnState {
+    /// A V2 `state_update` snapshot: the session's running state (the
+    /// `_zcode_loading` state reads as running), with the last foreground
+    /// work's usage and clocks on the idle one.
+    StateUpdate {
         session_id: String,
         running: bool,
-        turn: Option<TurnStateInfo>,
+        turn: Option<StateInfo>,
     },
     WorkflowListChanged,
-    /// A `session/load` answer landed; the replay cursor block is already
+    /// A `session/resume` answer landed; the replay cursor block is already
     /// applied to the state snapshot.
     Attached(String, SessionAttachInfo),
     SessionLoadFailed(String, String),
     /// The hub proved the instance gone ("notice.instanceGone").
     InstanceGone,
+    /// The bridge answered a pre-V2 handshake: this client speaks V2 only,
+    /// and no reconnect loop was started for it.
+    BridgeTooOld,
 }
 
 /// Read-only snapshot of the supervised state (the zustand slice the ported
@@ -99,7 +110,6 @@ pub struct SupervisorState {
     pub instances_error: Option<String>,
     pub replay_cursor: Option<String>,
     pub has_more: bool,
-    pub turn_active: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -115,7 +125,6 @@ struct Shared {
     instances_error: Option<String>,
     replay_cursor: Option<String>,
     has_more: bool,
-    turn_active: bool,
 }
 
 impl Default for Shared {
@@ -132,7 +141,6 @@ impl Default for Shared {
             instances_error: None,
             replay_cursor: None,
             has_more: false,
-            turn_active: false,
         }
     }
 }
@@ -237,7 +245,9 @@ impl Sup {
         // Re-read after the await: the hub/instance may have changed meanwhile.
         {
             let s = self.state.lock().unwrap();
-            if s.profile.as_ref() != Some(&profile) || s.instance_id.as_deref() != Some(instance.as_str()) {
+            if s.profile.as_ref() != Some(&profile)
+                || s.instance_id.as_deref() != Some(instance.as_str())
+            {
                 return;
             }
             // Hub unreachable or discovery failed (phone just woke, network
@@ -267,7 +277,6 @@ impl Sup {
                     s.loading_session = false;
                     s.replay_cursor = None;
                     s.has_more = false;
-                    s.turn_active = false;
                 }
                 self.reconnect_attempt.store(0, Ordering::SeqCst);
                 self.emit(SupervisorEvent::State(ConnState::Idle));
@@ -321,9 +330,10 @@ impl Sup {
     }
 
     /// The TS `openConnection`: stop the loop, supersede prior connections,
-    /// connect + initialize, then replay-load the active session (replay is
-    /// the catch-up mechanism after any disconnect). A failed handshake
-    /// hands the story back to the reconnect loop.
+    /// connect + initialize, then resume the active session (replay is the
+    /// catch-up mechanism after any disconnect). A failed handshake hands the
+    /// story back to the reconnect loop — except a bridge too old for this
+    /// client, which is reported and left alone.
     async fn open_connection(self: &Arc<Self>, profile: ConnectionProfile, instance_id: String) {
         self.stop_reconnect();
         let my_seq = self.conn_seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -360,6 +370,22 @@ impl Sup {
                     self.load_session(&active).await;
                 }
             }
+            Err(ConnectError::TooOld) => {
+                *self.connecting_since.lock().unwrap() = None;
+                // Every event of this connection is stale from here, and
+                // the socket is already closed by the handshake.
+                self.conn_seq.fetch_add(1, Ordering::SeqCst);
+                self.conn.lock().unwrap().take();
+                let mine = {
+                    let mut s = self.state.lock().unwrap();
+                    s.conn_state = ConnState::Idle;
+                    s.instance_id.as_deref() == Some(instance_id.as_str())
+                };
+                if mine {
+                    self.emit(SupervisorEvent::State(ConnState::Idle));
+                    self.emit(SupervisorEvent::BridgeTooOld);
+                }
+            }
             Err(_) => {
                 *self.connecting_since.lock().unwrap() = None;
                 let mine = {
@@ -373,10 +399,12 @@ impl Sup {
         }
     }
 
-    /// The TS `loadSession` wire shape: attach (or re-attach) a session with
-    /// a tail replay; the answer's replayMeta drives pagination state. The
-    /// active session id is set BEFORE the request is sent, exactly like the
-    /// store (its optimistic-UI contract).
+    /// The TS `loadSession` wire shape: attach (or re-attach) a session on
+    /// the connection (`session/resume`); the answer's replayMeta drives
+    /// pagination state. The running state is NOT read here: the resume sends
+    /// its `state_update` snapshot before the answer. The active session id
+    /// is set BEFORE the request is sent, exactly like the store (its
+    /// optimistic-UI contract).
     async fn load_session(self: &Arc<Self>, session_id: &str) {
         let conn = match self.conn.lock().unwrap().clone() {
             Some(conn) => conn,
@@ -387,8 +415,8 @@ impl Sup {
             s.active_session_id = Some(session_id.to_string());
             s.loading_session = true;
         }
-        // cwd is REQUIRED by the SDK's session/load schema; the bridge
-        // ignores the value on load, so an unknown workspace sends "/".
+        // cwd is REQUIRED by the SDK's schema; the bridge ignores the value
+        // on resume, so an unknown workspace sends "/".
         let cwd = {
             let s = self.state.lock().unwrap();
             let instance = s.instance_id.clone();
@@ -399,21 +427,20 @@ impl Sup {
                 .unwrap_or_else(|| "/".to_string())
         };
         let request = conn.request(
-            "session/load",
+            "session/resume",
             // Auto intent: this IS the client-automatic re-attach (a closed
             // conversation answers sessionClosed instead of re-arming).
-            session_load_params(session_id, &cwd, REPLAY_TAIL_LIMIT, LoadIntent::Auto),
+            session_resume_params(session_id, &cwd, REPLAY_TAIL_LIMIT, LoadIntent::Auto),
         );
         match request.await {
             Ok(result) => {
-                let info = parse_session_load_result(&result);
+                let info = parse_session_resume_result(&result);
                 {
                     let mut s = self.state.lock().unwrap();
                     s.loading_session = false;
                     if let Some(replay) = &info.replay {
                         s.replay_cursor = replay.cursor.clone();
                         s.has_more = replay.has_more.unwrap_or(false);
-                        s.turn_active = replay.turn_active.unwrap_or(false);
                     }
                 }
                 self.emit(SupervisorEvent::Attached(session_id.to_string(), info));
@@ -428,15 +455,15 @@ impl Sup {
         }
     }
 
-    /// Ping the pipe: the bridge's SDK answers unknown methods with an
-    /// immediate -32601, so ANY settle within the budget proves the
-    /// round-trip. Only silence — or a locally-refused send — means zombie.
+    /// Ping the pipe (`_zcode/ping`): the bridge answers it with an empty
+    /// object, so ANY settle within the budget proves the round-trip. Only
+    /// silence — or a locally-refused send — means zombie.
     async fn probe_alive(&self, timeout_ms: u64) -> bool {
         let conn = match self.conn.lock().unwrap().clone() {
             Some(conn) => conn,
             None => return false,
         };
-        let request = conn.request("$/zcode/ping", serde_json::json!({}));
+        let request = conn.request("_zcode/ping", serde_json::json!({}));
         let sleep = self.clock.sleep_ms(timeout_ms);
         tokio::pin!(request);
         tokio::pin!(sleep);
@@ -566,7 +593,6 @@ impl Supervisor {
             instances_error: s.instances_error.clone(),
             replay_cursor: s.replay_cursor.clone(),
             has_more: s.has_more,
-            turn_active: s.turn_active,
         }
     }
 
@@ -606,16 +632,20 @@ impl Supervisor {
             s.loading_session = false;
             s.replay_cursor = None;
             s.has_more = false;
-            s.turn_active = false;
         }
         inner.emit(SupervisorEvent::State(ConnState::Idle));
     }
 
     /// Open (or re-open) a bridge instance connection and attach: the TS
     /// `connectInstance` reset + `openConnection` + auto-attach. Fire and
-    /// forget — the flow (including its `session/load`) may legitimately run
-    /// for a long time; observers watch [`SupervisorEvent`] / [`Supervisor::state`].
-    pub async fn connect_instance(&self, instance_id: &str, attach_session_id: Option<&str>, no_attach: bool) {
+    /// forget — the flow (including its `session/resume`) may legitimately
+    /// run for a long time; observers watch [`SupervisorEvent`] / [`Supervisor::state`].
+    pub async fn connect_instance(
+        &self,
+        instance_id: &str,
+        attach_session_id: Option<&str>,
+        no_attach: bool,
+    ) {
         let profile = match self.inner.state.lock().unwrap().profile.clone() {
             Some(p) => p,
             None => return,
@@ -632,7 +662,6 @@ impl Supervisor {
             s.fs_capable = false;
             s.replay_cursor = None;
             s.has_more = false;
-            s.turn_active = false;
         }
         inner.emit(SupervisorEvent::State(ConnState::Connecting));
 
@@ -648,10 +677,7 @@ impl Supervisor {
             // instance's history.
             let target = {
                 let s = sup.state.lock().unwrap();
-                if !no_attach
-                    && s.conn_state == ConnState::Open
-                    && s.active_session_id.is_none()
-                {
+                if !no_attach && s.conn_state == ConnState::Open && s.active_session_id.is_none() {
                     attach.or_else(|| {
                         s.instances
                             .iter()
@@ -674,7 +700,7 @@ impl Supervisor {
     }
 
     /// Re-attach a session on the current connection (the TS `loadSession`;
-    /// switching sessions is a `session/load` on the same connection).
+    /// switching sessions is a `session/resume` on the same connection).
     pub async fn load_session(&self, session_id: &str) {
         self.inner.load_session(session_id).await;
     }
@@ -710,7 +736,9 @@ impl AcpHandlers for SupHandlers {
             AcpConnectionState::Open => {
                 self.sup.reconnect_attempt.store(0, Ordering::SeqCst);
                 *self.sup.connecting_since.lock().unwrap() = None;
-                self.sup.last_wire_activity.store(self.sup.now(), Ordering::SeqCst);
+                self.sup
+                    .last_wire_activity
+                    .store(self.sup.now(), Ordering::SeqCst);
                 // Activity is broadcast-only: a fresh connection knows
                 // nothing until events arrive (the active session's state
                 // is restored by load_session's replay).
@@ -737,7 +765,9 @@ impl AcpHandlers for SupHandlers {
         if self.stale() {
             return;
         }
-        self.sup.last_wire_activity.store(self.sup.now(), Ordering::SeqCst);
+        self.sup
+            .last_wire_activity
+            .store(self.sup.now(), Ordering::SeqCst);
         self.sup.emit(SupervisorEvent::Update {
             session_id: session_id.to_string(),
             update: update.clone(),
@@ -759,11 +789,11 @@ impl AcpHandlers for SupHandlers {
         self.sup.emit(SupervisorEvent::CancelRequest(id));
     }
 
-    fn on_turn_state(&self, session_id: &str, running: bool, turn: Option<TurnStateInfo>) {
+    fn on_state_update(&self, session_id: &str, running: bool, turn: Option<StateInfo>) {
         if self.stale() {
             return;
         }
-        self.sup.emit(SupervisorEvent::TurnState {
+        self.sup.emit(SupervisorEvent::StateUpdate {
             session_id: session_id.to_string(),
             running,
             turn,

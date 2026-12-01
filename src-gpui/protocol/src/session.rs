@@ -14,21 +14,35 @@
 //! [`SessionCore::flush_late_page`] and [`SessionCore::poll_earlier_window`]
 //! when its timer fires. `now_ms` parameters stand in for `Date.now()`.
 //!
-//! Not ported (UI/transport concerns outside the named semantics): notices,
-//! toasts, permission/elicitation dialogs, quota refresh, reconnect
-//! scheduling. `pending_prompts` lives in memory here; the app layer persists
-//! it the way the TS app persists it to localStorage.
+//! Not ported (UI/transport concerns outside the named semantics): toasts,
+//! permission/elicitation dialogs, quota refresh, reconnect scheduling.
+//! `pending_prompts` lives in memory here; the app layer persists it the way
+//! the TS app persists it to localStorage.
+//!
+//! ACP V2 (app ADR-0011): `session/prompt` answers at INSERTION — the turn
+//! itself is owned by the `state_update` snapshots
+//! ([`SessionCore::on_state_update`]) — and upstream owns the prompt queue:
+//! the bridge pushes its view (`_zcode/queue_changed`, stored in
+//! [`SessionCore::server_queues`]) and forwards edits through
+//! `_zcode/queue/*`. While connected that queue is the only source of what
+//! is queued; `pending_prompts` is the outbox for what cannot reach it yet
+//! (the connection is down, history is replaying, or the draft carries
+//! images while the server would not start a turn with them).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Value};
 
 use crate::acp::{ConfigOption, ContextUsage, SessionUpdate, SlashCommand};
+use crate::acp_client::{AcpRequestError, SessionAttachInfo, StateInfo};
+use crate::background::{
+    apply_background_update, BackgroundState, BackgroundTask, BACKGROUND_KINDS,
+};
 use crate::chat::{AttachmentDraft, ChatMessage, ChatPart, ChatRole, PromptDraft, TurnStats};
 use crate::replay::{
     apply_one, bridge_supports_page_marker, is_earlier_page_meta, is_local_message_id,
-    read_replay_meta, snapshot_tail_id, ApplyPatch, MessageFactory, PlanEntry, ReplayMeta,
-    SessionCache, SessionSnapshot, TextPartKind, EARLIER_PAGE_LIMIT, REPLAY_TAIL_LIMIT,
+    read_replay_meta, snapshot_tail_id, ApplyPatch, MessageFactory, NoticeInfo, PlanEntry,
+    ReplayMeta, SessionCache, SessionSnapshot, TextPartKind, EARLIER_PAGE_LIMIT, REPLAY_TAIL_LIMIT,
 };
 
 /// Legacy earlier-window timing (pre-0.44.1 bridges send unmarked pages, and
@@ -44,41 +58,215 @@ pub const EARLIER_WINDOW_CAP_MS: u64 = 20_000;
 /// this; the window only has to be long enough not to race a slow one.
 pub const FORCE_SEND_STALL_MS: u64 = 8_000;
 
+/// How upstream would place an input sent right now (the queue view's
+/// `inputRouting.mode`). `Choice`: the queue is paused with items in it —
+/// the user picks clear-then-send or keep-and-send first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputRouting {
+    StartNow,
+    Enqueue,
+    Guide,
+    Reject,
+    Choice,
+}
+
+impl InputRouting {
+    fn from_wire(mode: Option<&str>) -> Option<Self> {
+        Some(match mode? {
+            "startNow" => Self::StartNow,
+            "enqueue" => Self::Enqueue,
+            "guide" => Self::Guide,
+            "reject" => Self::Reject,
+            "choice" => Self::Choice,
+            _ => return None,
+        })
+    }
+}
+
+/// One item of upstream's prompt queue (`queue.items[]`). `kind` is
+/// `sendText` for an ordinary prompt, `compact` for a queued /compact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerQueueItem {
+    pub queue_item_id: String,
+    pub kind: Option<String>,
+    pub text: Option<String>,
+    /// `queued` (the default) is at rest; `reserved` / `promoting` are on
+    /// their way into a turn.
+    pub dispatch_state: Option<String>,
+    /// Another editor is rewriting this item in place: nothing but that
+    /// editor may change or send it.
+    pub edit_locked: bool,
+}
+
+impl ServerQueueItem {
+    /// At rest in the queue — not reserved, not on its way into a turn.
+    pub fn at_rest(&self) -> bool {
+        self.dispatch_state.as_deref().unwrap_or("queued") == "queued"
+    }
+}
+
+/// Upstream's prompt queue for one session, normalized off the wire (the
+/// `_zcode/queue_changed` push and the `{view}` answers). The compare-and-set
+/// watermark is left out: the bridge owns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerQueueView {
+    pub items: Vec<ServerQueueItem>,
+    /// Off after a stop (`pause_reason`), or by hand: nothing drains until it
+    /// is turned back on.
+    pub auto_drain: bool,
+    pub pause_reason: Option<String>,
+    pub routing: Option<InputRouting>,
+    pub routing_reason: Option<String>,
+    /// Whether a follow-up sent during a turn is guided into the running
+    /// turn (else it joins the queue).
+    pub followup_guide: bool,
+    /// The actions upstream REFUSES for this session (`availability`), with
+    /// the reason code it names. Absent = allowed.
+    pub refused: HashMap<String, String>,
+}
+
+impl Default for ServerQueueView {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            auto_drain: true,
+            pause_reason: None,
+            routing: None,
+            routing_reason: None,
+            followup_guide: false,
+            refused: HashMap::new(),
+        }
+    }
+}
+
+/// Normalizes a `_zcode/queue_changed` payload (the view IS the params
+/// object) or a `{view}` answer (the TS `parseQueueView`). Unknown routing
+/// modes, pause reasons and non-item rows are dropped.
+pub fn parse_queue_view(raw: &Value) -> ServerQueueView {
+    let mut view = ServerQueueView::default();
+    let Some(obj) = raw.as_object() else {
+        return view;
+    };
+    let source = obj.get("view").filter(|v| v.is_object()).unwrap_or(raw);
+    if let Some(queue) = source.get("queue").and_then(Value::as_object) {
+        view.items = queue
+            .get("items")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| {
+                        let queue_item_id = row.get("queueItemId")?.as_str()?.to_owned();
+                        Some(ServerQueueItem {
+                            queue_item_id,
+                            kind: row.get("kind").and_then(Value::as_str).map(str::to_owned),
+                            text: row.get("text").and_then(Value::as_str).map(str::to_owned),
+                            dispatch_state: row
+                                .pointer("/dispatch/state")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            edit_locked: row
+                                .get("editLock")
+                                .map(|l| l.is_object())
+                                .unwrap_or(false),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        view.auto_drain = queue.get("autoDrain").and_then(Value::as_bool) != Some(false);
+        view.pause_reason = queue
+            .get("pauseReason")
+            .and_then(Value::as_str)
+            .filter(|r| matches!(*r, "stopped" | "manual" | "error"))
+            .map(str::to_owned);
+    }
+    if let Some(routing) = source.get("inputRouting").and_then(Value::as_object) {
+        view.routing = InputRouting::from_wire(routing.get("mode").and_then(Value::as_str));
+        view.routing_reason = routing
+            .get("reasonCode")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    }
+    view.followup_guide = source.get("followupMode").and_then(Value::as_str) == Some("guide");
+    if let Some(availability) = source.get("availability").and_then(Value::as_object) {
+        for (action, verdict) in availability {
+            if verdict.get("allowed").and_then(Value::as_bool) == Some(false) {
+                view.refused.insert(
+                    action.clone(),
+                    verdict
+                        .get("reasonCode")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    view
+}
+
 /// A request the runtime layer must put on the wire. Responses come back
 /// through the matching `on_*_result` / `on_*_failed` method, handing the
 /// same request back for correlation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WireRequest {
-    /// `session/load` with `_meta.zcode.limit` — 0 is the metadata-only
-    /// reconcile attach, [`REPLAY_TAIL_LIMIT`] the full tail replay.
+    /// `session/resume` — no `replayFrom` is the metadata-only reconcile
+    /// attach, a `_zcode_tail` cursor of [`REPLAY_TAIL_LIMIT`] the full tail
+    /// replay.
     Load(LoadRequest),
+    /// `_zcode/session/load_earlier`.
     LoadEarlier(LoadEarlierRequest),
     Prompt(PromptRequest),
     /// `session/cancel` notification (no response).
-    CancelTurn { session_id: String },
+    CancelTurn {
+        session_id: String,
+    },
     /// `session/set_config_option` (model / mode / thought): the answer's
     /// `configOptions` array replaces the whole set; the bridge also
-    /// broadcasts `config_option_update` / `current_mode_update`, which land
-    /// through the regular update patch.
+    /// broadcasts `config_option_update`, which lands through the regular
+    /// update patch.
     SetConfig {
         session_id: String,
         config_id: String,
         value: String,
     },
-    /// `session/edit_user_message` (rewind spec §4.1): edit-and-resend the
-    /// latest user message. The ack is the cue to `session/load` the
-    /// rewritten tail; the replacement turn streams through the regular
-    /// update/turnState pipeline.
+    /// `_zcode/session/edit_user_message` (rewind spec §4.1): edit-and-resend
+    /// the latest user message. The ack is the cue to resume the rewritten
+    /// tail; the replacement turn reports through the regular update/state
+    /// pipeline.
     EditMessage {
         session_id: String,
         message_id: String,
         new_text: String,
     },
-    /// `session/retry_turn` (rewind spec §4.2); `message_id` omitted means
-    /// the bridge resolves the latest retryable turn itself.
+    /// `_zcode/session/retry_turn` (rewind spec §4.2); `message_id` omitted
+    /// means the bridge resolves the latest retryable turn itself.
     RetryTurn {
         session_id: String,
         message_id: Option<String>,
+    },
+    /// `_zcode/queue/get` — re-reads the session's server queue (a topic
+    /// subscribed earlier pushes nothing on its own).
+    QueueGet {
+        session_id: String,
+    },
+    /// One `_zcode/queue/*` command (`sendNow`, `delete`, …) carrying
+    /// `sessionId` plus `params`; the answer's `{view}` replaces the stored
+    /// one.
+    QueueCommand {
+        session_id: String,
+        method: String,
+        params: Value,
+    },
+    /// `terminal/cancel` / `tool_call/cancel` for one background item (the
+    /// answer only acknowledges; the item's final update confirms); `task`
+    /// comes back with the answer. A subagent stops through
+    /// [`Self::CancelTurn`] on its own session.
+    CancelBackground {
+        session_id: String,
+        method: &'static str,
+        params: Value,
+        task: BackgroundTask,
     },
 }
 
@@ -89,7 +277,7 @@ pub enum RewindKind {
     Retry,
 }
 
-/// Why a `session/load` is issued — rides as `_meta.zcode.intent`
+/// Why a `session/resume` is issued — rides as `_meta.zcode.intent`
 /// (REMOTE-CLIENTS "Closing a session"). `Auto` marks a CLIENT-AUTOMATIC
 /// load (the reconnect re-attach of a tab's own session): for a conversation
 /// the bridge retired on a remote close, it replays the history asked for
@@ -122,6 +310,43 @@ pub struct LoadEarlierRequest {
     pub limit: u32,
 }
 
+/// The client's delivery hints on `session/prompt` (`_meta.zcode`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PromptMeta {
+    /// A send the user asked to start at once (`"startNow"`), queue
+    /// (`"queue"`) or guide (`"guide"`); absent, upstream routes by the
+    /// session's follow-up mode.
+    pub requested_delivery: Option<&'static str>,
+    /// The held-queue choice (`"clearQueueAndSend"` / `"keepQueueAndSend"`),
+    /// made against [`Self::expected_held_queue_item_ids`].
+    pub held_queue_disposition: Option<&'static str>,
+    pub expected_held_queue_item_ids: Vec<String>,
+}
+
+impl PromptMeta {
+    /// The `_meta.zcode` object of the `session/prompt` request, `None` when
+    /// no hint is set.
+    fn wire(&self) -> Option<Value> {
+        if self.requested_delivery.is_none()
+            && self.held_queue_disposition.is_none()
+            && self.expected_held_queue_item_ids.is_empty()
+        {
+            return None;
+        }
+        let mut zcode = json!({});
+        if let Some(delivery) = self.requested_delivery {
+            zcode["requestedDelivery"] = json!(delivery);
+        }
+        if let Some(disposition) = self.held_queue_disposition {
+            zcode["heldQueueDisposition"] = json!(disposition);
+        }
+        if !self.expected_held_queue_item_ids.is_empty() {
+            zcode["expectedHeldQueueItemIds"] = json!(self.expected_held_queue_item_ids);
+        }
+        Some(json!({ "zcode": zcode }))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PromptRequest {
     pub session_id: String,
@@ -129,13 +354,28 @@ pub struct PromptRequest {
     pub prompt: Vec<Value>,
     pub started_at_ms: u64,
     /// The optimistic user bubble `run_prompt` inserted for this request, so
-    /// a server-side rejection (the turn never ran) can retract it when the
-    /// draft goes back to the queue.
+    /// a failure before the turn ran can retract it when the draft goes back
+    /// to the queue.
     pub bubble_id: String,
+    pub meta: PromptMeta,
+}
+
+impl PromptRequest {
+    /// The `session/prompt` params object.
+    pub fn params(&self) -> Value {
+        let mut params = json!({
+            "sessionId": self.session_id,
+            "prompt": self.prompt,
+        });
+        if let Some(meta) = self.meta.wire() {
+            params["_meta"] = meta;
+        }
+        params
+    }
 }
 
 /// Per-session display state (session-list badges). Not persisted: after a
-/// reconnect other sessions read as idle until the next broadcast event.
+/// reconnect other sessions read as idle until the next snapshot.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionActivity {
     pub running: bool,
@@ -148,11 +388,44 @@ pub struct SessionActivity {
 pub enum SendOutcome {
     /// Sent now (request on the outbox).
     Ran,
-    /// Parked in the pending queue (turn running, replay loading, or the
-    /// connection is down).
+    /// Parked in the outbox (replay loading, the connection is down, or an
+    /// image draft the server would not start a turn with).
     Queued,
+    /// The server queue is paused with items in it (upstream's held state)
+    /// and wants a choice first: the draft waits in the outbox, the caller
+    /// says why.
+    Held,
     /// No active session.
     NoSession,
+}
+
+/// Why a prompt request failed — what the caller should say about it. The
+/// draft is back at the head of the outbox in every case but `Transport`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptFailure {
+    /// The request died with its connection: the turn may have run, and the
+    /// reconnect replay rebuilds the truth — nothing is re-queued, nothing
+    /// is said.
+    Transport,
+    /// The server queue is paused and holds items (`heldQueueDispositionRequired`):
+    /// the draft waits until the queue moves or the user sends it through
+    /// the held-queue choice.
+    Held,
+    /// Images cannot ride the queued path (`attachmentsNotQueued`): the draft
+    /// waits for a session that starts a turn with it. Nothing to say.
+    Attachments,
+    /// The server refused the prompt; `message` is its wording.
+    Rejected(String),
+}
+
+/// Why a `_zcode/queue/*` command was refused — what the caller should say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueFailure {
+    /// The request died with its connection: silent, the banner speaks.
+    Transport,
+    /// Refused by upstream (or failed on the bridge); the reason code it
+    /// named, when it named one.
+    Refused(Option<String>),
 }
 
 /// Why a force-send refused. The driver turns each into a visible notice:
@@ -162,7 +435,7 @@ pub enum SendOutcome {
 pub enum ForceSendRefusal {
     /// No active session — nothing owns the queue.
     NoSession,
-    /// The session's queue is empty (the draft went out already).
+    /// Neither the outbox nor the server queue holds anything to send.
     EmptyQueue,
     /// A replay/reconcile is in flight: there is no turn to interrupt and
     /// the load's own settle flushes the queue.
@@ -175,17 +448,34 @@ pub enum ForceSendRefusal {
 /// What `force_send_pending` did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForceSendOutcome {
-    /// Target moved to the front and our own running turn was cancelled —
-    /// the cancelled prompt's settle-flush then sends the reordered head
-    /// ([`SessionCore::poll_force_send_stall`] covers a settle that never
-    /// arrives).
+    /// Target moved to the front and the running turn was cancelled so an
+    /// image draft can go out on the settle (the cancelled turn's snapshot
+    /// then flushes the reordered head — [`SessionCore::poll_force_send_stall`]
+    /// covers a settle that never arrives).
     ReorderedAndCancelled,
-    /// Target sent immediately: no turn was running, or the running turn
-    /// was foreign/restored (cancelled first, never waited on — its settle
-    /// does not come back to this connection).
+    /// Target handed to the server: started at once (a text draft preempts
+    /// on the server — upstream's send-now is one atomic step, no
+    /// client-side cancel), or nothing was running.
     Sent,
+    /// The outbox was empty: the server queue's first item at rest was
+    /// promoted (`_zcode/queue/sendNow`).
+    Promoted,
     /// Refused, with the reason the UI must surface.
     Refused(ForceSendRefusal),
+}
+
+/// What the bridge said about a background cancel
+/// ([`SessionCore::cancel_background`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundCancelOutcome {
+    /// Accepted: the item's final update confirms.
+    Accepted,
+    /// `-32602` — unknown or already finished; the item left the list.
+    Gone,
+    /// Refused for another reason: the control comes back.
+    Refused,
+    /// Nothing to answer for (the session or the item is gone).
+    Ignored,
 }
 
 /// Outcome of feeding a `session/load_earlier` response.
@@ -235,10 +525,26 @@ pub struct SessionCore {
     pub messages: Vec<ChatMessage>,
     pub plan_entries: Option<Vec<PlanEntry>>,
     pub is_running: bool,
-    /// Follow-ups typed while a turn is running or a replay is still loading;
-    /// flushed in order the moment the prompt settles / the session attaches.
-    /// Keyed by session id so drafts survive session switches.
+    /// The outbox: drafts that cannot reach the server queue yet (the
+    /// connection is down, a replay is loading, or an image draft the server
+    /// would not start a turn with); flushed in order the moment the session
+    /// attaches / a turn settles / the input routing frees them. Keyed by
+    /// session id so drafts survive session switches.
     pub pending_prompts: HashMap<String, Vec<PromptDraft>>,
+    /// Upstream's prompt queue per session (V2): the view the bridge pushes
+    /// and the `{view}` answers replace wholesale. No entry = an empty,
+    /// free queue.
+    pub server_queues: HashMap<String, ServerQueueView>,
+    /// Background work per session (V2): what the bridge lists and describes
+    /// — shells, subagents, workflow runs ([`crate::background`]).
+    pub background: HashMap<String, BackgroundState>,
+    /// A subagent child's transcript: the bridge mirrors the child's rows to
+    /// the parent's holders as `session/update` frames addressed to the CHILD
+    /// id. Keyed by child id; kept after the subagent ends, dropped with the
+    /// parent tab.
+    pub child_transcripts: HashMap<String, Vec<ChatMessage>>,
+    /// child session id → the parent session whose background lists it.
+    child_parent: HashMap<String, String>,
     /// Pagination state from the attach response's replayMeta.
     pub replay_cursor: Option<String>,
     pub has_more: bool,
@@ -270,12 +576,28 @@ pub struct SessionCore {
     pub rewind_mark: Option<(RewindKind, usize)>,
 
     // ---- module-level singletons from the TS closure ----
-    /// True while a session/prompt WE sent is in flight. Turn-end
-    /// notifications ($/zcode/turnState) arrive before the prompt response;
-    /// those turns settle in the prompt's own finally, so the notification
-    /// path must not double-settle. The quit dialog reads it to tell turns
-    /// this client started from other clients' turns.
+    /// True while a `session/prompt` WE sent is unanswered. On V2 the
+    /// request answers at insertion, so this is a sub-millisecond window at
+    /// worst; a turn that ends inside it is settled by the answer
+    /// (`turn_ended_while_local`).
     pub local_prompt_active: bool,
+    /// Sessions whose idle snapshot landed while our own prompt was still
+    /// unanswered — the prompt's answer then settles the turn.
+    turn_ended_while_local: HashSet<String>,
+    /// Sessions whose running turn THIS client started (see
+    /// [`Self::own_turn_active`]). It outlives `local_prompt_active`: a
+    /// prompt sent into an idle session enters here at the send, an answer
+    /// of `started` re-enters it, and only the session's idle snapshot (or an
+    /// answer that says the input joined a queue / the running turn, or a
+    /// rejection) takes it out.
+    own_turns: HashSet<String>,
+    /// The in-flight prompts that were sent into an idle session — the only
+    /// prompts whose answer can take their session back out of `own_turns`
+    /// (`queued` / `guided` means the input started no turn).
+    turn_starter_prompts: HashSet<String>,
+    /// Session-level notices (`notice` updates) drained by the runtime after
+    /// each batch — the transcript is not their surface.
+    notices: Vec<NoticeInfo>,
     factory: MessageFactory,
     cache: SessionCache,
     /// The 120ms update-coalescing batch (drained by flush_update_batch).
@@ -303,14 +625,16 @@ pub struct SessionCore {
     /// reordered head. A settle that never arrives would otherwise park the
     /// queue forever.
     force_send_stall: Option<(u64, String, u32)>,
-    /// The bubble id of the prompt WE put on the wire and are still waiting
-    /// on. Prompt responses carry the request back, so a settle can check it
-    /// actually owns the in-flight turn: the stall guard may have already
+    /// Bubble ids of the prompts WE put on the wire and are still waiting on.
+    /// Prompt responses carry the request back, so a settle can check it
+    /// actually owns an in-flight prompt: the stall guard may have already
     /// declared an abandoned turn settled and started the next one, and that
     /// abandoned prompt's response then arrives late. Without this check it
     /// settled the NEW turn — clearing its running state and re-flushing the
-    /// queue underneath it.
-    in_flight_prompt: Option<String>,
+    /// queue underneath it. A list, not one slot: V2 answers at insertion, and
+    /// a second prompt sent before the first answer lands is still owed its
+    /// own answer (the id adoption that merges the bridge's echo).
+    in_flight_prompts: Vec<String>,
     /// Armed by the rewind result handler while its post-ack `session/load`
     /// is in flight; stamped into `rewind_mark` (at the message count the
     /// reload produced) when that load lands, dropped if it fails.
@@ -326,6 +650,12 @@ impl SessionCore {
     /// `page_marker_capable`).
     pub fn on_initialize(&mut self, agent_version: Option<&str>) {
         self.page_marker_capable = bridge_supports_page_marker(agent_version);
+    }
+
+    /// Session-level notices collected from the last update batches (the
+    /// runtime routes them to its transient or standing notice).
+    pub fn take_notices(&mut self) -> Vec<NoticeInfo> {
+        std::mem::take(&mut self.notices)
     }
 
     /// Drains the requests the core needs on the wire.
@@ -363,8 +693,26 @@ impl SessionCore {
         update: SessionUpdate,
         meta: Option<Value>,
     ) {
-        let marked = is_earlier_page_meta(update.rest.get("_meta"))
-            || is_earlier_page_meta(meta.as_ref());
+        // Background work is session-level state, not transcript: it applies
+        // at once, outside the page/replay buffers (a resume replays the live
+        // items after the transcript, so nothing here is replay-shaped). The
+        // update still takes the transcript path below — a workflow's card is
+        // ordinary content too.
+        if BACKGROUND_KINDS.contains(&update.session_update.as_str()) {
+            self.apply_background(session_id, &update);
+        }
+        if self.child_parent.contains_key(session_id) {
+            // A subagent child's row: its transcript only — batched with the
+            // parent's frames, never routed to the parent's transcript.
+            self.update_queue.push(QueuedUpdate {
+                session_id: session_id.to_owned(),
+                update,
+                meta,
+            });
+            return;
+        }
+        let marked =
+            is_earlier_page_meta(update.rest.get("_meta")) || is_earlier_page_meta(meta.as_ref());
         let active = self.active_session_id.as_deref() == Some(session_id);
         if self.collecting_earlier && active && (!self.page_marker_capable || marked) {
             self.earlier_buffer.push(QueuedUpdate {
@@ -404,6 +752,16 @@ impl SessionCore {
             return;
         }
         for q in &batch {
+            if self.child_parent.contains_key(&q.session_id) {
+                // A subagent child's row lands in the child's own transcript
+                // (created by its first row): never in the parent's.
+                let rows = self
+                    .child_transcripts
+                    .entry(q.session_id.clone())
+                    .or_default();
+                let _ = apply_one(rows, &q.update, q.meta.as_ref(), &mut self.factory, now_ms);
+                continue;
+            }
             let sid = match &self.active_session_id {
                 Some(s) => s.as_str(),
                 None => continue,
@@ -427,12 +785,22 @@ impl SessionCore {
         match patch {
             ApplyPatch::Messages => {}
             ApplyPatch::Plan(entries) => self.plan_entries = entries,
-            ApplyPatch::ConfigOptions(opts) => self.config_options = opts,
-            ApplyPatch::CurrentMode(mode) => self.current_mode_id = Some(mode),
+            ApplyPatch::ConfigOptions(opts) => self.set_config_options(opts),
             ApplyPatch::Usage(usage) => self.usage = Some(usage),
             ApplyPatch::AvailableCommands(commands) => self.available_commands = commands,
+            ApplyPatch::Notice(notice) => self.notices.push(notice),
             ApplyPatch::Nothing => {}
         }
+    }
+
+    /// The option list is the whole set (overwrite). On V2 it carries the
+    /// mode too — the `category: "mode"` option's current value — so a mode
+    /// switch arriving as an update moves the toolbar with it, and a list
+    /// without a mode option clears it (the TS store reads the mode off
+    /// every answer it applies).
+    fn set_config_options(&mut self, opts: Vec<ConfigOption>) {
+        self.current_mode_id = current_mode_of(&opts);
+        self.config_options = opts;
     }
 
     /// Prepends whatever late page updates accumulated as its own
@@ -466,7 +834,8 @@ impl SessionCore {
             return;
         }
         let mut rest = std::mem::take(&mut self.messages);
-        if !rest.is_empty() && segment.last().map(|m| m.id.as_str()) == rest.first().map(|m| m.id.as_str())
+        if !rest.is_empty()
+            && segment.last().map(|m| m.id.as_str()) == rest.first().map(|m| m.id.as_str())
         {
             // Seam dedupe: the same message split across pages.
             let seam = segment.pop().expect("segment non-empty");
@@ -485,6 +854,48 @@ impl SessionCore {
         self.messages = segment;
     }
 
+    /// Folds a background-shaped update into its session's view and keeps
+    /// the child → parent index behind the transcript routing.
+    fn apply_background(&mut self, session_id: &str, update: &SessionUpdate) {
+        if update.session_update == "subagent_update" {
+            // The announcement (it carries capabilities; a mirror update does
+            // not) precedes a full replay of the child's transcript — on a
+            // resume, to that connection alone. What this client held for the
+            // child is superseded, queued frames included.
+            let child = update
+                .rest
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let announced = update
+                .rest
+                .get("capabilities")
+                .is_some_and(|c| !c.is_null());
+            if let Some(child) = child {
+                if announced {
+                    self.child_transcripts.remove(&child);
+                    self.update_queue.retain(|q| q.session_id != child);
+                    self.late_page_buffer.retain(|q| q.session_id != child);
+                    self.earlier_buffer.retain(|q| q.session_id != child);
+                }
+                self.child_parent.insert(child, session_id.to_owned());
+            }
+        }
+        let fresh = BackgroundState::default();
+        let state = self.background.get(session_id).unwrap_or(&fresh);
+        if let Some(next) = apply_background_update(state, update) {
+            self.background.insert(session_id.to_owned(), next);
+        }
+    }
+
+    /// Drops every session's background work and the subagent transcripts:
+    /// the tab now shows another conversation.
+    fn forget_background(&mut self) {
+        self.background.clear();
+        self.child_transcripts.clear();
+        self.child_parent.clear();
+    }
+
     fn drop_queued_updates(&mut self) {
         self.update_queue.clear();
         self.collecting_earlier = false;
@@ -501,8 +912,8 @@ impl SessionCore {
     /// and the optimistic prompt bubble may never reach the bridge. Also
     /// skipped while loading_session — a replay/reconcile is mid-flight and
     /// the store holds a half-applied history. Both writers that settle a
-    /// turn (turn-state end, the prompt settle) re-snapshot through their
-    /// own flush paths.
+    /// turn (the idle state snapshot, a prompt answer that finds the turn
+    /// already ended) re-snapshot through [`Self::settle_turn_end`].
     fn cache_active_snapshot(&mut self) {
         let sid = match &self.active_session_id {
             Some(s) => s.clone(),
@@ -578,59 +989,67 @@ impl SessionCore {
         }
     }
 
-    /// Bridge-wide turn-state broadcast: session-list activity plus, for the
-    /// active session, the running UI. End-of-turn arrives BEFORE the prompt
-    /// response for locally sent turns (the bridge notifies in its finally,
-    /// responds on return) — those own their state in the prompt's settle.
-    /// Restored/foreign turns have no local prompt in flight: settle here
-    /// and flush.
-    pub fn on_turn_state(
+    /// A V2 `state_update` snapshot: session-list activity plus, for the
+    /// active session, the running UI. The idle snapshot carries the turn's
+    /// usage block and clocks, and it — not the prompt response — ends the
+    /// turn for the sender too (V2 answers `session/prompt` at insertion).
+    /// The bridge's `_zcode_loading` state reads as running (a resume in
+    /// flight); `turn` then describes what is being loaded.
+    ///
+    /// Every attach ends with an idle snapshot, so "just finished" and the
+    /// unread count are raised only for a turn this client saw running: a
+    /// load in flight never reaches the session list, and the idle that
+    /// closes an attach leaves it as it was.
+    pub fn on_state_update(
         &mut self,
         now_ms: u64,
         session_id: &str,
         running: bool,
-        turn: Option<&Value>,
+        turn: Option<&StateInfo>,
     ) {
-        let turn = turn.filter(|t| !t.is_null());
-        let turn_usage = turn
-            .and_then(|t| t.get("usage"))
-            .filter(|u| !u.is_null());
-        let turn_ms = turn
-            .and_then(|t| t.get("turnMs"))
-            .and_then(Value::as_f64);
-        // Bridge ADR-0037: LLM-only clock (wall minus tool windows) — the
-        // preferred tps denominator; absent on old bridges.
-        let llm_ms = turn
-            .and_then(|t| t.get("llmMs"))
-            .and_then(Value::as_f64);
-
+        // A subagent child's phase rides its `subagent_update`; its own
+        // snapshots are no activity of a session this client is looking at.
+        if self.child_parent.contains_key(session_id) {
+            return;
+        }
+        let loading = turn.is_some_and(|info| info.loading.is_some());
         // Session-list activity (awaiting > running > just finished > idle).
+        if !running {
+            // The session's turn is over, so none of ours runs on it.
+            self.own_turns.remove(session_id);
+        }
         let prev = self
             .session_states
             .get(session_id)
             .cloned()
             .unwrap_or_default();
-        let next = if running {
-            SessionActivity {
-                running: true,
-                awaiting_permission: false,
-                finished_at: None,
+        // Whether the snapshot ends a turn this client saw run.
+        let turn_ended = !loading && !running && prev.running;
+        if !loading {
+            let next = if running {
+                SessionActivity {
+                    running: true,
+                    awaiting_permission: false,
+                    finished_at: None,
+                }
+            } else if turn_ended {
+                SessionActivity {
+                    running: false,
+                    awaiting_permission: false,
+                    finished_at: Some(now_ms),
+                }
+            } else {
+                prev.clone()
+            };
+            if next != prev {
+                self.session_states.insert(session_id.to_owned(), next);
             }
-        } else {
-            SessionActivity {
-                running: false,
-                awaiting_permission: false,
-                finished_at: Some(now_ms),
-            }
-        };
-        if next != prev {
-            self.session_states.insert(session_id.to_owned(), next);
         }
 
         if self.active_session_id.as_deref() != Some(session_id) {
             // A turn END for a session this client is not looking at is one
             // unread bubble's worth of attention (req 0.4, the TS counter).
-            if !running {
+            if turn_ended {
                 let next = self.unread.get(session_id).copied().unwrap_or(0).min(98) + 1;
                 self.unread.insert(session_id.to_owned(), next);
             }
@@ -640,12 +1059,29 @@ impl SessionCore {
             self.is_running = true;
             return;
         }
-        if let Some(usage) = turn_usage {
-            let seconds = turn_ms.map(|ms| (ms / 1000.0).max(0.1));
-            let llm_secs = llm_ms.map(|ms| ms / 1000.0);
-            self.apply_turn_usage(session_id, usage, seconds, llm_secs);
+        if let Some(info) = turn {
+            if let Some(usage) = info.usage.as_ref().filter(|u| !u.is_null()) {
+                let seconds = info.turn_ms.map(|ms| (ms / 1000.0).max(0.1));
+                let llm_secs = info.llm_ms.map(|ms| ms / 1000.0);
+                self.apply_turn_usage(session_id, usage, seconds, llm_secs);
+            }
         }
+        // A turn that ended while our own prompt was still unanswered is
+        // settled by that answer — clearing the flags here would flush the
+        // outbox underneath a prompt still being inserted.
         if self.local_prompt_active {
+            self.turn_ended_while_local.insert(session_id.to_owned());
+            return;
+        }
+        self.settle_turn_end(now_ms, session_id);
+    }
+
+    // ---- the outbox ----
+
+    /// Turn end: the spinner goes, the view is cached, the outbox's head
+    /// goes out.
+    fn settle_turn_end(&mut self, now_ms: u64, session_id: &str) {
+        if self.active_session_id.as_deref() != Some(session_id) {
             return;
         }
         self.is_running = false;
@@ -654,15 +1090,13 @@ impl SessionCore {
         self.flush_pending(now_ms);
     }
 
-    // ---- pending queue ----
-
-    /// Single flush point for the pending queue: after a local turn settles,
-    /// after a restored (bridged) turn ends, and when an attach lands. The
-    /// batch flush is synchronous, so concurrent callers stay safe.
+    /// Single flush point for the outbox: after a turn settles, and when an
+    /// attach lands or the input routing changes. The batch flush is
+    /// synchronous, so concurrent callers stay safe.
     fn flush_pending(&mut self, now_ms: u64) {
         // The optimistic bubble inserted below must see every ARRIVED
-        // update: a turn's trailing chunks precede its settle notification
-        // on the wire but may still sit in the coalescing batch — inserting
+        // update: a turn's trailing chunks precede its settle snapshot on
+        // the wire but may still sit in the coalescing batch — inserting
         // first would land the queued message in the middle of the finished
         // turn.
         self.flush_update_batch(now_ms);
@@ -680,13 +1114,24 @@ impl SessionCore {
             Some(d) => d.clone(),
             None => return,
         };
+        // An image draft only goes out on a path that starts a turn at once
+        // (see [`Self::send_prompt`]); the drafts behind it keep their turn.
+        let routing = self.routing_of(&sid);
+        if !next.images.is_empty() && routing != InputRouting::StartNow {
+            return;
+        }
+        // A paused queue holding items wants the user's choice before
+        // anything joins it; until then the draft waits here.
+        if routing == InputRouting::Choice {
+            return;
+        }
         let rest = self
             .pending_prompts
             .get(&sid)
             .map(|q| q[1..].to_vec())
             .unwrap_or_default();
         self.set_queue(&sid, rest);
-        self.run_prompt(now_ms, next);
+        self.run_prompt(now_ms, next, PromptMeta::default());
     }
 
     /// Every queue mutation goes through here so callers can persist the map
@@ -699,12 +1144,40 @@ impl SessionCore {
         }
     }
 
-    /// ACP allows one prompt at a time: while a turn is running, history is
-    /// still replaying, or the connection is down, new text queues as
-    /// pending instead — the post-reconnect attach's load flushes it. The
-    /// composer is cleared before this runs, so dropping instead of queueing
-    /// would lose the draft for good.
-    pub fn send_prompt(&mut self, now_ms: u64, text: &str, images: Vec<crate::chat::AttachmentDraft>) -> SendOutcome {
+    /// How an input sent right now would be placed; an unknown queue reads
+    /// as a free session.
+    pub fn routing_of(&self, session_id: &str) -> InputRouting {
+        self.server_queues
+            .get(session_id)
+            .and_then(|v| v.routing)
+            .unwrap_or(InputRouting::StartNow)
+    }
+
+    /// Whether upstream allows a queue action on the session (absent =
+    /// allowed).
+    pub fn queue_allows(&self, session_id: &str, action: &str) -> bool {
+        self.server_queues
+            .get(session_id)
+            .map(|v| !v.refused.contains_key(action))
+            .unwrap_or(true)
+    }
+
+    /// The composer's send. While the connection is up and the session is
+    /// settled, the prompt goes straight to the server: on an idle session it
+    /// starts the turn, during one it joins the server queue or is guided
+    /// into the running turn by the session's follow-up mode (upstream
+    /// decides; the answer's `delivery` says which). The outbox takes what
+    /// cannot reach the server queue yet: the connection is down, history is
+    /// replaying, or the draft carries images while the server would not
+    /// start a turn with them (the queued path is text-only). The composer
+    /// is cleared before this runs, so dropping instead of queueing would
+    /// lose the draft for good.
+    pub fn send_prompt(
+        &mut self,
+        now_ms: u64,
+        text: &str,
+        images: Vec<AttachmentDraft>,
+    ) -> SendOutcome {
         let sid = match &self.active_session_id {
             Some(s) => s.clone(),
             None => return SendOutcome::NoSession,
@@ -713,23 +1186,51 @@ impl SessionCore {
             text: text.to_owned(),
             images,
         };
-        if !self.conn_open || self.is_running || self.loading_session {
-            let mut queue = self.pending_prompts.remove(&sid).unwrap_or_default();
-            queue.push(draft);
-            self.set_queue(&sid, queue);
+        let routing = self.routing_of(&sid);
+        if !self.conn_open
+            || self.loading_session
+            || (!draft.images.is_empty() && (self.is_running || routing != InputRouting::StartNow))
+        {
+            self.park(&sid, draft);
             return SendOutcome::Queued;
         }
-        self.run_prompt(now_ms, draft);
+        if routing == InputRouting::Choice {
+            // The server queue is paused and holds items (upstream's held
+            // state): nothing joins it before the user's clear-or-keep
+            // choice. The draft waits in the outbox; the caller names it.
+            self.park(&sid, draft);
+            return SendOutcome::Held;
+        }
+        self.run_prompt(now_ms, draft, PromptMeta::default());
         SendOutcome::Ran
     }
 
-    /// Inserts the optimistic user bubble (live turns never echo the user's
-    /// message back — only replay does) and puts the prompt on the wire.
-    /// Always a NEW message: two prompts sent back-to-back are two turns
-    /// even when the first produced no assistant output before the queue
-    /// flushed — appending to the previous user bubble merged them into one
-    /// and garbled the transcript.
-    fn run_prompt(&mut self, now_ms: u64, draft: PromptDraft) {
+    /// Appends a draft to the session's outbox.
+    fn park(&mut self, sid: &str, draft: PromptDraft) {
+        let mut queue = self.pending_prompts.remove(sid).unwrap_or_default();
+        queue.push(draft);
+        self.set_queue(sid, queue);
+    }
+
+    /// Puts a draft back at the HEAD of the outbox (a prompt that never
+    /// ran) and retracts its optimistic bubble.
+    fn requeue_head(&mut self, req: &PromptRequest) {
+        self.messages.retain(|m| m.id != req.bubble_id);
+        let sid = &req.session_id;
+        let mut queue = self.pending_prompts.remove(sid).unwrap_or_default();
+        queue.insert(0, draft_from_prompt(&req.prompt));
+        self.set_queue(sid, queue);
+    }
+
+    /// Inserts the optimistic user bubble (the bridge echoes an inserted
+    /// user message as a whole `user_message` under the backend's id — the
+    /// answer's `messageId` is adopted onto this bubble so the echo merges)
+    /// and puts the prompt on the wire. Always a NEW message: two prompts
+    /// sent back-to-back are two turns even when the first produced no
+    /// assistant output before the outbox flushed — appending to the
+    /// previous user bubble merged them into one and garbled the
+    /// transcript.
+    fn run_prompt(&mut self, now_ms: u64, draft: PromptDraft, meta: PromptMeta) {
         let sid = match &self.active_session_id {
             Some(s) => s.clone(),
             None => return,
@@ -761,116 +1262,340 @@ impl SessionCore {
                 "mimeType": img.mime_type,
             }));
         }
+        // Sent into an idle session, this prompt starts the turn that
+        // follows — this client's own turn from here until the session's
+        // idle snapshot.
+        if !self.is_running {
+            self.own_turns.insert(sid.clone());
+            self.turn_starter_prompts.insert(bubble_id.clone());
+        }
         self.is_running = true;
         self.local_prompt_active = true;
-        self.in_flight_prompt = Some(bubble_id.clone());
+        self.in_flight_prompts.push(bubble_id.clone());
         self.outbox.push(WireRequest::Prompt(PromptRequest {
             session_id: sid,
             prompt,
             started_at_ms: now_ms,
             bubble_id,
+            meta,
         }));
     }
 
-    /// Whether this prompt response belongs to the turn the store is actually
-    /// waiting on. A response for a prompt we already gave up on (the stall
-    /// guard released it and a newer turn is running) must not settle the
-    /// newer turn.
+    /// Whether this prompt response belongs to the prompt the core is
+    /// actually waiting on. A response for a prompt we already gave up on
+    /// (the stall guard released it and a newer turn is running) must not
+    /// settle the newer turn.
     fn owns_in_flight_prompt(&self, req: &PromptRequest) -> bool {
-        self.in_flight_prompt.as_deref() == Some(req.bubble_id.as_str())
+        self.in_flight_prompts.iter().any(|id| *id == req.bubble_id)
     }
 
-    /// The prompt response landed: fold the turn usage, then run the shared
-    /// settle (the TS `finally`).
+    /// Whether any prompt of ours is still unanswered.
+    fn sync_local_prompt_active(&mut self) {
+        self.local_prompt_active = !self.in_flight_prompts.is_empty();
+    }
+
+    /// A prompt answer (or failure) of ours landed: it leaves the in-flight
+    /// set, and the stall guard armed for it stands down once no prompt of
+    /// ours is unanswered any more. Returns whether the prompt was sent into
+    /// an idle session (see [`Self::turn_starter_prompts`]).
+    fn retire_in_flight_prompt(&mut self, req: &PromptRequest) -> bool {
+        let may_start = self.turn_starter_prompts.remove(&req.bubble_id);
+        self.in_flight_prompts.retain(|id| *id != req.bubble_id);
+        self.sync_local_prompt_active();
+        if !self.local_prompt_active {
+            self.disarm_force_send_stall();
+        }
+        may_start
+    }
+
+    /// Whether a running turn on this tab is one THIS client started — the
+    /// quit dialog's gate and the "stop own turns" target. Turns other
+    /// clients started never count, however they reached this tab.
+    pub fn own_turn_active(&self) -> bool {
+        !self.own_turns.is_empty()
+    }
+
+    // ---- background work (V2) ----
+
+    /// A session's background tasks, in registration order (finished ones
+    /// linger until dismissed).
+    pub fn background_tasks(&self, session_id: &str) -> &[BackgroundTask] {
+        self.background
+            .get(session_id)
+            .map(|state| state.tasks.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// How many of a session's background items are still in flight.
+    pub fn background_live_count(&self, session_id: &str) -> usize {
+        self.background
+            .get(session_id)
+            .map_or(0, BackgroundState::live_count)
+    }
+
+    /// A subagent child's transcript so far.
+    pub fn child_transcript(&self, child_id: &str) -> Option<&[ChatMessage]> {
+        self.child_transcripts.get(child_id).map(Vec::as_slice)
+    }
+
+    /// The parent session a child id belongs to, when one is known.
+    pub fn child_parent(&self, child_id: &str) -> Option<&str> {
+        self.child_parent.get(child_id).map(String::as_str)
+    }
+
+    /// Take one background item off its session's list (a finished card's
+    /// close control).
+    pub fn dismiss_background(&mut self, session_id: &str, key: &str) {
+        if let Some(state) = self.background.get_mut(session_id) {
+            state.remove(key);
+        }
+    }
+
+    /// Stop one background item of the ACTIVE session (V2): a shell through
+    /// `terminal/cancel`, a workflow run through `tool_call/cancel`, a
+    /// subagent through its own `session/cancel`. An item the session no
+    /// longer lists, or that is not cancellable, sends nothing.
+    pub fn cancel_background(&mut self, task: &BackgroundTask) -> bool {
+        let Some(sid) = self.active_session_id.clone() else {
+            return false;
+        };
+        let Some(state) = self.background.get(&sid) else {
+            return false;
+        };
+        let known = state
+            .tasks
+            .iter()
+            .any(|t| t.key() == task.key() && t.cancellable());
+        if !(self.conn_open && known) {
+            return false;
+        }
+        let request = match task {
+            BackgroundTask::Subagent(sub) => {
+                let session_id = sub.session_id.clone();
+                WireRequest::CancelTurn { session_id }
+            }
+            BackgroundTask::Terminal(terminal) => WireRequest::CancelBackground {
+                session_id: sid.clone(),
+                method: "terminal/cancel",
+                params: json!({ "terminalId": terminal.terminal_id }),
+                task: task.clone(),
+            },
+            BackgroundTask::Workflow(workflow) => WireRequest::CancelBackground {
+                session_id: sid.clone(),
+                method: "tool_call/cancel",
+                params: json!({ "toolCallId": workflow.tool_call_id }),
+                task: task.clone(),
+            },
+        };
+        self.outbox.push(request);
+        // Handed over — the final update confirms. The control goes now so a
+        // second click cannot race a second request.
+        if let Some(item) = self
+            .background
+            .get_mut(&sid)
+            .and_then(|state| state.task_mut(&task.key()))
+        {
+            item.set_cancellable(false);
+        }
+        true
+    }
+
+    /// The cancel request's answer. Accepted: nothing to do, the final update
+    /// confirms. `-32602`: the bridge no longer knows the work (unknown, or
+    /// already finished) — a card still showing it live missed its end and
+    /// the item leaves the list. Anything else puts the control back.
+    pub fn on_background_cancel_result(
+        &mut self,
+        task: &BackgroundTask,
+        result: Result<&Value, &AcpRequestError>,
+    ) -> BackgroundCancelOutcome {
+        let Some(sid) = self.active_session_id.clone() else {
+            return BackgroundCancelOutcome::Ignored;
+        };
+        let outcome = match result {
+            Ok(_) => BackgroundCancelOutcome::Accepted,
+            Err(e) if e.code() == Some(-32602) => BackgroundCancelOutcome::Gone,
+            Err(_) => BackgroundCancelOutcome::Refused,
+        };
+        let Some(state) = self.background.get_mut(&sid) else {
+            return BackgroundCancelOutcome::Ignored;
+        };
+        match outcome {
+            BackgroundCancelOutcome::Accepted => {}
+            BackgroundCancelOutcome::Gone => {
+                state.remove(&task.key());
+            }
+            BackgroundCancelOutcome::Refused => {
+                if let Some(item) = state.task_mut(&task.key()) {
+                    item.set_cancellable(true);
+                }
+            }
+            BackgroundCancelOutcome::Ignored => {}
+        }
+        outcome
+    }
+
+    /// The sessions ([`Self::own_turn_active`]) whose running turn this
+    /// client started, on this tab.
+    pub fn own_turn_sessions(&self) -> impl Iterator<Item = &str> {
+        self.own_turns.iter().map(String::as_str)
+    }
+
+    /// A `session/prompt` answer landed — V2 answers at insertion, so
+    /// this is not the turn's end: `delivery: "started"` adopts the
+    /// backend's message id onto the optimistic bubble (the bridge echoes
+    /// the inserted message under it) and the state snapshots own the turn
+    /// from here; `queued` / `guided` means the input joined the server
+    /// queue or the running turn — the bubble has no turn of its own.
     pub fn on_prompt_result(&mut self, now_ms: u64, req: &PromptRequest, result: &Value) {
         // A response for a prompt we already gave up on: the stall guard
-        // released that turn and a NEWER prompt is the one in flight. Settling
-        // here would clear the newer turn's running state and flush the queue
-        // underneath it — so this late answer is dropped outright.
+        // released that turn and a NEWER prompt is the one in flight.
+        // Settling here would clear the newer turn's running state and flush
+        // the queue underneath it — so this late answer is dropped outright.
         if !self.owns_in_flight_prompt(req) {
             return;
         }
-        // Our own turn settled — a force-send's cancelled-turn guard has done
-        // its job (the settle-flush below releases the reordered head).
-        self.disarm_force_send_stall();
-        if let Some(usage) = result.get("usage").filter(|u| !u.is_null()) {
-            let seconds = ((now_ms.saturating_sub(req.started_at_ms)) as f64 / 1000.0).max(0.1);
-            // Bridge ADR-0037: the LLM-only clock rides _meta on new bridges.
-            let llm_secs = result
-                .get("_meta")
-                .and_then(|m| m.get("zcode"))
-                .and_then(|z| z.get("usage"))
-                .and_then(|u| u.get("llmMs"))
-                .and_then(Value::as_f64)
-                .map(|ms| ms / 1000.0);
-            self.apply_turn_usage(&req.session_id, usage, Some(seconds), llm_secs);
+        let may_start = self.retire_in_flight_prompt(req);
+        // Inserted: from here the state snapshots own the turn.
+        let delivery = result
+            .pointer("/_meta/zcode/delivery")
+            .and_then(Value::as_str);
+        let joined = delivery == Some("queued") || delivery == Some("guided");
+        if joined {
+            // The input started no turn of its own: a prompt that had this
+            // session down as idle no longer speaks for it.
+            if may_start {
+                self.own_turns.remove(&req.session_id);
+            }
+            self.messages.retain(|m| m.id != req.bubble_id);
+            if self.active_session_id.as_deref() == Some(req.session_id.as_str())
+                && !self
+                    .session_states
+                    .get(&req.session_id)
+                    .map(|s| s.running)
+                    .unwrap_or(false)
+            {
+                self.is_running = false;
+            }
+            if delivery == Some("queued") {
+                // Show the item now rather than on the next push.
+                self.refresh_server_queue(&req.session_id);
+            }
+        } else {
+            // The input started the session's turn — this client's own,
+            // whatever the session looked like when it was sent.
+            self.own_turns.insert(req.session_id.clone());
+            if let Some(message_id) = result
+                .get("messageId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            {
+                if self.messages.iter().any(|m| m.id == req.bubble_id) {
+                    // The bridge initiates its echo before it answers, so the
+                    // echo can be applied first (it rides the coalescing batch):
+                    // the message it opened under the backend id is this same
+                    // prompt — the bubble (images included) replaces it.
+                    self.messages.retain(|m| m.id != message_id);
+                }
+                if let Some(m) = self.messages.iter_mut().find(|m| m.id == req.bubble_id) {
+                    // The same id the history replay carries, and the rewind
+                    // handle of the row.
+                    m.id = message_id.to_owned();
+                    m.mid = Some(message_id.to_owned());
+                }
+            }
         }
-        self.settle_prompt(now_ms);
+        // A turn that already ended (the idle snapshot landed while a prompt
+        // of ours was unanswered) settles once none is.
+        if !self.local_prompt_active && self.turn_ended_while_local.remove(&req.session_id) {
+            self.settle_turn_end(now_ms, &req.session_id);
+        }
     }
 
-    /// The prompt request failed. Transport failures ("connection closed" /
-    /// "connection not open") keep the drop-and-replay behavior — the turn
-    /// may have run, and re-sending could duplicate it. Any OTHER failure is
-    /// the server explicitly rejecting the prompt (compaction busy window,
-    /// "a prompt is already running"): the turn definitely never ran, so the
-    /// optimistic bubble is retracted and the draft goes back to the HEAD of
-    /// the queue instead of vanishing — the next settle (the compaction's
-    /// running:false, the next turn end) or a force-send flushes it. The
+    /// The prompt request failed. A transport failure ("connection closed" /
+    /// "connection not open") keeps the drop-and-replay behavior — the turn
+    /// may have run, and re-sending could duplicate it. Any other failure
+    /// means the turn never ran: the optimistic bubble is retracted and the
+    /// draft goes back to the HEAD of the outbox instead of vanishing. The
     /// rejected settle does NOT flush: a still-rejecting bridge would
     /// livelock the queue into a reject-resend loop.
     ///
-    /// Returns `true` when the server rejected the prompt (the draft went
-    /// back to the queue): the caller surfaces the reason — the TS store's
-    /// `notice` on that path. A retract with no word reads as "the session
-    /// stopped and nothing recovers it" (observed 2026-11-27 on the desktop
-    /// line, which had dropped the notice). A transport failure, or a late
-    /// answer for an abandoned turn, returns `false`.
-    pub fn on_prompt_failed(&mut self, now_ms: u64, req: Option<&PromptRequest>, error: &str) -> bool {
-        // Same late-answer rule as on_prompt_result: a failure for a prompt we
-        // already gave up on neither requeues that abandoned draft (the
+    /// Returns what the caller should say; `None` for a late answer of an
+    /// abandoned turn.
+    pub fn on_prompt_failed(
+        &mut self,
+        req: Option<&PromptRequest>,
+        error: &AcpRequestError,
+    ) -> Option<PromptFailure> {
+        // Same late-answer rule as on_prompt_result: a failure for a prompt
+        // we already gave up on neither requeues that abandoned draft (the
         // force-send deliberately skipped it) nor settles the newer turn.
-        if req.is_some_and(|r| !self.owns_in_flight_prompt(r)) {
-            return false;
+        let req = req.filter(|r| self.owns_in_flight_prompt(r))?;
+        let may_start = self.retire_in_flight_prompt(req);
+        if is_transport_error(&error.0) {
+            // The reconnect replay rebuilds the truth; the draft is NOT
+            // re-queued (a re-send could duplicate it).
+            return Some(PromptFailure::Transport);
         }
-        self.disarm_force_send_stall();
-        if let Some(req) = req.filter(|_| !is_transport_error(error)) {
-            let sid = req.session_id.clone();
-            self.messages.retain(|m| m.id != req.bubble_id);
-            let mut queue = self.pending_prompts.remove(&sid).unwrap_or_default();
-            queue.insert(0, draft_from_prompt(&req.prompt));
-            self.set_queue(&sid, queue);
-            self.local_prompt_active = false;
-            self.in_flight_prompt = None;
+        // The turn never ran: a prompt that had this session down as idle no
+        // longer speaks for it.
+        if may_start {
+            self.own_turns.remove(&req.session_id);
+        }
+        self.requeue_head(req);
+        // No turn started for this prompt. A prompt of ours still unanswered
+        // may own one, though — its snapshots keep the composer locked.
+        if !self.local_prompt_active
+            && self.active_session_id.as_deref() == Some(req.session_id.as_str())
+        {
             self.is_running = false;
             self.cache_active_snapshot();
-            return true;
         }
-        self.settle_prompt(now_ms);
-        false
-    }
-
-    /// The prompt settle: clear the local-turn flag, snapshot, and flush the
-    /// queue (auto-flush: FIFO, each settled turn sends the next).
-    fn settle_prompt(&mut self, now_ms: u64) {
-        self.local_prompt_active = false;
-        self.in_flight_prompt = None;
-        self.is_running = false;
-        self.disarm_force_send_stall();
-        self.cache_active_snapshot();
-        self.flush_pending(now_ms);
+        Some(match error.reason_code() {
+            Some("heldQueueDispositionRequired") => PromptFailure::Held,
+            Some("attachmentsNotQueued") => PromptFailure::Attachments,
+            _ => PromptFailure::Rejected(error.0.clone()),
+        })
     }
 
     /// Interrupts the running turn so a queued follow-up goes out
-    /// immediately. With an index, the targeted draft moves to the front
-    /// first — that bubble's button sends THAT message, not the queue head.
+    /// immediately. With an index, the targeted draft goes out — that
+    /// bubble's button sends THAT message, not the queue head (the order of
+    /// the rest is untouched).
     pub fn force_send_pending(&mut self, now_ms: u64, index: Option<usize>) -> ForceSendOutcome {
         let sid = match &self.active_session_id {
             Some(s) => s.clone(),
             None => return ForceSendOutcome::Refused(ForceSendRefusal::NoSession),
         };
-        let queue = match self.pending_prompts.get(&sid) {
-            Some(q) if !q.is_empty() => q.clone(),
-            _ => return ForceSendOutcome::Refused(ForceSendRefusal::EmptyQueue),
+        let queue = self.pending_prompts.get(&sid).cloned().unwrap_or_default();
+        let Some(draft) = queue
+            .get(index.unwrap_or(0).min(queue.len().saturating_sub(1)))
+            .cloned()
+        else {
+            // Nothing of ours is waiting: promote the server queue's first
+            // item that is at rest and not frozen for an editor.
+            let item = self.server_queues.get(&sid).and_then(|v| {
+                v.items
+                    .iter()
+                    .find(|item| item.at_rest() && !item.edit_locked)
+                    .map(|item| item.queue_item_id.clone())
+            });
+            let Some(queue_item_id) = item.filter(|_| self.queue_allows(&sid, "sendQueuedNow"))
+            else {
+                return ForceSendOutcome::Refused(ForceSendRefusal::EmptyQueue);
+            };
+            if !self.conn_open {
+                return ForceSendOutcome::Refused(ForceSendRefusal::Disconnected);
+            }
+            if self.loading_session {
+                return ForceSendOutcome::Refused(ForceSendRefusal::Replaying);
+            }
+            self.outbox.push(WireRequest::QueueCommand {
+                session_id: sid,
+                method: "_zcode/queue/sendNow".to_owned(),
+                params: json!({ "queueItemId": queue_item_id }),
+            });
+            return ForceSendOutcome::Promoted;
         };
         // During replay there is no turn to interrupt; the queue fires on
         // load. Disconnected: run_prompt would silently swallow the draft —
@@ -882,47 +1607,58 @@ impl SessionCore {
             return ForceSendOutcome::Refused(ForceSendRefusal::Replaying);
         }
         let i = index.unwrap_or(0).min(queue.len() - 1);
-        let mut reordered = vec![queue[i].clone()];
-        reordered.extend(
-            queue
-                .iter()
-                .enumerate()
-                .filter(|(j, _)| *j != i)
-                .map(|(_, d)| d.clone()),
-        );
+        let rest: Vec<PromptDraft> = queue
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != i)
+            .map(|(_, d)| d.clone())
+            .collect();
+        if self.is_running && draft.images.is_empty() {
+            // Text preempts on the server — upstream's send-now is one
+            // atomic step, no client-side cancel.
+            self.set_queue(&sid, rest);
+            self.run_prompt(
+                now_ms,
+                draft,
+                PromptMeta {
+                    requested_delivery: Some("startNow"),
+                    ..PromptMeta::default()
+                },
+            );
+            return ForceSendOutcome::Sent;
+        }
         if self.is_running {
+            // An image draft cannot ride the preemption: cancel, then send
+            // on the settle.
+            let mut reordered = vec![draft.clone()];
+            reordered.extend(rest);
             self.set_queue(&sid, reordered);
             self.outbox.push(WireRequest::CancelTurn {
                 session_id: sid.clone(),
             });
             if self.local_prompt_active {
-                // Own turn: the cancelled prompt's response settles here and
-                // the settle-flush sends the reordered head. Arm the stall
-                // guard: the bridge can answer the cancel without ever
-                // settling our prompt (the turn was already finalising), and
-                // a settle-flush that never runs parks the queue forever
-                // with nothing on screen to say so.
+                // Own prompt unanswered: its answer settles here and the
+                // settle-flush sends the reordered head. Arm the stall guard:
+                // the answer can be lost, and a settle-flush that never runs
+                // parks the queue forever with nothing on screen to say so.
                 self.arm_force_send_stall(now_ms, sid);
-                ForceSendOutcome::ReorderedAndCancelled
-            } else {
-                // Foreign/restored turn: its prompt response goes to the
-                // connection that prompted it, and a turn-end broadcast may
-                // never arrive here either — waiting for a settle dead-ends
-                // the queue (force-send from an attached client never sent).
-                // The cancel stops the turn; if it is still draining when the
-                // prompt lands, the bridge preempts in-flight turns on
-                // session/prompt anyway, so send the head immediately.
-                self.is_running = false;
-                self.cache_active_snapshot();
-                self.flush_pending(now_ms);
-                ForceSendOutcome::Sent
+                return ForceSendOutcome::ReorderedAndCancelled;
             }
-        } else {
-            let head = reordered.remove(0);
-            self.set_queue(&sid, reordered);
-            self.run_prompt(now_ms, head);
-            ForceSendOutcome::Sent
+            // Foreign/restored turn: the idle snapshot may never reach this
+            // client (it is pushed to the holders of the moment, and a
+            // dropped link loses it) — waiting for a settle dead-ends the
+            // queue. The cancel stops the turn; a session still draining
+            // when the prompt lands refuses the images
+            // (`attachmentsNotQueued`) and the draft returns to the outbox
+            // for the next settle.
+            self.is_running = false;
+            self.cache_active_snapshot();
+            self.flush_pending(now_ms);
+            return ForceSendOutcome::Sent;
         }
+        self.set_queue(&sid, rest);
+        self.run_prompt(now_ms, draft, PromptMeta::default());
+        ForceSendOutcome::Sent
     }
 
     /// Arms the "cancelled but never settled" guard for our own turn. The
@@ -977,7 +1713,8 @@ impl SessionCore {
         // on_prompt_result ignores it instead of settling the turn the
         // flush below is about to start.
         self.local_prompt_active = false;
-        self.in_flight_prompt = None;
+        self.in_flight_prompts.clear();
+        self.turn_starter_prompts.clear();
         if self.is_running {
             self.is_running = false;
             self.cache_active_snapshot();
@@ -1003,15 +1740,16 @@ impl SessionCore {
         });
     }
 
-    /// The set_config_option answer (appStore `setConfigOption`): a present
-    /// `configOptions` array replaces the whole set — even an empty one, the
-    /// TS `Array.isArray` guard verbatim.
+    /// The set_config_option answer: a present `configOptions` array
+    /// replaces the whole set — even an empty one, the TS `Array.isArray`
+    /// guard verbatim.
     pub fn on_set_config_result(&mut self, result: &Value) {
         if let Some(arr) = result.get("configOptions").and_then(Value::as_array) {
-            self.config_options = arr
-                .iter()
-                .filter_map(|v| serde_json::from_value(v.clone()).ok())
-                .collect();
+            self.set_config_options(
+                arr.iter()
+                    .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                    .collect(),
+            );
         }
     }
 
@@ -1056,15 +1794,120 @@ impl SessionCore {
         Some(draft)
     }
 
+    // ---- the server prompt queue ----
+
+    /// Re-reads the session's server queue (`_zcode/queue/get`): it moves
+    /// while the session is away or the socket is down, and a topic
+    /// subscribed earlier pushes nothing on its own.
+    pub fn refresh_server_queue(&mut self, session_id: &str) {
+        if self.conn_open {
+            self.outbox.push(WireRequest::QueueGet {
+                session_id: session_id.to_owned(),
+            });
+        }
+    }
+
+    /// A queue view landed — the `_zcode/queue_changed` push or a `{view}`
+    /// answer. Stored wholesale unless it says what the stored one already
+    /// says (every upstream control patch re-sends the whole view while a
+    /// turn runs). A routing change can free an outbox draft (an image one
+    /// waits for a session that would start a turn with it). Returns true
+    /// when the view changed.
+    pub fn on_queue_view(&mut self, now_ms: u64, session_id: &str, raw: &Value) -> bool {
+        let next = parse_queue_view(raw);
+        if self.server_queues.get(session_id) == Some(&next) {
+            return false;
+        }
+        let was_routing = self.routing_of(session_id);
+        self.server_queues.insert(session_id.to_owned(), next);
+        if self.routing_of(session_id) != was_routing
+            && self.active_session_id.as_deref() == Some(session_id)
+        {
+            self.flush_pending(now_ms);
+        }
+        true
+    }
+
+    /// A `_zcode/queue/get` or `_zcode/queue/*` answer: its `{view}` (when
+    /// it carries one) replaces the stored view.
+    pub fn on_queue_result(&mut self, now_ms: u64, session_id: &str, result: &Value) {
+        if let Some(view) = result.get("view").filter(|v| v.is_object()) {
+            self.on_queue_view(now_ms, session_id, view);
+        }
+    }
+
+    /// A queue request failed. A command's rejection re-reads the view
+    /// (another client may have moved the queue under it) and names the
+    /// refusal; one that died with its connection is silent.
+    pub fn on_queue_failed(&mut self, session_id: &str, error: &AcpRequestError) -> QueueFailure {
+        if is_transport_error(&error.0) {
+            return QueueFailure::Transport;
+        }
+        self.refresh_server_queue(session_id);
+        QueueFailure::Refused(error.reason_code().map(str::to_owned))
+    }
+
+    /// "Send now" on a server queue item (`_zcode/queue/sendNow`), when
+    /// upstream allows it.
+    pub fn queue_send_now(&mut self, session_id: &str, queue_item_id: &str) -> bool {
+        self.queue_command(
+            session_id,
+            "_zcode/queue/sendNow",
+            json!({ "queueItemId": queue_item_id }),
+            Some("sendQueuedNow"),
+        )
+    }
+
+    /// Drops a server queue item (`_zcode/queue/delete`).
+    pub fn queue_delete(&mut self, session_id: &str, queue_item_id: &str) -> bool {
+        self.queue_command(
+            session_id,
+            "_zcode/queue/delete",
+            json!({ "queueItemId": queue_item_id }),
+            Some("queueEdit"),
+        )
+    }
+
+    /// A server queue item's text — what "edit" hands to the composer.
+    /// `None` for a queued maintenance intent (it shows a label, not text)
+    /// or an unknown id.
+    pub fn queue_item_text(&self, session_id: &str, queue_item_id: &str) -> Option<String> {
+        self.server_queues
+            .get(session_id)?
+            .items
+            .iter()
+            .find(|item| {
+                item.queue_item_id == queue_item_id && item.kind.as_deref() != Some("compact")
+            })
+            .and_then(|item| item.text.clone())
+    }
+
+    fn queue_command(
+        &mut self,
+        session_id: &str,
+        method: &str,
+        params: Value,
+        action: Option<&str>,
+    ) -> bool {
+        if !self.conn_open || action.is_some_and(|a| !self.queue_allows(session_id, a)) {
+            return false;
+        }
+        self.outbox.push(WireRequest::QueueCommand {
+            session_id: session_id.to_owned(),
+            method: method.to_owned(),
+            params,
+        });
+        true
+    }
+
     // ---- rewind (bridge spec: edit & resend / regenerate) ----
 
-    /// Edit-and-resend the latest user message (`session/edit_user_message`).
+    /// Edit-and-resend the latest user message (`_zcode/session/edit_user_message`).
     /// The bridge raises busy at handler entry, but that broadcast races the
     /// ack — the optimistic `is_running` closes the composer gap in between
     /// (the TS store does the same). A failure unlocks in
     /// [`Self::on_rewind_failed`]; a success keeps the lock: the busy window
-    /// spans the whole replacement turn and the reload's `turnActive`
-    /// re-asserts it.
+    /// spans the whole replacement turn, whose state snapshots re-assert it.
     pub fn edit_user_message(&mut self, message_id: &str, new_text: &str) -> bool {
         let sid = match &self.active_session_id {
             Some(s) => s.clone(),
@@ -1082,8 +1925,8 @@ impl SessionCore {
         true
     }
 
-    /// Regenerate (`session/retry_turn`): `message_id` names the assistant
-    /// row via its mid; None = the bridge's default-latest.
+    /// Regenerate (`_zcode/session/retry_turn`): `message_id` names the
+    /// assistant row via its mid; None = the bridge's default-latest.
     pub fn retry_turn(&mut self, message_id: Option<&str>) -> bool {
         let sid = match &self.active_session_id {
             Some(s) => s.clone(),
@@ -1102,8 +1945,8 @@ impl SessionCore {
 
     /// The rewind ack landed (admission): reload the rewritten tail (the
     /// discarded branch is gone from the store) and arm the boundary chip.
-    /// The replacement turn streams on its own — the reload's `turnActive`
-    /// keeps the composer locked, never the ack.
+    /// The replacement turn streams on its own — its state snapshots keep
+    /// the composer locked, never the ack.
     pub fn on_rewind_result(&mut self, kind: RewindKind) {
         let sid = match &self.active_session_id {
             Some(s) => s.clone(),
@@ -1131,13 +1974,42 @@ impl SessionCore {
 
     // ---- load flows ----
 
-    /// `session/load`: replay is the catch-up mechanism after any
+    /// `session/resume`: replay is the catch-up mechanism after any
     /// disconnect. A cache hit paints the snapshot right away (the composer
     /// stays locked via loading_session) and issues a metadata-only
-    /// reconcile (limit 0) instead of replaying the tail from scratch. A
-    /// human picked the session: user intent (see [`LoadIntent`]).
+    /// reconcile (no `replayFrom`) instead of replaying the tail from
+    /// scratch. A human picked the session: user intent (see [`LoadIntent`]).
     pub fn load_session(&mut self, session_id: &str) {
         self.load_session_as(session_id, LoadIntent::User);
+    }
+
+    /// `session/new` answered: the tab now holds a fresh, idle session with
+    /// no history (the TS createProjectSession shape).
+    pub fn on_new_session(&mut self, info: &SessionAttachInfo) {
+        self.drop_queued_updates();
+        self.forget_background();
+        self.active_session_id = info.session_id.clone();
+        self.messages.clear();
+        self.plan_entries = None;
+        self.replay_cursor = None;
+        self.has_more = false;
+        self.total_messages = None;
+        self.available_commands.clear();
+        self.loading_earlier = false;
+        self.loading_session = false;
+        self.is_running = false;
+        self.rewind_mark = None;
+        self.pending_rewind_mark = None;
+        self.local_prompt_active = false;
+        self.in_flight_prompts.clear();
+        self.turn_starter_prompts.clear();
+        self.turn_ended_while_local.clear();
+        self.own_turns.clear();
+        self.disarm_force_send_stall();
+        self.set_config_options(info.config_options.clone());
+        if let Some(session_id) = &info.session_id {
+            self.refresh_server_queue(session_id);
+        }
     }
 
     /// [`Self::load_session`] with an explicit [`LoadIntent`] — the reconnect
@@ -1146,7 +2018,13 @@ impl SessionCore {
         if !self.conn_open {
             return;
         }
-        // Replay arrives as session/update notifications; reset first.
+        // Replay arrives as session/update notifications; reset first. The
+        // background view survives a reload of the SAME session (a reconnect
+        // re-attach; the resume then replays the live items over it) and goes
+        // with a switch to another one.
+        if self.active_session_id.as_deref() != Some(session_id) {
+            self.forget_background();
+        }
         self.drop_queued_updates();
         let cached = self.cache.read(session_id);
         match &cached {
@@ -1187,9 +2065,13 @@ impl SessionCore {
         self.rewind_mark = None;
         // The in-flight prompt belonged to the session being left (or to a
         // turn this load is about to replace): its response must not settle
-        // whatever the attach restores.
+        // whatever the attach restores. The attach's own state snapshot then
+        // says whether a turn runs — not whose it is.
         self.local_prompt_active = false;
-        self.in_flight_prompt = None;
+        self.in_flight_prompts.clear();
+        self.turn_starter_prompts.clear();
+        self.turn_ended_while_local.clear();
+        self.own_turns.clear();
         self.disarm_force_send_stall();
 
         self.load_seq += 1;
@@ -1211,10 +2093,13 @@ impl SessionCore {
         }));
     }
 
-    /// A `session/load` response landed. For the reconcile attach (limit 0)
-    /// this either keeps the painted snapshot (history unchanged) or clears
-    /// it and issues the full tail replay; for the tail replay it applies
-    /// the pagination metadata and restores a still-running turn.
+    /// A `session/resume` answer landed. For the metadata-only reconcile
+    /// attach (no `replayFrom`) this either keeps the painted snapshot
+    /// (history unchanged) or clears it and issues the full tail replay; for
+    /// the tail replay it applies the pagination metadata. The running state
+    /// is NOT read here: the resume sends its `state_update` snapshot before
+    /// the answer, and that snapshot owns it. What the answer adds is the
+    /// re-read of the server queue and the outbox flush.
     pub fn on_load_result(&mut self, now_ms: u64, req: &LoadRequest, result: &Value) {
         let pending = match self.pending_load.take() {
             Some(p) if p.seq == req.seq && p.session_id == req.session_id => p,
@@ -1232,7 +2117,9 @@ impl SessionCore {
             // Ids compare verbatim: a thought-tailed turn has `thought_x` on
             // both sides. Bridges without the field, an id-less tail, or a
             // LOCAL optimistic tail fall back to the count check.
-            let cached = pending.snapshot.expect("limit-0 loads issue from a cache hit");
+            let cached = pending
+                .snapshot
+                .expect("limit-0 loads issue from a cache hit");
             let server_tail = meta.last_message_id.as_ref();
             let cached_tail = if is_local_message_id(cached.last_message_id.as_deref()) {
                 None
@@ -1244,7 +2131,6 @@ impl SessionCore {
                 _ => meta.total_messages.is_some() && meta.total_messages == cached.total_messages,
             };
             let config_options = parse_config_options(result);
-            let current_mode_id = parse_current_mode(result);
             if unchanged {
                 if still_active {
                     // Unchanged: keep the painted messages/cursor/hasMore —
@@ -1252,14 +2138,9 @@ impl SessionCore {
                     // cursor anchors at history's END (a different
                     // convention than the tail slice's START), so it must
                     // not be stored.
-                    self.config_options = config_options.clone();
-                    self.current_mode_id = current_mode_id.clone();
+                    self.set_config_options(config_options.clone());
                     self.loading_session = false;
-                    // A turn that survived the reconnect is still running on
-                    // the bridge — restore the running UI, not the composer.
-                    self.is_running = meta.turn_active == Some(true);
                 }
-                self.set_activity_running(req.session_id.as_str(), meta.turn_active == Some(true));
                 let mut updated = cached;
                 // Keep the count from rotting even though the id carried the
                 // verdict — an old-bridge fallback reconcile reads it next.
@@ -1267,8 +2148,9 @@ impl SessionCore {
                     updated.total_messages = Some(t);
                 }
                 updated.config_options = config_options;
-                updated.current_mode_id = current_mode_id;
+                updated.current_mode_id = self.current_mode_id.clone();
                 self.cache.write(req.session_id.as_str(), updated);
+                self.refresh_server_queue(req.session_id.as_str());
                 self.flush_pending(now_ms);
                 // AFTER the flush: the chip anchors at the final message
                 // count, batched replay chunks included.
@@ -1304,37 +2186,35 @@ impl SessionCore {
             return;
         }
 
-        // Tail replay applied: pagination metadata + restored running turn.
+        // Tail replay applied: pagination metadata. A turn that survived the
+        // reconnect already set the running UI — the resume's state snapshot
+        // lands before this answer — so the idle composer never collides
+        // with it.
         self.replay_cursor = meta.cursor;
         self.has_more = meta.has_more.unwrap_or(false);
         self.total_messages = meta.total_messages;
-        self.config_options = parse_config_options(result);
-        self.current_mode_id = parse_current_mode(result);
+        self.set_config_options(parse_config_options(result));
         self.loading_session = false;
-        // A turn that survived the reconnect is still running on the bridge
-        // (replayMeta.turnActive): restore the running UI instead of the
-        // idle composer, which would let a prompt collide with the turn.
-        self.is_running = meta.turn_active == Some(true);
-        self.set_activity_running(req.session_id.as_str(), meta.turn_active == Some(true));
         self.cache_active_snapshot();
-        // History is live: send whatever queued while the replay streamed
-        // (flush_pending no-ops while a restored turn is running — its
-        // turnState end event does the flushing then).
+        // History is live: re-read the queue and send whatever queued while
+        // the replay streamed (flush_pending no-ops while a restored turn is
+        // running — its idle snapshot does the flushing then).
+        self.refresh_server_queue(req.session_id.as_str());
         self.flush_pending(now_ms);
         // AFTER the flush: the chip anchors at the final message count,
         // batched replay chunks included.
         self.apply_pending_rewind_mark();
     }
 
-    /// A `session/load` failed. The in-flight batch AND the
+    /// A `session/resume` failed. The in-flight batch AND the
     /// partially-applied replay are dropped: the wire may have delivered
-    /// half the tail notifications before the failure, and flushing (or
-    /// keeping) them paints a mid-conversation stub that reads as reordered
-    /// history until the next reload. The reconnect replay is the only
-    /// catch-up — until it lands, show nothing rather than a half. A failed
-    /// metadata-only reconcile (limit 0) keeps the painted snapshot: it is a
-    /// complete, self-consistent view, and the next reconnect retries the
-    /// load. Superseded requests (a newer load is in flight) are ignored.
+    // half the tail notifications before the failure, and flushing (or
+    // keeping) them paints a mid-conversation stub that reads as reordered
+    // history until the next reload. The reconnect replay is the only
+    // catch-up — until it lands, show nothing rather than a half. A failed
+    // metadata-only reconcile keeps the painted snapshot: it is a complete,
+    // self-consistent view, and the next reconnect retries the load.
+    /// Superseded requests (a newer load is in flight) are ignored.
     pub fn on_load_failed(&mut self, req: &LoadRequest) {
         let matches = self
             .pending_load
@@ -1346,9 +2226,14 @@ impl SessionCore {
         }
         self.drop_queued_updates();
         self.loading_session = false;
+        // The resume's loading snapshot read as running; with the load dead
+        // nothing would clear it.
+        if self.active_session_id.as_deref() == Some(req.session_id.as_str()) {
+            self.is_running = false;
+        }
         // A post-rewind reload that fails leaves the optimistic lock on
-        // forever — settle it the way the TS catch does (the turnState
-        // end, if the turn is genuinely running, is a no-op on false).
+        // forever — settle it here (a turn genuinely running re-raises it
+        // with its next state snapshot).
         if self.pending_rewind_mark.is_some() {
             self.pending_rewind_mark = None;
             self.is_running = false;
@@ -1365,6 +2250,7 @@ impl SessionCore {
     /// paints immediately.
     pub fn close_session(&mut self) {
         self.drop_queued_updates();
+        self.forget_background();
         self.active_session_id = None;
         self.messages.clear();
         self.plan_entries = None;
@@ -1383,15 +2269,17 @@ impl SessionCore {
         self.rewind_mark = None;
         self.pending_rewind_mark = None;
         self.local_prompt_active = false;
-        self.in_flight_prompt = None;
+        self.in_flight_prompts.clear();
+        self.turn_starter_prompts.clear();
+        self.own_turns.clear();
         self.disarm_force_send_stall();
     }
 
     // ---- load_earlier ----
 
-    /// Fetches one page of older history. The stored cursor is passed back
-    /// VERBATIM as `before` — the bridge owns cursor computation; the client
-    /// never recomputes it.
+    /// Fetches one page of older history (`_zcode/session/load_earlier`).
+    /// The stored cursor is passed back VERBATIM as `before` — the bridge
+    /// owns cursor computation; the client never recomputes it.
     pub fn load_earlier(&mut self, now_ms: u64) {
         if !self.conn_open {
             return;
@@ -1414,14 +2302,15 @@ impl SessionCore {
         self.earlier_buffer.clear();
         self.earlier_session = Some(sid.clone());
         self.earlier_stream_last_at = now_ms;
-        self.outbox.push(WireRequest::LoadEarlier(LoadEarlierRequest {
-            session_id: sid,
-            before,
-            limit: EARLIER_PAGE_LIMIT,
-        }));
+        self.outbox
+            .push(WireRequest::LoadEarlier(LoadEarlierRequest {
+                session_id: sid,
+                before,
+                limit: EARLIER_PAGE_LIMIT,
+            }));
     }
 
-    /// The `session/load_earlier` response landed. On a marker-capable
+    /// The `_zcode/session/load_earlier` response landed. On a marker-capable
     /// bridge the window closes now: stragglers carry the marker and take
     /// the late-page buffer (still a prepend). A legacy bridge cannot mark
     /// its pages and the response can overtake them on the wire — hold the
@@ -1507,10 +2396,10 @@ impl SessionCore {
         true
     }
 
-    /// The `session/load_earlier` request failed. "cursor expired" means
-    /// history shrank (compaction): a fresh tail attach rebuilds from the
-    /// metadata — `true` is returned when that reload was issued (the load
-    /// request is on the outbox).
+    /// The `_zcode/session/load_earlier` request failed. "cursor expired"
+    /// means history shrank (compaction): a fresh tail attach rebuilds from
+    /// the metadata — `true` is returned when that reload was issued (the
+    /// load request is on the outbox).
     pub fn on_load_earlier_failed(&mut self, session_id: &str, message: &str) -> bool {
         self.collecting_earlier = false;
         self.earlier_buffer.clear();
@@ -1524,22 +2413,6 @@ impl SessionCore {
     }
 
     // ---- internals ----
-
-    /// loadSession's activity write: only `running` is patched (a stale
-    /// awaiting badge or finishedAt survives, matching the TS partial).
-    fn set_activity_running(&mut self, session_id: &str, running: bool) {
-        let prev = self
-            .session_states
-            .get(session_id)
-            .cloned()
-            .unwrap_or_default();
-        if prev.running == running {
-            return;
-        }
-        let mut next = prev;
-        next.running = running;
-        self.session_states.insert(session_id.to_owned(), next);
-    }
 
     /// The approval slice's activity write (appStore.ts `setActivity(sid, {
     /// awaitingPermission })`): only `awaiting_permission` is patched — a
@@ -1612,7 +2485,10 @@ fn draft_from_prompt(prompt: &[Value]) -> PromptDraft {
                 }
             }
             Some("image") => {
-                let data = block.get("data").and_then(Value::as_str).unwrap_or_default();
+                let data = block
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let mime_type = block
                     .get("mimeType")
                     .and_then(Value::as_str)
@@ -1630,24 +2506,28 @@ fn draft_from_prompt(prompt: &[Value]) -> PromptDraft {
     PromptDraft { text, images }
 }
 
-fn parse_config_options(result: &Value) -> Vec<ConfigOption> {
+/// The `configOptions` array of an attach or set-config answer (`configId`
+/// on the wire, `id` in the model); anything else reads as an empty set.
+pub fn parse_config_options(result: &Value) -> Vec<ConfigOption> {
     result
         .get("configOptions")
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
-                .filter_map(|v| serde_json::from_value::<ConfigOption>(v.clone()).ok())
+                .filter_map(|v| serde_json::from_value(v.clone()).ok())
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default()
 }
 
-fn parse_current_mode(result: &Value) -> Option<String> {
-    result
-        .get("modes")
-        .and_then(|m| m.get("currentModeId"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
+/// The current mode out of an option list: V2 has no `modes` block — the
+/// mode rides the option list (`category: "mode"`, its `currentValue`).
+pub fn current_mode_of(options: &[ConfigOption]) -> Option<String> {
+    options
+        .iter()
+        .filter(|o| o.category.as_deref() == Some("mode"))
+        .filter_map(|o| o.current_value.clone())
+        .next()
 }
 
 #[cfg(test)]
@@ -1662,19 +2542,50 @@ mod tests {
     // tests/pending-flush-race.test.ts, tests/cache-snapshot-race.test.ts,
     // tests/session-cache.test.ts, tests/earlier-page-routing.test.ts,
     // tests/earlier-page-fallback.test.ts, tests/earlier-late-page.test.ts,
-    // tests/load-failure-stale-half.test.ts, tests/cache-hit.test.ts).
+    // tests/load-failure-stale-half.test.ts, tests/cache-hit.test.ts,
+    // tests/server-queue.test.ts), on the ACP V2 wire: `session/prompt`
+    // answers at insertion, the `state_update` snapshots own the turn, and
+    // upstream owns the prompt queue.
     // The FakeWebSocket doubles become direct drives: a held response is a
-    // load request popped off the outbox and settled later; the 120ms
-    // coalescing timer becomes an explicit flush_update_batch call.
+    // request popped off the outbox and settled later; the 120ms coalescing
+    // timer becomes an explicit flush_update_batch call.
     // =====================================================================
 
     fn text_update(kind: &str, mid: Option<&str>, text: &str) -> SessionUpdate {
         let mut rest = serde_json::Map::new();
-        rest.insert("content".to_owned(), json!({ "type": "text", "text": text }));
+        rest.insert(
+            "content".to_owned(),
+            json!({ "type": "text", "text": text }),
+        );
         if let Some(mid) = mid {
             rest.insert("messageId".to_owned(), json!(mid));
         }
         SessionUpdate::with_rest(kind, rest)
+    }
+
+    /// A whole V2 message (`user_message` / `agent_message` / `agent_thought`).
+    fn whole(kind: &str, message_id: &str, text: &str) -> SessionUpdate {
+        SessionUpdate::with_rest(
+            kind,
+            serde_json::Map::from_iter([
+                ("messageId".to_owned(), json!(message_id)),
+                (
+                    "content".to_owned(),
+                    json!([{ "type": "text", "text": text }]),
+                ),
+            ]),
+        )
+    }
+
+    /// The fork cursor the bridge sends right behind a user message.
+    fn cursor_update(message_id: &str) -> SessionUpdate {
+        SessionUpdate::with_rest(
+            "cursor_update",
+            serde_json::Map::from_iter([(
+                "cursorId".to_owned(),
+                json!(format!("after:{message_id}")),
+            )]),
+        )
     }
 
     /// Marks the update itself `_meta.zcode.earlierPage` (same placement as
@@ -1687,41 +2598,118 @@ mod tests {
         u
     }
 
-    #[test]
-    fn set_config_option_guards_and_round_trip() {
-        let mut core = SessionCore::new();
+    /// A `session/resume` answer: V2 carries the replay metadata under
+    /// `_meta.zcode.replayMeta` (an `_zcode/session/load_earlier` answer
+    /// keeps it top-level).
+    fn resume_result(meta: Value) -> Value {
+        json!({ "_meta": { "zcode": { "replayMeta": meta } } })
+    }
 
-        // No live session: swallowed (the chips do not render without one).
-        core.set_config_option("model", "gpt-5");
-        assert!(core.take_wire().is_empty());
+    /// Lands a `session/resume` answer. A settled attach always queues a
+    /// `_zcode/queue/get` (the server queue is re-read); it is taken off the
+    /// outbox here so a test sees only what it drives.
+    fn land(core: &mut SessionCore, now_ms: u64, req: &LoadRequest, result: Value) {
+        core.on_load_result(now_ms, req, &result);
+        core.outbox
+            .retain(|w| !matches!(w, WireRequest::QueueGet { .. }));
+    }
 
-        core.conn_open = true;
-        core.active_session_id = Some("sess_1".to_owned());
-        core.set_config_option("model", "gpt-5");
-        match core.take_wire().as_slice() {
-            [WireRequest::SetConfig { session_id, config_id, value }] => {
-                assert_eq!(
-                    (session_id.as_str(), config_id.as_str(), value.as_str()),
-                    ("sess_1", "model", "gpt-5")
-                );
-            }
-            other => panic!("expected SetConfig, got {other:?}"),
+    /// A running `state_update` (`running`, `requires_action` alike).
+    fn running(core: &mut SessionCore, now_ms: u64, sid: &str) {
+        core.on_state_update(now_ms, sid, true, None);
+    }
+
+    /// An idle `state_update` without a usage block.
+    fn idle(core: &mut SessionCore, now_ms: u64, sid: &str) {
+        core.on_state_update(now_ms, sid, false, None);
+    }
+
+    /// The idle snapshot that ends a turn: its usage block and clocks.
+    fn idle_with(
+        core: &mut SessionCore,
+        now_ms: u64,
+        sid: &str,
+        usage: Value,
+        turn_ms: f64,
+        llm_ms: Option<f64>,
+    ) {
+        core.on_state_update(
+            now_ms,
+            sid,
+            false,
+            Some(&StateInfo {
+                usage: Some(usage),
+                turn_ms: Some(turn_ms),
+                llm_ms,
+                stop_reason: Some("end_turn".to_owned()),
+                loading: None,
+            }),
+        );
+    }
+
+    /// The insertion ack of a prompt that started a turn: the backend's
+    /// message id.
+    fn started(message_id: &str) -> Value {
+        json!({
+            "messageId": message_id,
+            "_meta": { "zcode": { "delivery": "started" } }
+        })
+    }
+
+    /// The insertion ack of an input that joined the server queue or the
+    /// running turn: its provisional id names no message.
+    fn delivered_as(kind: &str) -> Value {
+        json!({
+            "messageId": format!("prov_{kind}"),
+            "_meta": { "zcode": { "delivery": kind } }
+        })
+    }
+
+    fn err(message: &str) -> AcpRequestError {
+        AcpRequestError(message.to_owned(), None, None)
+    }
+
+    /// A request the bridge refused: `data.reasonCode` names the reason.
+    fn err_with(message: &str, data: Value) -> AcpRequestError {
+        AcpRequestError(message.to_owned(), Some(data), None)
+    }
+
+    fn image() -> AttachmentDraft {
+        AttachmentDraft {
+            mime_type: "image/png".into(),
+            data: "aGk=".into(),
         }
+    }
 
-        // The answer's configOptions replace the whole set.
-        core.on_set_config_result(&json!({
-            "configOptions": [
-                { "id": "model", "currentValue": "glm-4.7",
-                  "options": [ { "value": "glm-4.7", "name": "GLM-4.7" } ] },
-                { "id": "thought", "currentValue": "medium" }
-            ]
-        }));
-        assert_eq!(core.config_options.len(), 2);
-        assert_eq!(core.config_options[0].current_value.as_deref(), Some("glm-4.7"));
+    /// Parks a TEXT draft in the outbox the way the wire does it for text:
+    /// typed while the socket was down (connected, text always reaches the
+    /// server — only a `choice` routing parks it, see send_prompt).
+    fn park(core: &mut SessionCore, now_ms: u64, text: &str) {
+        core.conn_open = false;
+        assert_eq!(core.send_prompt(now_ms, text, vec![]), SendOutcome::Queued);
+        core.conn_open = true;
+    }
 
-        // Absent key: no-op (a bare error object must not wipe the chips).
-        core.on_set_config_result(&json!({ "error": "x" }));
-        assert_eq!(core.config_options.len(), 2);
+    /// A `_zcode/queue_changed` push — the view IS the params object.
+    fn queue_view(sid: &str, routing: &str, item_ids: &[&str]) -> Value {
+        json!({
+            "sessionId": sid,
+            "queue": {
+                "items": item_ids
+                    .iter()
+                    .map(|id| json!({
+                        "queueItemId": id,
+                        "kind": "sendText",
+                        "text": format!("queued {id}"),
+                        "dispatch": { "state": "queued" }
+                    }))
+                    .collect::<Vec<_>>(),
+                "autoDrain": routing != "choice",
+            },
+            "inputRouting": { "mode": routing },
+            "availability": {},
+            "followupMode": "queue",
+        })
     }
 
     fn expect_load(core: &mut SessionCore) -> LoadRequest {
@@ -1742,6 +2730,15 @@ mod tests {
         }
     }
 
+    /// The `_zcode/queue/get` a settled attach queues; returns its session.
+    fn expect_queue_get(core: &mut SessionCore) -> String {
+        let wire = core.take_wire();
+        match wire.as_slice() {
+            [WireRequest::QueueGet { session_id }] => session_id.clone(),
+            other => panic!("expected QueueGet, got {other:?}"),
+        }
+    }
+
     fn find_prompt(core: &mut SessionCore) -> PromptRequest {
         core.take_wire()
             .into_iter()
@@ -1750,6 +2747,10 @@ mod tests {
                 _ => None,
             })
             .expect("a Prompt request on the wire")
+    }
+
+    fn prompt_text(req: &PromptRequest) -> String {
+        serde_json::to_string(&req.prompt).unwrap()
     }
 
     fn idx_of(core: &SessionCore, needle: &str) -> Option<usize> {
@@ -1780,7 +2781,7 @@ mod tests {
     }
 
     /// connectedStore(): open connection, marker-capable bridge, sess_1
-    /// attached with an empty `{}` load result (no replayMeta).
+    /// attached with an empty resume answer.
     fn connected_core() -> SessionCore {
         let mut core = SessionCore::new();
         core.conn_open = true;
@@ -1788,7 +2789,7 @@ mod tests {
         core.load_session("sess_1");
         let req = expect_load(&mut core);
         assert_eq!(req.limit, REPLAY_TAIL_LIMIT);
-        core.on_load_result(1000, &req, &json!({}));
+        land(&mut core, 1000, &req, resume_result(json!({})));
         assert!(!core.loading_session);
         assert!(core.take_wire().is_empty());
         core
@@ -1800,7 +2801,7 @@ mod tests {
         core.on_initialize(Some("0.44.1"));
         core.load_session("sess_1");
         let req = expect_load(&mut core);
-        core.on_load_result(1000, &req, &result);
+        land(&mut core, 1000, &req, result);
         assert!(!core.loading_session);
         core
     }
@@ -1821,10 +2822,11 @@ mod tests {
         ] {
             core.on_update(1000, "sess_1", text_update(kind, Some(mid), text), None);
         }
-        core.on_load_result(
+        land(
+            &mut core,
             1001,
             &req,
-            &json!({ "sessionId": "sess_1", "replayMeta": { "cursor": tail_cursor, "hasMore": true, "totalMessages": 10 } }),
+            resume_result(json!({ "cursor": tail_cursor, "hasMore": true, "totalMessages": 10 })),
         );
         assert_eq!(ids(&core), vec!["msg_x", "msg_y"]);
         core
@@ -1833,18 +2835,1029 @@ mod tests {
     /// The older page: two exchanges (msg_a older than msg_b), marked only on
     /// a marker-capable bridge.
     fn page_updates(marker: bool) -> Vec<SessionUpdate> {
-        let rows = [
+        [
             ("user_message_chunk", "msg_a", "old q "),
             ("agent_message_chunk", "msg_a", "old a "),
             ("user_message_chunk", "msg_b", "older q "),
             ("agent_message_chunk", "msg_b", "older a "),
+        ]
+        .iter()
+        .map(|(kind, mid, text)| {
+            let u = text_update(kind, Some(mid), text);
+            if marker {
+                marked(u)
+            } else {
+                u
+            }
+        })
+        .collect()
+    }
+
+    // ---- session-level updates on the V2 wire ----
+
+    #[test]
+    fn set_config_option_guards_and_round_trip() {
+        let mut core = SessionCore::new();
+
+        // No live session: swallowed (the chips do not render without one).
+        core.set_config_option("model", "glm-5.3");
+        assert!(core.take_wire().is_empty());
+
+        core.conn_open = true;
+        core.active_session_id = Some("sess_1".to_owned());
+        core.set_config_option("model", "glm-5.3");
+        match core.take_wire().as_slice() {
+            [WireRequest::SetConfig {
+                session_id,
+                config_id,
+                value,
+            }] => {
+                assert_eq!(
+                    (session_id.as_str(), config_id.as_str(), value.as_str()),
+                    ("sess_1", "model", "glm-5.3")
+                );
+            }
+            other => panic!("expected SetConfig, got {other:?}"),
+        }
+
+        // The answer's configOptions replace the whole set. V2 names the
+        // option `configId` and carries the mode inside the list.
+        core.on_set_config_result(&json!({
+            "configOptions": [
+                { "configId": "model", "category": "model", "currentValue": "glm-5.3",
+                  "options": [ { "value": "glm-5.3", "name": "GLM-5.3" } ] },
+                { "configId": "mode", "category": "mode", "currentValue": "plan",
+                  "options": [ { "value": "code", "name": "Code" }, { "value": "plan", "name": "Plan" } ] }
+            ]
+        }));
+        assert_eq!(core.config_options.len(), 2);
+        assert_eq!(
+            core.config_options[0].current_value.as_deref(),
+            Some("glm-5.3")
+        );
+        assert_eq!(core.current_mode_id.as_deref(), Some("plan"));
+
+        // Absent key: no-op (a bare error object must not wipe the chips).
+        core.on_set_config_result(&json!({ "error": "x" }));
+        assert_eq!(core.config_options.len(), 2);
+        assert_eq!(core.current_mode_id.as_deref(), Some("plan"));
+    }
+
+    #[test]
+    fn a_config_option_update_carries_the_mode_on_v2() {
+        let mut core = connected_core();
+        let options = |current: &str| {
+            serde_json::Map::from_iter([(
+                "configOptions".to_owned(),
+                json!([{ "configId": "mode", "category": "mode", "currentValue": current }]),
+            )])
+        };
+
+        core.on_update(
+            2000,
+            "sess_1",
+            SessionUpdate::with_rest("config_option_update", options("plan")),
+            None,
+        );
+        core.flush_update_batch(2100);
+        assert_eq!(core.current_mode_id.as_deref(), Some("plan"));
+
+        // The V1 mode notification has no V2 counterpart: the bridge drops
+        // it, and so does this client.
+        core.on_update(
+            2101,
+            "sess_1",
+            SessionUpdate::with_rest(
+                "current_mode_update",
+                serde_json::Map::from_iter([("currentModeId".to_owned(), json!("code"))]),
+            ),
+            None,
+        );
+        core.flush_update_batch(2200);
+        assert_eq!(core.current_mode_id.as_deref(), Some("plan"));
+    }
+
+    #[test]
+    fn a_notice_update_is_routed_off_the_transcript() {
+        let mut core = connected_core();
+        core.on_update(
+            2000,
+            "sess_1",
+            SessionUpdate::with_rest(
+                "notice",
+                serde_json::Map::from_iter([
+                    ("severity".to_owned(), json!("warning")),
+                    ("title".to_owned(), json!("Plugins degraded")),
+                ]),
+            ),
+            None,
+        );
+        assert!(core.take_notices().is_empty(), "batched like every update");
+        core.flush_update_batch(2100);
+        assert_eq!(
+            core.take_notices(),
+            vec![NoticeInfo {
+                severity: "warning".to_owned(),
+                title: "Plugins degraded".to_owned(),
+                description: None,
+            }]
+        );
+        assert!(core.take_notices().is_empty());
+        assert!(core.messages.is_empty());
+    }
+
+    // ---- the turn is the snapshots' (tests/pending-flush-race.test.ts) ----
+
+    #[test]
+    fn a_started_answer_adopts_the_backend_id_and_the_echo_merges() {
+        let mut core = connected_core();
+        assert_eq!(core.send_prompt(2000, "hi", vec![]), SendOutcome::Ran);
+        let req = find_prompt(&mut core);
+        assert!(core.is_running && core.local_prompt_active);
+        assert!(
+            req.params().get("_meta").is_none(),
+            "no hint on a plain send"
+        );
+        assert!(core.take_wire().is_empty(), "no cancel, no queue read");
+
+        // The answer is the INSERTION ack, not the turn's end.
+        core.on_prompt_result(2005, &req, &started("msg_1"));
+        assert!(core.is_running, "the snapshots own the turn from here");
+        assert!(!core.local_prompt_active);
+        assert_eq!(ids(&core), vec!["msg_1"]);
+        assert_eq!(core.messages[0].mid.as_deref(), Some("msg_1"));
+
+        // The bridge echoes the inserted message under that id, then its
+        // fork cursor: neither opens a message.
+        core.on_update(2006, "sess_1", whole("user_message", "msg_1", "hi"), None);
+        core.on_update(2007, "sess_1", cursor_update("msg_1"), None);
+        core.flush_update_batch(2010);
+        assert_eq!(ids(&core), vec!["msg_1"]);
+
+        idle(&mut core, 2100, "sess_1");
+        assert!(!core.is_running);
+    }
+
+    // ---- turns this client started (the quit dialog's gate) ----
+
+    /// A prompt sent into an idle session makes the running turn ours from
+    /// the send, and it STAYS ours past the insertion answer (V2: the answer
+    /// is not the turn's end) until the session's idle snapshot.
+    #[test]
+    fn a_prompt_sent_into_an_idle_session_makes_the_turn_ours_until_it_goes_idle() {
+        let mut core = connected_core();
+        assert!(!core.own_turn_active(), "no prompt, no turn of ours");
+
+        assert_eq!(core.send_prompt(2000, "hi", vec![]), SendOutcome::Ran);
+        assert!(core.own_turn_active());
+        let req = find_prompt(&mut core);
+        core.on_prompt_result(2005, &req, &started("msg_1"));
+        assert!(
+            core.own_turn_active(),
+            "the insertion answer is not the turn's end"
+        );
+        assert_eq!(core.own_turn_sessions().collect::<Vec<_>>(), vec!["sess_1"]);
+
+        idle(&mut core, 2100, "sess_1");
+        assert!(!core.own_turn_active(), "the idle snapshot ends it");
+        assert_eq!(core.own_turn_sessions().count(), 0);
+    }
+
+    /// A running snapshot never makes a turn ours: one another client
+    /// started stays theirs however long it runs, and an input of ours that
+    /// merely joins it (guided) or the server queue (queued) starts no turn
+    /// of ours.
+    #[test]
+    fn a_turn_another_client_started_is_never_ours_even_when_our_input_joins_it() {
+        let mut core = connected_core();
+        running(&mut core, 2000, "sess_1");
+        assert!(!core.own_turn_active());
+
+        assert_eq!(core.send_prompt(2010, "and also", vec![]), SendOutcome::Ran);
+        assert!(!core.own_turn_active(), "nothing of ours started a turn");
+        let req = find_prompt(&mut core);
+        core.on_prompt_result(2015, &req, &delivered_as("guided"));
+        assert!(!core.own_turn_active());
+
+        assert_eq!(core.send_prompt(2020, "later", vec![]), SendOutcome::Ran);
+        let req = find_prompt(&mut core);
+        core.on_prompt_result(2025, &req, &delivered_as("queued"));
+        assert!(!core.own_turn_active());
+
+        // A prompt that found the session "running" in fact started the NEXT
+        // turn (the old one ended between our snapshot and the insertion):
+        // the answer says so, and that turn is ours whatever went before.
+        assert_eq!(core.send_prompt(2030, "next", vec![]), SendOutcome::Ran);
+        let req = find_prompt(&mut core);
+        core.on_prompt_result(2035, &req, &started("msg_n"));
+        assert!(core.own_turn_active());
+    }
+
+    /// A prompt sent into an idle session whose answer is `queued` takes the
+    /// session back out (the input joined the server queue — no turn of ours
+    /// runs); one sent BEHIND a running turn of ours leaves that turn ours.
+    #[test]
+    fn a_queued_answer_only_takes_an_idle_sent_prompt_back_out() {
+        let mut core = connected_core();
+
+        // Into an idle session, queued: nothing of ours runs.
+        assert_eq!(core.send_prompt(2000, "first", vec![]), SendOutcome::Ran);
+        let req = find_prompt(&mut core);
+        core.on_prompt_result(2005, &req, &delivered_as("queued"));
+        assert!(!core.own_turn_active());
+
+        // A turn of ours runs; a second prompt behind it is queued.
+        assert_eq!(core.send_prompt(2100, "mine", vec![]), SendOutcome::Ran);
+        let req = find_prompt(&mut core);
+        core.on_prompt_result(2105, &req, &started("msg_1"));
+        assert_eq!(core.send_prompt(2110, "behind", vec![]), SendOutcome::Ran);
+        let req = find_prompt(&mut core);
+        core.on_prompt_result(2115, &req, &delivered_as("queued"));
+        assert!(core.own_turn_active(), "the turn we started still runs");
+    }
+
+    /// A prompt of ours that never ran (refused) leaves no turn of ours
+    /// behind.
+    #[test]
+    fn a_prompt_that_never_ran_leaves_no_turn_of_ours() {
+        let mut core = connected_core();
+        assert_eq!(core.send_prompt(2000, "hi", vec![]), SendOutcome::Ran);
+        let req = find_prompt(&mut core);
+        assert_eq!(
+            core.on_prompt_failed(Some(&req), &err("backend still busy")),
+            Some(PromptFailure::Rejected("backend still busy".to_owned()))
+        );
+        assert!(!core.own_turn_active());
+    }
+
+    /// A prompt that MAY have run (the link died mid-request) is not ours to
+    /// write off: it stays a turn of ours until a snapshot settles the
+    /// session — the idle one the reconnect replay brings.
+    #[test]
+    fn a_prompt_lost_with_the_link_leaves_its_turn_to_the_replay() {
+        let mut core = connected_core();
+        assert_eq!(core.send_prompt(2100, "maybe", vec![]), SendOutcome::Ran);
+        let req = find_prompt(&mut core);
+        assert_eq!(
+            core.on_prompt_failed(Some(&req), &err("connection closed")),
+            Some(PromptFailure::Transport)
+        );
+        assert!(core.own_turn_active(), "the turn may have run");
+        idle(&mut core, 2200, "sess_1");
+        assert!(
+            !core.own_turn_active(),
+            "the replay's idle snapshot settles it"
+        );
+    }
+
+    /// The idle snapshot of the turn BEFORE ours can land while our prompt
+    /// is still unanswered: it must not lose the turn the prompt then
+    /// starts.
+    #[test]
+    fn an_idle_snapshot_racing_the_answer_does_not_lose_the_turn_we_started() {
+        let mut core = connected_core();
+        assert_eq!(core.send_prompt(2000, "hi", vec![]), SendOutcome::Ran);
+        let req = find_prompt(&mut core);
+
+        // The stale idle snapshot (the previous turn's end).
+        idle(&mut core, 2002, "sess_1");
+        assert!(!core.own_turn_active());
+
+        // The answer says the input started a turn: ours again, and the
+        // deferred settle clears the running flag only until the running
+        // snapshot of the new turn lands.
+        core.on_prompt_result(2005, &req, &started("msg_1"));
+        assert!(core.own_turn_active());
+        running(&mut core, 2006, "sess_1");
+        assert!(core.is_running && core.own_turn_active());
+
+        idle(&mut core, 2100, "sess_1");
+        assert!(!core.is_running && !core.own_turn_active());
+    }
+
+    #[test]
+    fn an_echo_applied_before_the_answer_does_not_open_a_second_bubble() {
+        let mut core = connected_core();
+        assert_eq!(
+            core.send_prompt(2000, "hi", vec![image()]),
+            SendOutcome::Ran
+        );
+        let req = find_prompt(&mut core);
+
+        // The bridge initiates the echo before it answers; a slow answer lets
+        // the coalescing batch apply it while the bubble still has its local id.
+        core.on_update(2001, "sess_1", whole("user_message", "msg_1", "hi"), None);
+        core.flush_update_batch(2120);
+        assert_eq!(ids(&core), vec!["m1", "msg_1"]);
+
+        core.on_prompt_result(2130, &req, &started("msg_1"));
+        assert_eq!(ids(&core), vec!["msg_1"]);
+        let bubble = &core.messages[0];
+        assert_eq!(bubble.mid.as_deref(), Some("msg_1"));
+        assert!(
+            matches!(
+                bubble.parts.as_slice(),
+                [ChatPart::Text { .. }, ChatPart::Image { .. }]
+            ),
+            "the bubble (image included) replaces the echo's text-only message"
+        );
+    }
+
+    #[test]
+    fn two_prompts_in_flight_each_keep_their_own_answer() {
+        let mut core = connected_core();
+        assert_eq!(core.send_prompt(2000, "A", vec![]), SendOutcome::Ran);
+        let req_a = find_prompt(&mut core);
+        // The follow-up goes straight to the server while A is unanswered.
+        assert_eq!(core.send_prompt(2010, "B", vec![]), SendOutcome::Ran);
+        let req_b = find_prompt(&mut core);
+        running(&mut core, 2015, "sess_1");
+
+        // B joined the server queue: its bubble goes, A's answer is still owed.
+        core.on_prompt_result(2020, &req_b, &delivered_as("queued"));
+        assert!(core.local_prompt_active, "A is still owed its answer");
+        assert!(core.is_running);
+        assert!(
+            core.pending_prompts.get("sess_1").is_none(),
+            "queued upstream, not here"
+        );
+        assert_eq!(expect_queue_get(&mut core), "sess_1");
+
+        // A started a turn: its id is adopted, the echo merges.
+        core.on_update(2025, "sess_1", whole("user_message", "msg_a", "A"), None);
+        core.on_prompt_result(2026, &req_a, &started("msg_a"));
+        assert!(!core.local_prompt_active);
+        core.flush_update_batch(2030);
+        assert_eq!(ids(&core), vec!["msg_a"]);
+        assert!(core.is_running, "the turn runs until its idle snapshot");
+        idle(&mut core, 2040, "sess_1");
+        assert!(!core.is_running);
+    }
+
+    #[test]
+    fn queued_and_guided_answers_retract_the_optimistic_bubble() {
+        let mut core = connected_core();
+        running(&mut core, 2000, "sess_1");
+
+        // An input typed during the turn goes straight to the server and
+        // lands in its queue: the item is the queue's to show.
+        assert_eq!(core.send_prompt(2010, "later", vec![]), SendOutcome::Ran);
+        let req = find_prompt(&mut core);
+        assert_eq!(core.messages.len(), 1);
+        core.on_prompt_result(2020, &req, &delivered_as("queued"));
+        assert!(core.messages.is_empty());
+        assert!(
+            core.is_running,
+            "the running turn is not this client's to settle"
+        );
+        assert_eq!(
+            expect_queue_get(&mut core),
+            "sess_1",
+            "the queue is re-read now, not on the next push"
+        );
+
+        // Guided into the running turn: no queue item, no re-read.
+        assert_eq!(core.send_prompt(2030, "steer", vec![]), SendOutcome::Ran);
+        let req = find_prompt(&mut core);
+        core.on_prompt_result(2040, &req, &delivered_as("guided"));
+        assert!(core.messages.is_empty());
+        assert!(core.take_wire().is_empty());
+        assert!(core.is_running);
+    }
+
+    #[test]
+    fn a_turn_that_ends_before_the_prompt_answer_settles_on_that_answer() {
+        let mut core = connected_core();
+        park(&mut core, 2000, "next");
+        assert_eq!(core.send_prompt(2010, "A", vec![]), SendOutcome::Ran);
+        let req = find_prompt(&mut core);
+        running(&mut core, 2020, "sess_1");
+
+        // The turn outruns its own answer.
+        idle(&mut core, 2030, "sess_1");
+        assert!(core.is_running, "the answer owns the settle");
+        assert_eq!(queue_texts(&core, "sess_1"), vec!["next"]);
+        core.on_prompt_result(2040, &req, &started("msg_a"));
+        let next = find_prompt(&mut core);
+        assert!(prompt_text(&next).contains("next"), "the settle flushed it");
+        // The settle sent it at once: its own prompt is the one in flight now.
+        assert_eq!(core.in_flight_prompts, vec![next.bubble_id.clone()]);
+        assert!(core.pending_prompts.get("sess_1").is_none());
+
+        // Two prompts of ours unanswered: the settle waits for the last one,
+        // whatever its delivery says.
+        core.on_prompt_result(2041, &next, &started("msg_n"));
+        assert_eq!(core.send_prompt(2100, "C", vec![]), SendOutcome::Ran);
+        let req_c = find_prompt(&mut core);
+        assert_eq!(core.send_prompt(2101, "D", vec![]), SendOutcome::Ran);
+        let req_d = find_prompt(&mut core);
+        idle(&mut core, 2102, "sess_1");
+        core.on_prompt_result(2103, &req_c, &started("msg_c"));
+        assert!(core.is_running, "D is still owed its answer");
+        core.on_prompt_result(2104, &req_d, &delivered_as("queued"));
+        assert!(!core.is_running && !core.local_prompt_active);
+    }
+
+    #[test]
+    fn the_idle_snapshot_ends_the_turn_feeds_the_readouts_and_caches_the_view() {
+        let mut core = connected_core();
+        running(&mut core, 2000, "sess_1");
+        assert!(core.is_running);
+        core.on_update(
+            2001,
+            "sess_1",
+            text_update("agent_message_chunk", Some("asst_a"), "answer"),
+            None,
+        );
+        assert!(
+            core.read_cache("sess_1")
+                .expect("snapshot cached")
+                .messages
+                .is_empty(),
+            "a running turn is not cached"
+        );
+
+        // 8000 / (1000 + 8000 + 1000) = 80%; 500 tokens over 4s = 125 tok/s.
+        idle_with(&mut core, 2100, "sess_1", usage_cached(), 4000.0, None);
+        assert!(!core.is_running);
+        assert_eq!(core.cache_hit, Some(80));
+        let ts = core.turn_stats.expect("turnStats set");
+        assert_eq!(ts.tps, 125.0);
+        assert_eq!(ts.output_tokens, 500);
+        assert_eq!(ts.seconds, 4.0);
+        // The trailing chunks were applied before the snapshot was taken.
+        let cached = core.read_cache("sess_1").expect("snapshot cached");
+        assert!(cached.messages.iter().any(|m| m.id == "asst_a"));
+    }
+
+    #[test]
+    fn llm_ms_is_the_tps_denominator_and_seconds_stays_wall() {
+        // ADR-0037 (bridge): `llmMs` — the LLM-only clock (wall time minus
+        // the union of tool-execution windows) — is the tps denominator;
+        // `seconds` keeps showing the wall duration.
+        let mut core = fresh_core_with_replay(resume_result(json!({})));
+        running(&mut core, 2000, "sess_1");
+        idle_with(
+            &mut core,
+            2100,
+            "sess_1",
+            json!({ "totalTokens": 1200, "inputTokens": 1000, "outputTokens": 200 }),
+            4000.0,       // wall would read 50 tok/s…
+            Some(1000.0), // …but only 1s was model time → 200 tok/s
+        );
+        let ts = core.turn_stats.expect("turnStats set");
+        assert_eq!(ts.tps, 200.0);
+        assert_eq!(ts.seconds, 4.0);
+        assert_eq!(ts.output_tokens, 200);
+
+        // An older bridge (no llmMs): the wall clock is the denominator again.
+        idle_with(
+            &mut core,
+            2400,
+            "sess_1",
+            json!({ "totalTokens": 1200, "inputTokens": 1000, "outputTokens": 200 }),
+            4000.0,
+            None,
+        );
+        assert_eq!(core.turn_stats.expect("turnStats set").tps, 50.0);
+    }
+
+    #[test]
+    fn a_turn_ending_elsewhere_counts_unread_and_feeds_no_readout_here() {
+        let mut core = connected_core();
+        running(&mut core, 2000, "sess_2");
+        assert!(!core.is_running);
+        assert!(core.session_states["sess_2"].running);
+        idle_with(&mut core, 2100, "sess_2", usage_cached(), 4000.0, None);
+        assert_eq!(core.unread["sess_2"], 1);
+        assert!(!core.session_states["sess_2"].running);
+        assert_eq!(core.cache_hit, None);
+        assert_eq!(core.turn_stats, None);
+    }
+
+    #[test]
+    fn a_failed_load_clears_the_running_state_its_loading_snapshot_raised() {
+        let mut core = SessionCore::new();
+        core.conn_open = true;
+        core.load_session("sess_1");
+        let req = expect_load(&mut core);
+
+        // The resume opens with the bridge's loading snapshot.
+        core.on_state_update(
+            1000,
+            "sess_1",
+            true,
+            Some(&StateInfo {
+                loading: Some(json!({ "stage": "storage", "phase": "hydrating" })),
+                ..StateInfo::default()
+            }),
+        );
+        assert!(core.is_running && core.loading_session);
+        core.on_load_failed(&req);
+        assert!(!core.is_running && !core.loading_session);
+        assert!(core.session_states.is_empty());
+    }
+
+    #[test]
+    fn the_idle_snapshot_that_closes_an_attach_is_not_a_finished_turn() {
+        let mut core = SessionCore::new();
+        core.conn_open = true;
+        core.load_session("sess_1");
+        let req = expect_load(&mut core);
+        let loading = StateInfo {
+            loading: Some(json!({ "stage": "resume" })),
+            ..StateInfo::default()
+        };
+
+        core.on_state_update(1000, "sess_1", true, Some(&loading));
+        assert!(core.is_running && core.loading_session);
+        assert!(
+            core.session_states.is_empty(),
+            "a load in flight is no running session on the list"
+        );
+        idle(&mut core, 1100, "sess_1");
+        land(&mut core, 1100, &req, resume_result(json!({})));
+        assert!(!core.is_running && !core.loading_session);
+        assert!(
+            core.session_states
+                .get("sess_1")
+                .is_none_or(|activity| activity.finished_at.is_none()),
+            "opening a session is not a turn that just ended"
+        );
+
+        // A turn watched running still reads as just finished.
+        running(&mut core, 1200, "sess_1");
+        idle(&mut core, 1300, "sess_1");
+        assert_eq!(core.session_states["sess_1"].finished_at, Some(1300));
+    }
+
+    #[test]
+    fn a_background_sessions_reattach_counts_as_no_unread() {
+        let mut core = connected_core();
+        let loading = StateInfo {
+            loading: Some(json!({ "stage": "resume" })),
+            ..StateInfo::default()
+        };
+
+        // Another tab's session re-attaches over this connection: its load
+        // and the idle that closes it change nothing for the user.
+        core.on_state_update(1000, "sess_2", true, Some(&loading));
+        idle(&mut core, 1100, "sess_2");
+        assert_eq!(core.unread.get("sess_2"), None);
+        assert!(core.session_states.get("sess_2").is_none());
+
+        // A turn of that session watched running still counts.
+        running(&mut core, 1200, "sess_2");
+        idle(&mut core, 1300, "sess_2");
+        assert_eq!(core.unread["sess_2"], 1);
+        assert_eq!(core.session_states["sess_2"].finished_at, Some(1300));
+    }
+
+    // ---- background work (V2) ----
+
+    /// A background-shaped update from its fields (`sessionUpdate` included).
+    fn bg(kind: &str, rest: Value) -> SessionUpdate {
+        SessionUpdate::with_rest(kind, rest.as_object().cloned().expect("an object"))
+    }
+
+    fn wire_err(message: &str, code: i64) -> AcpRequestError {
+        AcpRequestError(message.to_owned(), None, Some(code))
+    }
+
+    #[test]
+    fn background_updates_fold_into_the_view_and_a_workflow_card_still_lands_in_the_transcript() {
+        let mut core = connected_core();
+        core.on_update(
+            2000,
+            "sess_1",
+            bg(
+                "terminal_update",
+                json!({
+                    "terminalId": "call_b",
+                    "output": { "data": "" },
+                    "capabilities": { "cancel": {} },
+                    "_meta": { "zcode": { "taskId": "exec_1", "title": "npm test" } },
+                }),
+            ),
+            None,
+        );
+        assert_eq!(core.background_live_count("sess_1"), 1);
+        core.on_update(
+            2001,
+            "sess_1",
+            bg(
+                "terminal_output_chunk",
+                json!({ "terminalId": "call_b", "data": "bGluZSAxCg==" }),
+            ),
+            None,
+        );
+        // A workflow's registration is both background work and the ordinary
+        // card it updates: the view counts it, the transcript shows it.
+        core.on_update(
+            2002,
+            "sess_1",
+            bg(
+                "tool_call_update",
+                json!({
+                    "toolCallId": "call_wf",
+                    "title": "CreateWorkflow",
+                    "status": "in_progress",
+                    "capabilities": { "cancel": {} },
+                    "_meta": { "zcode": { "taskId": "run_42" } },
+                }),
+            ),
+            None,
+        );
+        assert_eq!(core.background_live_count("sess_1"), 2);
+        let tasks = core.background_tasks("sess_1");
+        assert_eq!(tasks[1].key(), "tool_call:call_wf");
+        assert!(
+            core.messages.is_empty(),
+            "nothing landed yet: updates batch"
+        );
+        core.flush_update_batch(2120);
+        assert_eq!(core.messages.len(), 1);
+        assert!(matches!(
+            &core.messages[0].parts[0],
+            ChatPart::ToolCall(card) if card.tool_call_id == "call_wf"
+        ));
+        assert_eq!(
+            core.background
+                .get("sess_1")
+                .map(|s| s.tasks[0].title().to_owned()),
+            Some("npm test".to_owned())
+        );
+
+        // The snapshot's list is the authority: the shell ended without its
+        // final update reaching this client, so the list no longer names it.
+        core.on_update(
+            2030,
+            "sess_1",
+            bg(
+                "state_update",
+                json!({ "state": "idle", "background": [{ "type": "tool_call", "toolCallId": "call_wf" }] }),
+            ),
+            None,
+        );
+        assert_eq!(core.background_live_count("sess_1"), 1);
+        assert_eq!(core.background_tasks("sess_1").len(), 1);
+    }
+
+    #[test]
+    fn a_subagents_rows_land_in_its_own_transcript_and_its_snapshots_are_no_activity() {
+        let mut core = connected_core();
+        let announced = || {
+            bg(
+                "subagent_update",
+                json!({
+                    "sessionId": "child_1",
+                    "title": "research the parser",
+                    "capabilities": { "cancel": {} },
+                    "state": { "state": "running" },
+                }),
+            )
+        };
+        core.on_update(2000, "sess_1", announced(), None);
+        assert_eq!(core.child_parent("child_1"), Some("sess_1"));
+        assert_eq!(core.background_live_count("sess_1"), 1);
+
+        core.on_update(
+            2001,
+            "child_1",
+            text_update("user_message_chunk", Some("msg_u1"), "check the file"),
+            None,
+        );
+        core.on_update(
+            2002,
+            "child_1",
+            text_update("agent_message_chunk", Some("msg_a1"), "looking"),
+            None,
+        );
+        // The child's own snapshots: no running state, no unread bubble.
+        core.on_state_update(2003, "child_1", true, None);
+        core.on_state_update(2004, "child_1", false, None);
+        assert!(core.session_states.is_empty());
+        assert!(core.unread.is_empty());
+        assert!(!core.is_running);
+
+        core.flush_update_batch(2120);
+        let rows = core
+            .child_transcript("child_1")
+            .expect("the child's transcript");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].role, ChatRole::User);
+        assert_eq!(rows[1].id, "msg_a1");
+        assert!(
+            core.messages.is_empty(),
+            "the parent's transcript never shows them"
+        );
+
+        // A re-announcement (a resume's replay) supersedes what was held —
+        // a row still queued for the child included.
+        core.on_update(
+            2130,
+            "child_1",
+            text_update("agent_message_chunk", Some("msg_a1"), "stale tail"),
+            None,
+        );
+        core.on_update(2131, "sess_1", announced(), None);
+        core.on_update(
+            2132,
+            "child_1",
+            text_update("user_message_chunk", Some("msg_u1"), "check the file"),
+            None,
+        );
+        core.flush_update_batch(2250);
+        let rows = core.child_transcript("child_1").expect("still held");
+        assert_eq!(rows.len(), 1, "rebuilt from the replay, not appended to");
+        assert_eq!(rows[0].parts.len(), 1);
+    }
+
+    #[test]
+    fn a_background_cancel_rides_the_wire_for_its_kind_and_the_answer_settles_the_control() {
+        let mut core = connected_core();
+        let shell = bg(
+            "terminal_update",
+            json!({
+                "terminalId": "call_b",
+                "output": { "data": "" },
+                "capabilities": { "cancel": {} },
+            }),
+        );
+        core.on_update(2000, "sess_1", shell, None);
+        let workflow = bg(
+            "tool_call_update",
+            json!({
+                "toolCallId": "call_wf",
+                "status": "in_progress",
+                "capabilities": { "cancel": {} },
+                "_meta": { "zcode": { "taskId": "run_42" } },
+            }),
+        );
+        core.on_update(2001, "sess_1", workflow, None);
+        core.on_update(
+            2002,
+            "sess_1",
+            bg(
+                "subagent_update",
+                json!({
+                    "sessionId": "child_1",
+                    "title": "research the parser",
+                    "capabilities": { "cancel": {} },
+                    "state": { "state": "running" },
+                }),
+            ),
+            None,
+        );
+        let task = |core: &SessionCore, key: &str| {
+            core.background_tasks("sess_1")
+                .iter()
+                .find(|t| t.key() == key)
+                .cloned()
+                .expect("the task")
+        };
+
+        // A shell cancels through its terminal, a workflow run through its
+        // tool call, a subagent through its own session/cancel. Each request
+        // carries the item as it stood when it was sent.
+        let shell = task(&core, "terminal:call_b");
+        let run = task(&core, "tool_call:call_wf");
+        assert!(core.cancel_background(&shell));
+        assert!(core.cancel_background(&run));
+        assert!(core.cancel_background(&task(&core, "subagent:child_1")));
+        let wire = [
+            WireRequest::CancelBackground {
+                session_id: "sess_1".to_owned(),
+                method: "terminal/cancel",
+                params: json!({ "terminalId": "call_b" }),
+                task: shell,
+            },
+            WireRequest::CancelBackground {
+                session_id: "sess_1".to_owned(),
+                method: "tool_call/cancel",
+                params: json!({ "toolCallId": "call_wf" }),
+                task: run,
+            },
+            WireRequest::CancelTurn {
+                session_id: "child_1".to_owned(),
+            },
         ];
-        rows.iter()
-            .map(|(kind, mid, text)| {
-                let u = text_update(kind, Some(mid), text);
-                if marker { marked(u) } else { u }
-            })
-            .collect()
+        assert_eq!(core.take_wire(), wire);
+        // Handed over: a second click cannot race a second request.
+        assert!(!core.cancel_background(&task(&core, "terminal:call_b")));
+        assert!(core.take_wire().is_empty());
+
+        // Accepted: the final update confirms; the control stays away.
+        assert_eq!(
+            core.on_background_cancel_result(&task(&core, "terminal:call_b"), Ok(&json!({}))),
+            BackgroundCancelOutcome::Accepted
+        );
+        assert!(!task(&core, "terminal:call_b").cancellable());
+        // Refused otherwise: the control comes back.
+        assert_eq!(
+            core.on_background_cancel_result(
+                &task(&core, "subagent:child_1"),
+                Err(&wire_err("boom", -32603))
+            ),
+            BackgroundCancelOutcome::Refused
+        );
+        assert!(task(&core, "subagent:child_1").cancellable());
+        // Unknown or already finished: the item leaves the list.
+        assert_eq!(
+            core.on_background_cancel_result(
+                &task(&core, "tool_call:call_wf"),
+                Err(&wire_err("no such background work", -32602))
+            ),
+            BackgroundCancelOutcome::Gone
+        );
+        assert!(core
+            .background_tasks("sess_1")
+            .iter()
+            .all(|t| t.key() != "tool_call:call_wf"));
+
+        // An item that is not cancellable any more, or that the session no
+        // longer lists, sends nothing.
+        let shell = task(&core, "terminal:call_b");
+        core.dismiss_background("sess_1", "terminal:call_b");
+        assert!(!core.cancel_background(&shell), "nor does a dismissed one");
+        core.dismiss_background("sess_1", "terminal:call_b");
+        assert_eq!(core.background_tasks("sess_1").len(), 1);
+    }
+
+    #[test]
+    fn switching_sessions_forgets_background_work_and_a_reload_of_the_same_one_keeps_it() {
+        let mut core = connected_core();
+        core.on_update(
+            2000,
+            "sess_1",
+            bg(
+                "terminal_update",
+                json!({ "terminalId": "call_b", "output": { "data": "" } }),
+            ),
+            None,
+        );
+        assert_eq!(core.background_live_count("sess_1"), 1);
+
+        // The reconnect re-attach of the same session keeps the view (the
+        // resume then replays the live items over it).
+        core.load_session_as("sess_1", LoadIntent::Auto);
+        assert_eq!(core.background_live_count("sess_1"), 1);
+
+        // Another conversation on the tab: everything goes.
+        core.load_session_as("sess_2", LoadIntent::User);
+        assert!(core.background.is_empty());
+        assert!(core.child_transcripts.is_empty());
+        assert!(core.child_parent.is_empty());
+    }
+
+    // ---- the outbox vs the server queue ----
+
+    #[test]
+    fn send_prompt_parks_what_cannot_reach_the_server_queue() {
+        let mut core = connected_core();
+
+        // Idle: text starts a turn at once, and so does an image draft.
+        assert_eq!(core.send_prompt(2000, "plain", vec![]), SendOutcome::Ran);
+        let req = find_prompt(&mut core);
+        core.on_prompt_result(2001, &req, &started("msg_1"));
+        idle(&mut core, 2002, "sess_1");
+        assert_eq!(
+            core.send_prompt(2010, "shot", vec![image()]),
+            SendOutcome::Ran
+        );
+        let req = find_prompt(&mut core);
+        core.on_prompt_result(2011, &req, &started("msg_2"));
+        idle(&mut core, 2012, "sess_1");
+
+        // Under a running turn an image draft cannot ride the queued path
+        // (it is text-only upstream): it waits in the outbox, text does not.
+        running(&mut core, 2020, "sess_1");
+        assert_eq!(core.send_prompt(2021, "later", vec![]), SendOutcome::Ran);
+        let req = find_prompt(&mut core);
+        core.on_prompt_result(2022, &req, &delivered_as("guided"));
+        assert_eq!(
+            core.send_prompt(2023, "shot again", vec![image()]),
+            SendOutcome::Queued
+        );
+        assert_eq!(queue_texts(&core, "sess_1"), vec!["shot again"]);
+        idle(&mut core, 2030, "sess_1");
+        let req = find_prompt(&mut core);
+        assert!(prompt_text(&req).contains("image"), "the settle sends it");
+        core.on_prompt_result(2031, &req, &started("msg_3"));
+        idle(&mut core, 2032, "sess_1");
+
+        // While history replays nothing is sent…
+        core.loading_session = true;
+        assert_eq!(
+            core.send_prompt(2040, "mid-replay", vec![]),
+            SendOutcome::Queued
+        );
+        core.loading_session = false;
+        // …nor while the socket is down.
+        core.conn_open = false;
+        assert_eq!(
+            core.send_prompt(2050, "asleep", vec![]),
+            SendOutcome::Queued
+        );
+        core.conn_open = true;
+        assert_eq!(queue_texts(&core, "sess_1"), vec!["mid-replay", "asleep"]);
+        core.discard_pending(0);
+        core.discard_pending(0);
+
+        // A paused queue holding items wants a choice first.
+        core.on_queue_view(2060, "sess_1", &queue_view("sess_1", "choice", &["q_1"]));
+        assert_eq!(core.send_prompt(2061, "held", vec![]), SendOutcome::Held);
+        assert_eq!(queue_texts(&core, "sess_1"), vec!["held"]);
+
+        // A routing that queues frees the held text — upstream queues it…
+        core.on_queue_view(2070, "sess_1", &queue_view("sess_1", "enqueue", &["q_1"]));
+        let req = find_prompt(&mut core);
+        assert!(
+            prompt_text(&req).contains("held"),
+            "the held draft goes out once the routing frees it"
+        );
+        core.on_prompt_result(2072, &req, &delivered_as("queued"));
+        assert_eq!(expect_queue_get(&mut core), "sess_1");
+        // …but an image draft cannot ride it.
+        assert_eq!(
+            core.send_prompt(2073, "queued shot", vec![image()]),
+            SendOutcome::Queued
+        );
+        assert_eq!(queue_texts(&core, "sess_1"), vec!["queued shot"]);
+
+        // No session at all.
+        core.active_session_id = None;
+        assert_eq!(
+            core.send_prompt(2080, "nowhere", vec![]),
+            SendOutcome::NoSession
+        );
+    }
+
+    #[test]
+    fn the_outbox_flushes_one_head_per_settle_and_only_when_the_routing_allows_it() {
+        let mut core = connected_core();
+        park(&mut core, 2050, "first");
+        park(&mut core, 2051, "second");
+
+        // A settled attach flushes the head only: the next head waits for
+        // that prompt's turn (sent right behind it, upstream would queue it).
+        core.load_session("sess_1");
+        let req0 = expect_load(&mut core);
+        assert_eq!(req0.limit, 0);
+        land(&mut core, 2100, &req0, resume_result(json!({})));
+        let req30 = expect_load(&mut core);
+        assert_eq!(req30.limit, REPLAY_TAIL_LIMIT);
+        land(&mut core, 2200, &req30, resume_result(json!({})));
+        let req = find_prompt(&mut core);
+        assert!(prompt_text(&req).contains("first"));
+        assert_eq!(queue_texts(&core, "sess_1"), vec!["second"]);
+        // The answer is not the turn's end: nothing flushes yet.
+        core.on_prompt_result(2201, &req, &started("msg_1"));
+        assert_eq!(queue_texts(&core, "sess_1"), vec!["second"]);
+        idle(&mut core, 2300, "sess_1");
+        let req = find_prompt(&mut core);
+        assert!(prompt_text(&req).contains("second"));
+        assert!(core.pending_prompts.get("sess_1").is_none());
+        core.on_prompt_result(2301, &req, &started("msg_2"));
+        idle(&mut core, 2350, "sess_1");
+
+        // An image head waits for a session that starts a turn with it: a
+        // routing that would queue it holds the whole outbox…
+        core.conn_open = false;
+        assert_eq!(
+            core.send_prompt(2400, "shot", vec![image()]),
+            SendOutcome::Queued
+        );
+        assert_eq!(
+            core.send_prompt(2401, "behind", vec![]),
+            SendOutcome::Queued
+        );
+        core.conn_open = true;
+        core.on_queue_view(2402, "sess_1", &queue_view("sess_1", "enqueue", &["q_1"]));
+        assert!(
+            core.take_wire().is_empty(),
+            "an image head cannot ride a queue that would park it"
+        );
+        assert_eq!(queue_texts(&core, "sess_1"), vec!["shot", "behind"]);
+
+        // …a routing that starts a turn now releases it (and only it).
+        core.on_queue_view(2410, "sess_1", &queue_view("sess_1", "startNow", &[]));
+        let req = find_prompt(&mut core);
+        assert!(prompt_text(&req).contains("image"));
+        assert_eq!(queue_texts(&core, "sess_1"), vec!["behind"]);
+        core.on_prompt_result(2411, &req, &started("msg_3"));
+
+        // A paused queue holding items wants the user's choice first: even
+        // the settle of the running turn sends nothing.
+        core.on_queue_view(2420, "sess_1", &queue_view("sess_1", "choice", &["q_1"]));
+        assert!(core.take_wire().is_empty());
+        idle(&mut core, 2430, "sess_1");
+        assert!(core.take_wire().is_empty());
+        assert_eq!(queue_texts(&core, "sess_1"), vec!["behind"]);
+        core.on_queue_view(2440, "sess_1", &queue_view("sess_1", "startNow", &[]));
+        let req = find_prompt(&mut core);
+        assert!(prompt_text(&req).contains("behind"));
+        assert!(core.pending_prompts.get("sess_1").is_none());
     }
 
     // ---- tests/pending-queue.test.ts ----
@@ -1870,21 +3883,19 @@ mod tests {
         );
         assert_eq!(core.pending_prompts["sess_1"].len(), 1);
 
-        // Reconnect path: attach -> loadSession -> flush. The cached sess_1
-        // paints and reconciles; `{}` again means no meta -> moved history ->
-        // the full tail replay -> Done -> flush.
+        // Reconnect path: attach -> resume -> flush. The cached sess_1
+        // paints and reconciles; no meta -> moved history -> the full tail
+        // replay -> settled -> flush.
         core.conn_open = true;
         core.load_session("sess_1");
         let req0 = expect_load(&mut core);
         assert_eq!(req0.limit, 0);
-        core.on_load_result(2100, &req0, &json!({}));
+        land(&mut core, 2100, &req0, resume_result(json!({})));
         let req30 = expect_load(&mut core);
         assert_eq!(req30.limit, REPLAY_TAIL_LIMIT);
-        core.on_load_result(2200, &req30, &json!({}));
+        land(&mut core, 2200, &req30, resume_result(json!({})));
         let prompt = find_prompt(&mut core);
-        assert!(serde_json::to_string(&prompt.prompt)
-            .unwrap()
-            .contains("typed while asleep"));
+        assert!(prompt_text(&prompt).contains("typed while asleep"));
         assert!(core.pending_prompts.get("sess_1").is_none());
     }
 
@@ -1892,20 +3903,16 @@ mod tests {
     fn edit_pending_returns_the_draft_and_keeps_queue_order() {
         let mut core = connected_core();
 
-        core.is_running = true;
+        core.conn_open = false;
         assert_eq!(
-            core.send_prompt(
-                2000,
-                "first",
-                vec![AttachmentDraft {
-                    mime_type: "image/png".into(),
-                    data: "aGk=".into(),
-                }],
-            ),
+            core.send_prompt(2000, "first", vec![image()]),
             SendOutcome::Queued
         );
-        assert_eq!(core.send_prompt(2100, "second", vec![]), SendOutcome::Queued);
-        core.is_running = false;
+        assert_eq!(
+            core.send_prompt(2100, "second", vec![]),
+            SendOutcome::Queued
+        );
+        core.conn_open = true;
 
         let prefill = core.edit_pending(0).expect("draft returned");
         assert_eq!(queue_texts(&core, "sess_1"), vec!["second"]);
@@ -1916,47 +3923,143 @@ mod tests {
     }
 
     #[test]
-    fn force_send_pending_index_targets_that_bubble_not_the_queue_head() {
+    fn back_to_back_prompts_stay_separate_bubbles_even_with_no_assistant_turn_between() {
         let mut core = connected_core();
 
-        // A runs (response held by the fake bridge); B and C queue behind it.
-        assert_eq!(core.send_prompt(2000, "A", vec![]), SendOutcome::Ran);
-        assert!(core.is_running);
+        // B was typed while the link was down; A goes out first.
+        park(&mut core, 2000, "B");
+        assert_eq!(core.send_prompt(2010, "A", vec![]), SendOutcome::Ran);
         let req_a = find_prompt(&mut core);
-        core.send_prompt(2100, "B", vec![]);
-        core.send_prompt(2200, "C", vec![]);
 
-        // Target the THIRD bubble: C moves to the front and the running turn
-        // cancels; A's settle then flushes C out, B stays queued.
+        // A settles with ZERO assistant output: the flush must still open a
+        // NEW user bubble for B — not append B onto A's bubble.
+        core.on_prompt_result(2020, &req_a, &started("msg_a"));
+        idle(&mut core, 2030, "sess_1");
+        let req_b = find_prompt(&mut core);
+        core.on_prompt_result(2040, &req_b, &started("msg_b"));
+
+        let users: Vec<&ChatMessage> = core
+            .messages
+            .iter()
+            .filter(|m| m.role == ChatRole::User)
+            .collect();
+        assert_eq!(users.len(), 2);
+        let first = serde_json::to_string(&users[0].parts).unwrap();
+        let second = serde_json::to_string(&users[1].parts).unwrap();
+        assert!(first.contains("A"));
+        assert!(second.contains("B"));
+        assert_ne!(users[0].id, users[1].id);
+        assert_eq!(ids(&core), vec!["msg_a", "msg_b"]);
+    }
+
+    #[test]
+    fn a_parked_followup_lands_after_the_running_turns_content() {
+        let mut core = connected_core();
+        park(&mut core, 2000, "B");
+        assert_eq!(core.send_prompt(2010, "A", vec![]), SendOutcome::Ran);
+        let req_a = find_prompt(&mut core);
+        assert!(core.is_running);
+
+        // One wire burst — the turn's trailing chunks, the idle snapshot,
+        // then the insertion answer, back-to-back inside the coalescing
+        // window.
+        core.on_update(
+            2200,
+            "sess_1",
+            text_update("agent_message_chunk", Some("asst_a"), "HEAD-OF-TURN-A"),
+            None,
+        );
+        core.on_update(
+            2201,
+            "sess_1",
+            text_update("agent_message_chunk", Some("asst_a"), "-TAIL-OF-TURN-A"),
+            None,
+        );
+        idle(&mut core, 2202, "sess_1");
+        core.on_prompt_result(2203, &req_a, &started("msg_a"));
+
+        // B was flushed and sent; let its own turn settle.
+        let req_b = find_prompt(&mut core);
+        core.on_prompt_result(2210, &req_b, &started("msg_b"));
+
+        let user_a = idx_of(&core, "\"A\"").expect("A bubble");
+        let user_b = idx_of(&core, "\"B\"").expect("B bubble");
+        let head_a = idx_of(&core, "HEAD-OF-TURN-A").expect("head chunk");
+        let tail_a = idx_of(&core, "-TAIL-OF-TURN-A").expect("tail chunk");
+
+        // B must be its own message (not merged into A's bubble), and it
+        // must come after ALL of turn A's content.
+        assert_eq!(user_a, 0);
+        assert!(user_b > user_a);
+        assert!(user_b > head_a);
+        assert!(user_b > tail_a);
+    }
+
+    #[test]
+    fn force_send_targets_that_draft_not_the_queue_head() {
+        let mut core = connected_core();
+
+        // A runs (ours, unanswered); B and C are image drafts waiting behind it.
+        assert_eq!(core.send_prompt(2000, "A", vec![]), SendOutcome::Ran);
+        let req_a = find_prompt(&mut core);
         assert_eq!(
-            core.force_send_pending(2300, Some(2)),
+            core.send_prompt(2010, "B", vec![image()]),
+            SendOutcome::Queued
+        );
+        assert_eq!(
+            core.send_prompt(2011, "C", vec![image()]),
+            SendOutcome::Queued
+        );
+
+        // Target C: it moves to the front and the running turn is cancelled;
+        // A's answer then settles the turn and flushes C, B stays queued.
+        assert_eq!(
+            core.force_send_pending(2300, Some(1)),
             ForceSendOutcome::ReorderedAndCancelled
         );
         assert!(matches!(
             core.take_wire().as_slice(),
-            [WireRequest::CancelTurn { .. }]
+            [WireRequest::CancelTurn { session_id }] if session_id == "sess_1"
         ));
         assert_eq!(queue_texts(&core, "sess_1"), vec!["C", "B"]);
 
-        core.on_prompt_result(2400, &req_a, &json!({}));
+        // The cancel's idle snapshot lands before the answer: the settle
+        // waits for the answer, nothing is sent underneath our own prompt.
+        idle(&mut core, 2310, "sess_1");
+        assert!(core.is_running);
+        assert_eq!(queue_texts(&core, "sess_1"), vec!["C", "B"]);
+
+        core.on_prompt_result(2320, &req_a, &started("msg_a"));
         let req_c = find_prompt(&mut core);
-        assert!(serde_json::to_string(&req_c.prompt).unwrap().contains("C"));
+        assert!(prompt_text(&req_c).contains("image"));
+        assert_eq!(
+            core.in_flight_prompts,
+            vec![req_c.bubble_id.clone()],
+            "C's turn is the running one now"
+        );
+        assert!(core.force_send_stall.is_none());
+        assert!(core.take_wire().is_empty());
         assert_eq!(queue_texts(&core, "sess_1"), vec!["B"]);
     }
 
     #[test]
-    fn force_send_pending_flushes_now_under_a_foreign_turn() {
+    fn force_send_under_a_turn_nobody_here_drove_flushes_now() {
         let mut core = connected_core();
 
-        // A restored/attached turn runs on ANOTHER connection: running flag
-        // up, but no prompt of ours in flight — its settle (prompt response
-        // or a cx-targeted turnState end) never reaches this client.
-        core.is_running = true;
-        assert_eq!(core.send_prompt(2100, "B", vec![]), SendOutcome::Queued);
-        assert_eq!(core.send_prompt(2200, "C", vec![]), SendOutcome::Queued);
+        // A turn driven from ANOTHER client: its snapshots are all this
+        // client sees — no prompt of ours is owed an answer here.
+        running(&mut core, 2000, "sess_1");
+        assert_eq!(
+            core.send_prompt(2010, "B", vec![image()]),
+            SendOutcome::Queued
+        );
+        assert_eq!(
+            core.send_prompt(2011, "C", vec![image()]),
+            SendOutcome::Queued
+        );
 
-        // Force-send B: cancel the foreign turn AND put B on the wire now —
-        // waiting for a settle that cannot arrive here dead-ended the queue.
+        // Force-send B: the image draft cannot preempt, so the turn is
+        // cancelled and B goes out at once.
         assert_eq!(core.force_send_pending(2300, None), ForceSendOutcome::Sent);
         let wire = core.take_wire();
         assert!(matches!(
@@ -1970,82 +4073,159 @@ mod tests {
         assert!(core.is_running && core.local_prompt_active);
         assert_eq!(queue_texts(&core, "sess_1"), vec!["C"]);
 
-        // The new turn is ours: its own settle flushes C and the queue
-        // drains without any foreign signal.
-        core.on_prompt_result(2400, &req_b, &json!({}));
+        // B's own turn settles through its idle snapshot: C follows.
+        core.on_prompt_result(2400, &req_b, &started("msg_b"));
+        assert!(core.is_running, "an answer is not the turn's end");
+        idle(&mut core, 2500, "sess_1");
         let req_c = find_prompt(&mut core);
-        assert!(serde_json::to_string(&req_c.prompt).unwrap().contains("C"));
+        assert!(prompt_text(&req_c).contains("image"));
         assert!(core.pending_prompts.get("sess_1").is_none());
     }
 
     #[test]
-    fn a_cancelled_turn_that_never_settles_releases_the_queue_instead_of_wedging() {
+    fn a_parked_text_draft_preempts_on_the_server_without_a_cancel() {
         let mut core = connected_core();
 
-        // A runs (our own turn), B queues behind it.
+        // Typed while the socket was down; the link returns to a running turn.
+        park(&mut core, 2000, "urgent");
+        running(&mut core, 2010, "sess_1");
+        assert_eq!(core.force_send_pending(2020, None), ForceSendOutcome::Sent);
+        let req = find_prompt(&mut core);
+        assert_eq!(
+            req.params()["_meta"]["zcode"]["requestedDelivery"],
+            json!("startNow")
+        );
+        assert!(core.pending_prompts.get("sess_1").is_none());
+        assert!(
+            core.take_wire().is_empty(),
+            "no cancel: upstream's send-now is one atomic step"
+        );
+        core.on_prompt_result(2030, &req, &started("msg_u"));
+        idle(&mut core, 2040, "sess_1");
+
+        // On an idle session the parked head simply goes out, hints and all absent.
+        park(&mut core, 2050, "plain");
+        assert_eq!(
+            core.force_send_pending(2060, Some(0)),
+            ForceSendOutcome::Sent
+        );
+        let req = find_prompt(&mut core);
+        assert!(req.params().get("_meta").is_none());
+    }
+
+    #[test]
+    fn a_cancelled_turn_whose_answer_never_comes_releases_the_queue_instead_of_wedging() {
+        let mut core = connected_core();
+
+        // A runs (ours, unanswered); B is an image draft waiting behind it.
         assert_eq!(core.send_prompt(2000, "A", vec![]), SendOutcome::Ran);
         let _req_a = find_prompt(&mut core);
-        core.send_prompt(2100, "B", vec![]);
+        assert_eq!(
+            core.send_prompt(2010, "B", vec![image()]),
+            SendOutcome::Queued
+        );
 
         // Force-send B: our own turn is cancelled and the settle-flush is
-        // supposed to send B. The prompt response never comes back to this
-        // connection (the bridge answered the cancel while the turn was
-        // already finalising), so nothing moves.
+        // supposed to send B. A's answer never comes back to this connection
+        // (it can be lost with a link change), so nothing moves.
         assert_eq!(
             core.force_send_pending(2300, None),
             ForceSendOutcome::ReorderedAndCancelled
         );
         assert!(core.is_running && core.local_prompt_active);
         assert_eq!(queue_texts(&core, "sess_1"), vec!["B"]);
-
-        // Before the deadline the guard holds (a slow-but-alive settle must
-        // still win).
-        assert!(!core.poll_force_send_stall(2300 + FORCE_SEND_STALL_MS - 1));
-        assert_eq!(queue_texts(&core, "sess_1"), vec!["B"]);
-
-        // The response keeps not arriving. Drive the release branch
-        // directly here (every production path that clears the local flag
-        // also disarms the guard — the reachable wedge is the two-window
-        // one the next test pins): the guard releases the queue so B
-        // actually goes out.
-        core.local_prompt_active = false;
-        assert!(core.poll_force_send_stall(2300 + FORCE_SEND_STALL_MS));
-        let req_b = find_prompt(&mut core);
-        assert!(serde_json::to_string(&req_b.prompt).unwrap().contains("B"));
-        assert!(core.is_running && core.local_prompt_active);
-        assert!(core.pending_prompts.get("sess_1").is_none());
-
-        // The guard is one-shot: a later tick does not re-settle this turn.
-        assert!(!core.poll_force_send_stall(2300 + FORCE_SEND_STALL_MS * 2));
-    }
-
-    #[test]
-    fn a_live_local_turn_gets_one_rearm_then_releases() {
-        let mut core = connected_core();
-
-        assert_eq!(core.send_prompt(2000, "A", vec![]), SendOutcome::Ran);
-        let _req_a = find_prompt(&mut core);
-        core.send_prompt(2100, "B", vec![]);
-        assert_eq!(
-            core.force_send_pending(2300, None),
-            ForceSendOutcome::ReorderedAndCancelled
-        );
         let first = 2300 + FORCE_SEND_STALL_MS;
 
-        // Our prompt is still flagged in flight at the first deadline: the
-        // guard extends the window once instead of releasing a live turn.
-        assert!(core.local_prompt_active);
+        // Before the deadline the guard holds (a slow-but-alive answer must
+        // still win), and a prompt still flagged in flight gets ONE re-arm.
+        assert!(!core.poll_force_send_stall(first - 1));
         assert!(!core.poll_force_send_stall(first));
         assert!(core.is_running && core.local_prompt_active);
         assert_eq!(queue_texts(&core, "sess_1"), vec!["B"]);
 
-        // Still flagged at the SECOND deadline: the response is lost, not
+        // Still flagged at the SECOND deadline: the answer is lost, not
         // slow. Releasing is the only way the queue ever moves again — and
         // it is safe, because session/prompt preempts whatever the bridge is
         // still running.
         assert!(core.poll_force_send_stall(first + FORCE_SEND_STALL_MS));
         let req_b = find_prompt(&mut core);
-        assert!(serde_json::to_string(&req_b.prompt).unwrap().contains("B"));
+        assert!(prompt_text(&req_b).contains("image"));
+        assert!(core.is_running && core.local_prompt_active);
+        assert!(core.pending_prompts.get("sess_1").is_none());
+
+        // The guard is one-shot: a later tick does not re-settle this turn.
+        assert!(!core.poll_force_send_stall(first + FORCE_SEND_STALL_MS * 3));
+    }
+
+    #[test]
+    fn a_late_answer_from_an_abandoned_prompt_cannot_touch_the_newer_turn() {
+        let mut core = connected_core();
+
+        // A runs (ours, unanswered); B and C are image drafts waiting behind it.
+        assert_eq!(core.send_prompt(2000, "A", vec![]), SendOutcome::Ran);
+        let req_a = find_prompt(&mut core);
+        assert_eq!(
+            core.send_prompt(2010, "B", vec![image()]),
+            SendOutcome::Queued
+        );
+        assert_eq!(
+            core.send_prompt(2011, "C", vec![image()]),
+            SendOutcome::Queued
+        );
+        assert_eq!(
+            core.force_send_pending(2300, Some(1)),
+            ForceSendOutcome::ReorderedAndCancelled
+        );
+        assert_eq!(queue_texts(&core, "sess_1"), vec!["C", "B"]);
+
+        // A's answer never arrives: the stall guard releases the queue and C
+        // goes out — C's prompt is now the one in flight.
+        let first = 2300 + FORCE_SEND_STALL_MS;
+        assert!(!core.poll_force_send_stall(first));
+        assert!(core.poll_force_send_stall(first + FORCE_SEND_STALL_MS));
+        let req_c = find_prompt(&mut core);
+        assert!(core.is_running && core.local_prompt_active);
+        assert_eq!(
+            queue_texts(&core, "sess_1"),
+            vec!["B"],
+            "the head went out, B keeps its turn"
+        );
+
+        // NOW A's abandoned answer finally lands. It must not settle C.
+        let late = first + FORCE_SEND_STALL_MS + 100;
+        core.on_prompt_result(late, &req_a, &started("msg_a"));
+        assert!(
+            core.is_running,
+            "a late answer must not settle the newer turn"
+        );
+        assert!(core.local_prompt_active);
+        assert_eq!(
+            core.in_flight_prompts,
+            vec![req_c.bubble_id.clone()],
+            "the newer turn still owns the in-flight slot"
+        );
+
+        // Its late FAILURE neither requeues A's draft nor settles C.
+        assert_eq!(
+            core.on_prompt_failed(Some(&req_a), &err("already running")),
+            None
+        );
+        assert!(core.is_running && core.local_prompt_active);
+        assert_eq!(
+            queue_texts(&core, "sess_1"),
+            vec!["B"],
+            "the abandoned draft must not come back"
+        );
+        assert_eq!(core.in_flight_prompts, vec![req_c.bubble_id.clone()]);
+
+        // C's own answer adopts its id; its idle snapshot settles the turn
+        // and B follows — B's turn is the running one from then on.
+        core.on_prompt_result(late + 200, &req_c, &started("msg_c"));
+        assert!(!core.local_prompt_active && core.is_running);
+        idle(&mut core, late + 300, "sess_1");
+        let req_b = find_prompt(&mut core);
+        assert!(prompt_text(&req_b).contains("image"));
+        assert_eq!(core.in_flight_prompts, vec![req_b.bubble_id.clone()]);
         assert!(core.pending_prompts.get("sess_1").is_none());
     }
 
@@ -2053,16 +4233,14 @@ mod tests {
     fn a_refused_force_send_says_why() {
         let mut core = connected_core();
 
-        // Empty queue.
+        // Neither the outbox nor the server queue holds anything.
         assert_eq!(
             core.force_send_pending(2000, None),
             ForceSendOutcome::Refused(ForceSendRefusal::EmptyQueue)
         );
 
         // Replaying: no turn to interrupt, the load's settle flushes.
-        core.is_running = true;
-        core.send_prompt(2100, "x", vec![]);
-        core.is_running = false;
+        park(&mut core, 2010, "x");
         core.loading_session = true;
         assert_eq!(
             core.force_send_pending(2200, None),
@@ -2076,6 +4254,7 @@ mod tests {
             core.force_send_pending(2300, None),
             ForceSendOutcome::Refused(ForceSendRefusal::Disconnected)
         );
+        assert_eq!(core.pending_prompts["sess_1"].len(), 1);
 
         // No session at all.
         core.active_session_id = None;
@@ -2086,212 +4265,452 @@ mod tests {
     }
 
     #[test]
-    fn a_late_response_from_an_abandoned_turn_cannot_settle_the_new_one() {
+    fn a_rejected_prompt_goes_back_to_the_head_of_the_outbox_and_names_its_reason() {
         let mut core = connected_core();
-
-        // A runs (ours), B queues. Force-send B: A is cancelled, and the
-        // store waits on A's prompt response to release B.
-        assert_eq!(core.send_prompt(2000, "A", vec![]), SendOutcome::Ran);
-        let req_a = find_prompt(&mut core);
-        core.send_prompt(2100, "B", vec![]);
-        assert_eq!(
-            core.force_send_pending(2300, None),
-            ForceSendOutcome::ReorderedAndCancelled
-        );
-
-        // A's response never arrives, so the stall guard releases the turn and
-        // B goes out — B is now the in-flight prompt.
-        core.local_prompt_active = false;
-        assert!(core.poll_force_send_stall(2300 + FORCE_SEND_STALL_MS));
-        let req_b = find_prompt(&mut core);
-        assert!(serde_json::to_string(&req_b.prompt).unwrap().contains("B"));
-        assert!(core.is_running && core.local_prompt_active);
-
-        // NOW A's abandoned response finally lands. It must not settle B:
-        // B is still running, still local, still the in-flight prompt.
-        core.on_prompt_result(2500, &req_a, &json!({}));
-        assert!(
-            core.is_running,
-            "a late response must not settle the newer turn"
-        );
-        assert!(core.local_prompt_active);
-        assert_eq!(
-            core.in_flight_prompt.as_deref(),
-            Some(req_b.bubble_id.as_str()),
-            "the newer turn still owns the in-flight slot"
-        );
-
-        // The real settle (B's own response) still works.
-        core.on_prompt_result(2600, &req_b, &json!({}));
-        assert!(!core.is_running && !core.local_prompt_active);
-        assert!(core.in_flight_prompt.is_none());
-    }
-
-    #[test]
-    fn a_late_failure_from_an_abandoned_turn_does_not_requeue_or_settle() {
-        let mut core = connected_core();
-
-        assert_eq!(core.send_prompt(2000, "A", vec![]), SendOutcome::Ran);
-        let req_a = find_prompt(&mut core);
-        core.send_prompt(2100, "B", vec![]);
-        assert_eq!(
-            core.force_send_pending(2300, None),
-            ForceSendOutcome::ReorderedAndCancelled
-        );
-        core.local_prompt_active = false;
-        assert!(core.poll_force_send_stall(2300 + FORCE_SEND_STALL_MS));
-        let req_b = find_prompt(&mut core);
-        assert!(core.is_running && core.local_prompt_active);
-
-        // A's abandoned prompt now fails with a SERVER rejection (the shape
-        // that normally pushes the draft back to the queue head). It belongs
-        // to a turn the force-send deliberately skipped, so it must neither
-        // requeue A nor settle B — nor read as a rejection to surface.
-        assert!(!core.on_prompt_failed(2500, Some(&req_a), "already running"));
-        assert!(core.is_running && core.local_prompt_active);
-        assert!(
-            core.pending_prompts.get("sess_1").is_none(),
-            "the abandoned draft must not come back"
-        );
-        assert_eq!(
-            core.in_flight_prompt.as_deref(),
-            Some(req_b.bubble_id.as_str())
-        );
-    }
-
-    #[test]
-    fn rejected_prompt_requeues_the_draft_instead_of_dropping_it() {
-        let mut core = connected_core();
-
-        // The prompt goes out (compaction busy window answers with a server
-        // error — the turn never ran); B queues behind it.
-        assert_eq!(core.send_prompt(2000, "keep me", vec![]), SendOutcome::Ran);
+        park(&mut core, 2000, "behind");
+        assert_eq!(core.send_prompt(2100, "keep me", vec![]), SendOutcome::Ran);
         let req = find_prompt(&mut core);
         let bubble_id = req.bubble_id.clone();
-        core.send_prompt(2100, "queued behind", vec![]);
 
-        // The rejection is reported to the caller: the draft must not just
-        // silently hop back into the queue.
-        assert!(core.on_prompt_failed(2200, Some(&req), "auto-compact busy"));
-
-        // The optimistic bubble is retracted, the draft back at the HEAD
-        // (ahead of the queued follow-up), and NOTHING re-sent yet — the
-        // next settle flushes it.
+        // The server refused the prompt (the turn never ran): the bubble is
+        // retracted, the draft is back at the HEAD (ahead of the parked
+        // follow-up), and NOTHING is re-sent — the rejected settle does not
+        // flush (a still-rejecting bridge would livelock the queue into a
+        // reject-resend loop).
+        assert_eq!(
+            core.on_prompt_failed(Some(&req), &err("backend still busy")),
+            Some(PromptFailure::Rejected("backend still busy".to_owned()))
+        );
         assert!(core.messages.iter().all(|m| m.id != bubble_id));
-        assert_eq!(queue_texts(&core, "sess_1"), vec!["keep me", "queued behind"]);
+        assert_eq!(queue_texts(&core, "sess_1"), vec!["keep me", "behind"]);
         assert!(!core.is_running && !core.local_prompt_active);
         assert!(core.take_wire().is_empty());
 
-        // The compaction settles: the turn-end broadcast flushes the head.
-        core.on_turn_state(2300, "sess_1", false, None);
-        let req_retry = find_prompt(&mut core);
-        assert!(serde_json::to_string(&req_retry.prompt).unwrap().contains("keep me"));
-        assert_eq!(queue_texts(&core, "sess_1"), vec!["queued behind"]);
+        // The bridge's typed reasons ride `data.reasonCode`.
+        assert_eq!(core.send_prompt(2300, "x", vec![]), SendOutcome::Ran);
+        let req = find_prompt(&mut core);
+        assert_eq!(
+            core.on_prompt_failed(
+                Some(&req),
+                &err_with(
+                    "attachments cannot be queued or preempt",
+                    json!({ "type": "zcode_prompt_failed", "reasonCode": "attachmentsNotQueued" })
+                )
+            ),
+            Some(PromptFailure::Attachments)
+        );
+        assert_eq!(queue_texts(&core, "sess_1"), vec!["x", "keep me", "behind"]);
+        assert_eq!(core.send_prompt(2310, "y", vec![]), SendOutcome::Ran);
+        let req = find_prompt(&mut core);
+        assert_eq!(
+            core.on_prompt_failed(
+                Some(&req),
+                &err_with(
+                    "the held queue needs a disposition",
+                    json!({ "type": "zcode_command_rejected", "reasonCode": "heldQueueDispositionRequired" })
+                )
+            ),
+            Some(PromptFailure::Held)
+        );
+        assert_eq!(
+            queue_texts(&core, "sess_1"),
+            vec!["y", "x", "keep me", "behind"]
+        );
+
+        // The next settle flushes the head.
+        idle(&mut core, 2400, "sess_1");
+        let retry = find_prompt(&mut core);
+        assert!(prompt_text(&retry).contains("\"y\""));
+        assert_eq!(queue_texts(&core, "sess_1"), vec!["x", "keep me", "behind"]);
     }
 
     #[test]
-    fn transport_failed_prompt_keeps_the_drop_and_replay_behavior() {
+    fn a_transport_failed_prompt_keeps_the_drop_and_replay_behavior() {
         let mut core = connected_core();
-
-        assert_eq!(core.send_prompt(2000, "maybe ran", vec![]), SendOutcome::Ran);
+        assert_eq!(
+            core.send_prompt(2000, "maybe ran", vec![]),
+            SendOutcome::Ran
+        );
         let req = find_prompt(&mut core);
-        assert!(!core.on_prompt_failed(2100, Some(&req), "connection closed"));
+        running(&mut core, 2001, "sess_1");
+        assert_eq!(
+            core.on_prompt_failed(Some(&req), &err("connection closed")),
+            Some(PromptFailure::Transport)
+        );
 
         // No re-queue: the turn may have run — the reconnect replay rebuilds
-        // the truth, a re-send could duplicate it.
+        // the truth, a re-send could duplicate it. The running state is the
+        // snapshots' to clear, not the dead request's.
         assert!(core.pending_prompts.get("sess_1").is_none());
-        assert!(!core.is_running);
+        assert!(core.is_running);
+        assert!(!core.local_prompt_active);
+        assert!(
+            idx_of(&core, "maybe ran").is_some(),
+            "the bubble stays for the replay to confirm or replace"
+        );
+    }
+
+    // ---- the server queue (tests/server-queue.test.ts) ----
+
+    #[test]
+    fn parse_queue_view_reads_the_push_and_the_view_answer() {
+        let push = json!({
+            "sessionId": "sess_1",
+            "queue": {
+                "items": [
+                    { "queueItemId": "q_1", "kind": "sendText", "text": "later",
+                      "dispatch": { "state": "queued" } },
+                    { "queueItemId": "q_2", "kind": "compact", "text": "/compact",
+                      "dispatch": { "state": "promoting" },
+                      "editLock": { "editorId": "e1", "clientId": "c1" } },
+                    { "kind": "sendText", "text": "no id" }
+                ],
+                "autoDrain": false,
+                "pauseReason": "stopped"
+            },
+            "inputRouting": { "mode": "choice", "reasonCode": "queue.held" },
+            "availability": {
+                "sendQueuedNow": { "allowed": false, "reasonCode": "guard.queuePaused" },
+                "queueEdit": { "allowed": true }
+            },
+            "followupMode": "guide",
+            "revision": 12,
+            "logEpoch": "e"
+        });
+        let view = parse_queue_view(&push);
+        assert_eq!(view.items.len(), 2);
+        assert_eq!(view.items[0].queue_item_id, "q_1");
+        assert_eq!(view.items[0].text.as_deref(), Some("later"));
+        assert!(view.items[0].at_rest());
+        assert!(!view.items[1].at_rest(), "promoting");
+        assert!(view.items[1].edit_locked);
+        assert!(!view.auto_drain);
+        assert_eq!(view.pause_reason.as_deref(), Some("stopped"));
+        assert_eq!(view.routing, Some(InputRouting::Choice));
+        assert_eq!(view.routing_reason.as_deref(), Some("queue.held"));
+        assert_eq!(
+            view.refused.get("sendQueuedNow").map(String::as_str),
+            Some("guard.queuePaused")
+        );
+        assert!(!view.refused.contains_key("queueEdit"));
+        assert!(view.followup_guide);
+
+        // The {view} of a queue answer is the same object one level in.
+        let answer = json!({
+            "ack": { "status": "accepted" },
+            "view": {
+                "queue": { "items": [], "autoDrain": true },
+                "inputRouting": { "mode": "startNow" }
+            }
+        });
+        let view = parse_queue_view(&answer);
+        assert!(view.items.is_empty());
+        assert!(view.auto_drain);
+        assert_eq!(view.routing, Some(InputRouting::StartNow));
+        assert!(!view.followup_guide);
+
+        // Anything else reads as a free queue.
+        assert_eq!(parse_queue_view(&json!("nope")), ServerQueueView::default());
+        assert_eq!(parse_queue_view(&Value::Null), ServerQueueView::default());
     }
 
     #[test]
-    fn back_to_back_prompts_stay_separate_bubbles_even_with_no_assistant_turn_between() {
+    fn a_queue_view_is_stored_wholesale_and_an_unchanged_one_is_a_no_op() {
+        let mut core = connected_core();
+        let view = queue_view("sess_1", "enqueue", &["q_1", "q_2"]);
+        assert!(core.on_queue_view(2000, "sess_1", &view));
+        let item_ids = |core: &SessionCore| {
+            core.server_queues["sess_1"]
+                .items
+                .iter()
+                .map(|i| i.queue_item_id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(item_ids(&core), vec!["q_1", "q_2"]);
+
+        // Upstream re-sends the whole view on every control patch while a
+        // turn runs: an identical one changes nothing.
+        assert!(!core.on_queue_view(2001, "sess_1", &view));
+
+        // A `_zcode/queue/get` or `_zcode/queue/*` answer wraps the same view.
+        core.on_queue_result(
+            2002,
+            "sess_1",
+            &json!({
+                "ack": { "status": "accepted" },
+                "view": queue_view("sess_1", "enqueue", &["q_2"])
+            }),
+        );
+        assert_eq!(item_ids(&core), vec!["q_2"]);
+        core.on_queue_result(2003, "sess_1", &json!({ "ack": { "status": "noop" } }));
+        assert_eq!(
+            item_ids(&core),
+            vec!["q_2"],
+            "an answer without a view changes nothing"
+        );
+
+        // Another session's view is stored under its own key.
+        core.on_queue_view(2004, "sess_2", &queue_view("sess_2", "choice", &["q_9"]));
+        assert_eq!(core.routing_of("sess_2"), InputRouting::Choice);
+        assert_eq!(core.routing_of("sess_1"), InputRouting::Enqueue);
+        assert_eq!(
+            core.routing_of("sess_3"),
+            InputRouting::StartNow,
+            "an unknown queue reads as a free session"
+        );
+    }
+
+    #[test]
+    fn force_send_promotes_the_server_queue_head_when_nothing_is_parked() {
         let mut core = connected_core();
 
-        // A goes out; B queues while A's turn is held open by the fake bridge.
-        assert_eq!(core.send_prompt(2000, "A", vec![]), SendOutcome::Ran);
-        let req_a = find_prompt(&mut core);
-        assert!(core.is_running);
-        assert_eq!(core.send_prompt(2100, "B", vec![]), SendOutcome::Queued);
-        assert_eq!(core.pending_prompts["sess_1"].len(), 1);
+        // Nothing queued anywhere.
+        assert_eq!(
+            core.force_send_pending(2000, None),
+            ForceSendOutcome::Refused(ForceSendRefusal::EmptyQueue)
+        );
 
-        // A settles with ZERO assistant output: the flush must still open a
-        // NEW user bubble for B — not append B onto A's bubble.
-        core.on_prompt_result(2200, &req_a, &json!({}));
-        let req_b = find_prompt(&mut core);
-        // Let B's own settle land, then read the painted transcript.
-        core.on_prompt_result(2300, &req_b, &json!({}));
+        // The server queue's first item at rest is promoted through upstream.
+        core.on_queue_view(2001, "sess_1", &queue_view("sess_1", "startNow", &["q_1"]));
+        assert_eq!(
+            core.force_send_pending(2010, None),
+            ForceSendOutcome::Promoted
+        );
+        assert!(matches!(
+            core.take_wire().as_slice(),
+            [WireRequest::QueueCommand { session_id, method, params }]
+                if session_id == "sess_1"
+                    && method == "_zcode/queue/sendNow"
+                    && *params == json!({ "queueItemId": "q_1" })
+        ));
 
-        let users: Vec<&ChatMessage> = core
-            .messages
+        // Upstream refusing the action leaves nothing to send…
+        let mut refused = queue_view("sess_1", "startNow", &["q_1"]);
+        refused["availability"] =
+            json!({ "sendQueuedNow": { "allowed": false, "reasonCode": "guard.x" } });
+        core.on_queue_view(2020, "sess_1", &refused);
+        assert_eq!(
+            core.force_send_pending(2021, None),
+            ForceSendOutcome::Refused(ForceSendRefusal::EmptyQueue)
+        );
+
+        // …as do an item on its way into a turn and one frozen for an editor.
+        let mut view = queue_view("sess_1", "startNow", &["q_1", "q_2"]);
+        view["queue"]["items"][0]["dispatch"]["state"] = json!("reserved");
+        view["queue"]["items"][1]["editLock"] = json!({ "editorId": "e", "clientId": "c" });
+        core.on_queue_view(2030, "sess_1", &view);
+        assert_eq!(
+            core.force_send_pending(2031, None),
+            ForceSendOutcome::Refused(ForceSendRefusal::EmptyQueue)
+        );
+
+        // A parked draft of ours still goes first.
+        view["queue"]["items"][0]["dispatch"]["state"] = json!("queued");
+        core.on_queue_view(2040, "sess_1", &view);
+        park(&mut core, 2041, "mine");
+        assert_eq!(core.force_send_pending(2042, None), ForceSendOutcome::Sent);
+        assert!(matches!(
+            core.take_wire().as_slice(),
+            [WireRequest::Prompt(p)] if prompt_text(p).contains("mine")
+        ));
+    }
+
+    #[test]
+    fn queue_commands_ride_the_wire_unless_upstream_refuses_the_action() {
+        let mut core = connected_core();
+        core.on_queue_view(2000, "sess_1", &queue_view("sess_1", "startNow", &["q_1"]));
+        assert_eq!(
+            core.queue_item_text("sess_1", "q_1").as_deref(),
+            Some("queued q_1")
+        );
+        assert_eq!(core.queue_item_text("sess_1", "q_404"), None);
+
+        assert!(core.queue_send_now("sess_1", "q_1"));
+        assert!(core.queue_delete("sess_1", "q_1"));
+        let wire = core.take_wire();
+        let commands: Vec<(String, Value)> = wire
             .iter()
-            .filter(|m| m.role == ChatRole::User)
+            .filter_map(|w| match w {
+                WireRequest::QueueCommand {
+                    session_id,
+                    method,
+                    params,
+                } if session_id == "sess_1" => Some((method.clone(), params.clone())),
+                _ => None,
+            })
             .collect();
-        assert_eq!(users.len(), 2);
-        let first = serde_json::to_string(&users[0].parts).unwrap();
-        let second = serde_json::to_string(&users[1].parts).unwrap();
-        assert!(first.contains("A"));
-        assert!(second.contains("B"));
-        assert_ne!(users[0].id, users[1].id);
+        assert_eq!(
+            commands,
+            vec![
+                (
+                    "_zcode/queue/sendNow".to_owned(),
+                    json!({ "queueItemId": "q_1" })
+                ),
+                (
+                    "_zcode/queue/delete".to_owned(),
+                    json!({ "queueItemId": "q_1" })
+                ),
+            ]
+        );
+        assert_eq!(wire.len(), 2);
+
+        // A queued /compact is a label, not editable text.
+        core.on_queue_view(
+            2010,
+            "sess_1",
+            &json!({
+                "queue": { "items": [
+                    { "queueItemId": "q_c", "kind": "compact", "text": "/compact",
+                      "dispatch": { "state": "queued" } }
+                ], "autoDrain": true },
+                "inputRouting": { "mode": "startNow" }
+            }),
+        );
+        assert_eq!(core.queue_item_text("sess_1", "q_c"), None);
+
+        // The action availability gates the command before it is sent.
+        let mut view = queue_view("sess_1", "startNow", &["q_1"]);
+        view["availability"] = json!({
+            "sendQueuedNow": { "allowed": false, "reasonCode": "guard.queuePaused" },
+            "queueEdit": { "allowed": false, "reasonCode": "guard.locked" }
+        });
+        core.on_queue_view(2020, "sess_1", &view);
+        assert!(!core.queue_send_now("sess_1", "q_1"));
+        assert!(!core.queue_delete("sess_1", "q_1"));
+
+        // Disconnected: nothing goes out.
+        core.on_queue_view(2030, "sess_1", &queue_view("sess_1", "startNow", &["q_1"]));
+        core.conn_open = false;
+        assert!(!core.queue_send_now("sess_1", "q_1"));
+        assert!(!core.queue_delete("sess_1", "q_1"));
+        assert!(core.outbox.is_empty());
     }
 
-    // ---- tests/pending-flush-race.test.ts ----
+    #[test]
+    fn queue_failures_name_the_reason_or_stay_silent_for_a_dead_link() {
+        let mut core = connected_core();
+        core.on_queue_view(2000, "sess_1", &queue_view("sess_1", "startNow", &["q_1"]));
+        core.queue_send_now("sess_1", "q_1");
+        let _ = core.take_wire();
+
+        // Upstream's rejection (another client moved the queue under the
+        // command): re-read the view, name the reason code.
+        assert_eq!(
+            core.on_queue_failed(
+                "sess_1",
+                &err_with(
+                    "stale",
+                    json!({ "type": "zcode_command_rejected", "reasonCode": "fault.command.stale" })
+                )
+            ),
+            QueueFailure::Refused(Some("fault.command.stale".to_owned()))
+        );
+        assert_eq!(expect_queue_get(&mut core), "sess_1");
+
+        // A bridge failure without a reason code is still a refusal.
+        assert_eq!(
+            core.on_queue_failed(
+                "sess_1",
+                &err("the session's conversation state is not known yet")
+            ),
+            QueueFailure::Refused(None)
+        );
+        assert_eq!(expect_queue_get(&mut core), "sess_1");
+
+        // A request that died with its connection says nothing.
+        assert_eq!(
+            core.on_queue_failed("sess_1", &err("connection closed")),
+            QueueFailure::Transport
+        );
+        assert!(core.outbox.is_empty());
+    }
 
     #[test]
-    fn queued_followup_bubble_must_land_after_the_running_turns_content() {
+    fn a_settled_attach_rereads_the_server_queue() {
+        let mut core = SessionCore::new();
+        core.conn_open = true;
+        core.on_initialize(Some("0.98.0"));
+        core.load_session("sess_1");
+        let req = expect_load(&mut core);
+        assert!(
+            core.outbox.is_empty(),
+            "nothing is read while the replay streams"
+        );
+        core.on_update(
+            1000,
+            "sess_1",
+            text_update("agent_message_chunk", Some("m_1"), "hello"),
+            None,
+        );
+        core.on_load_result(
+            1001,
+            &req,
+            &resume_result(json!({ "cursor": "c0", "hasMore": true, "totalMessages": 41 })),
+        );
+        assert_eq!(expect_queue_get(&mut core), "sess_1");
+
+        // The view lands.
+        core.on_queue_view(1002, "sess_1", &queue_view("sess_1", "enqueue", &["q_1"]));
+        assert_eq!(core.routing_of("sess_1"), InputRouting::Enqueue);
+
+        // An unchanged reconcile re-reads it too: the queue moves while the
+        // session is away, and a topic subscribed earlier pushes nothing.
+        core.load_session("sess_1");
+        let req0 = expect_load(&mut core);
+        assert_eq!(req0.limit, 0);
+        core.on_load_result(
+            1100,
+            &req0,
+            &resume_result(json!({ "lastMessageId": "m_1", "totalMessages": 41 })),
+        );
+        assert_eq!(expect_queue_get(&mut core), "sess_1");
+        assert!(!core.loading_session);
+    }
+
+    #[test]
+    fn a_new_session_resets_the_view_and_rereads_its_queue() {
         let mut core = connected_core();
-
-        // Turn A in flight (response held by the fake bridge).
-        assert_eq!(core.send_prompt(2000, "A", vec![]), SendOutcome::Ran);
-        let req_a = find_prompt(&mut core);
-        assert!(core.is_running);
-
-        // Queue B while the turn runs.
-        assert_eq!(core.send_prompt(2100, "B", vec![]), SendOutcome::Queued);
-        assert_eq!(queue_texts(&core, "sess_1"), vec!["B"]);
-
-        // One wire burst — the bridge emits chunks, the turn-end notify, then
-        // the prompt response back-to-back, all inside the coalescing window
-        // (the chunks carry no messageId, so they merge into ONE assistant
-        // message exactly like the TS fixture).
+        running(&mut core, 2000, "sess_1");
         core.on_update(
-            2200,
+            2001,
             "sess_1",
-            text_update("agent_message_chunk", None, "HEAD-OF-TURN-A"),
+            text_update("agent_message_chunk", Some("m_1"), "half"),
             None,
         );
-        core.on_update(
-            2201,
-            "sess_1",
-            text_update("agent_message_chunk", None, "TAIL-OF-TURN-A"),
-            None,
+        core.on_queue_view(2002, "sess_1", &queue_view("sess_1", "enqueue", &["q_1"]));
+        assert!(core.edit_user_message("m_1", "edited"));
+        core.on_rewind_result(RewindKind::Edit);
+        let _ = core.take_wire();
+
+        core.on_new_session(&SessionAttachInfo {
+            session_id: Some("sess_2".to_owned()),
+            config_options: vec![serde_json::from_value(json!({
+                "configId": "mode", "category": "mode", "currentValue": "build"
+            }))
+            .unwrap()],
+            current_mode_id: Some("build".to_owned()),
+            replay: None,
+        });
+        assert_eq!(core.active_session_id.as_deref(), Some("sess_2"));
+        assert!(core.messages.is_empty());
+        assert!(!core.is_running && !core.loading_session && !core.local_prompt_active);
+        assert!(core.rewind_mark.is_none());
+        assert!(core.pending_rewind_mark.is_none());
+        assert!(
+            core.update_queue.is_empty(),
+            "the old session's batch is dropped"
         );
-        core.on_turn_state(2202, "sess_1", false, None);
-        core.on_prompt_result(2203, &req_a, &json!({}));
-
-        // B was flushed and sent; let its own settle land.
-        let req_b = find_prompt(&mut core);
-        core.on_prompt_result(2210, &req_b, &json!({}));
-
-        let user_a = idx_of(&core, "\"A\"").expect("A bubble");
-        let user_b = idx_of(&core, "\"B\"").expect("B bubble");
-        let head_a = idx_of(&core, "HEAD-OF-TURN-A").expect("head chunk");
-        let tail_a = idx_of(&core, "TAIL-OF-TURN-A").expect("tail chunk");
-
-        // B must be its own message (not merged into A's bubble), and it
-        // must come after ALL of turn A's content.
-        assert_eq!(user_a, 0);
-        assert!(user_b > user_a);
-        assert!(user_b > head_a);
-        assert!(user_b > tail_a);
+        assert_eq!(core.current_mode_id.as_deref(), Some("build"));
+        assert_eq!(expect_queue_get(&mut core), "sess_2");
     }
 
     // ---- tests/cache-snapshot-race.test.ts ----
 
     #[test]
-    fn queued_tail_chunk_when_the_load_response_lands_still_reaches_the_cache() {
+    fn a_queued_tail_chunk_when_the_resume_answer_lands_still_reaches_the_cache() {
         // First attach: full tail replay, held. EARLY flushes through the
-        // coalescer; FINAL is queued and the response lands immediately
-        // after — inside FINAL's coalescing window.
+        // coalescer; FINAL is queued and the answer lands immediately after —
+        // inside FINAL's coalescing window.
         let mut core = SessionCore::new();
         core.conn_open = true;
         core.on_initialize(Some("0.44.1"));
@@ -2311,11 +4730,12 @@ mod tests {
             "sess_1",
             text_update("agent_message_chunk", Some("m_FINAL"), "FINAL"),
             None,
-        ); // still queued when the response resolves
-        core.on_load_result(
+        ); // still queued when the answer resolves
+        land(
+            &mut core,
             1201,
             &req,
-            &json!({ "replayMeta": { "cursor": "c0", "hasMore": false, "totalMessages": 2 } }),
+            resume_result(json!({ "cursor": "c0", "hasMore": false, "totalMessages": 2 })),
         );
         assert!(!core.loading_session);
 
@@ -2331,17 +4751,19 @@ mod tests {
         assert_eq!(cached.total_messages, Some(2));
 
         // Wake-reconnect shape: cache paint + metadata-only reconcile that
-        // reports the SAME totalMessages (it counted FINAL all along) — the
-        // painted view must still show FINAL.
+        // reports the SAME tail id — the painted view must still show FINAL.
         core.load_session("sess_1");
         assert!(core.loading_session);
         assert!(idx_of(&core, "FINAL").is_some()); // painted from the cache
         let req0 = expect_load(&mut core);
         assert_eq!(req0.limit, 0);
-        core.on_load_result(
+        land(
+            &mut core,
             1300,
             &req0,
-            &json!({ "replayMeta": { "cursor": "end", "hasMore": false, "totalMessages": 2, "turnActive": false } }),
+            resume_result(
+                json!({ "lastMessageId": "m_FINAL", "hasMore": false, "totalMessages": 2 }),
+            ),
         );
         assert!(!core.loading_session);
         assert!(idx_of(&core, "FINAL").is_some());
@@ -2367,10 +4789,11 @@ mod tests {
             text_update("agent_message_chunk", Some("m_SEED"), "SEED"),
             None,
         );
-        core.on_load_result(
+        land(
+            &mut core,
             1001,
             &req30,
-            &json!({ "replayMeta": { "cursor": "c0", "hasMore": true, "totalMessages": 99 } }),
+            resume_result(json!({ "cursor": "c0", "hasMore": true, "totalMessages": 99 })),
         );
         assert!(!core.loading_session);
         assert!(idx_of(&core, "SEED").is_some());
@@ -2382,30 +4805,36 @@ mod tests {
         assert!(idx_of(&core, "SEED").is_some());
         let req0 = expect_load(&mut core);
         // ...then a metadata-only reconcile (limit 0) confirms nothing
-        // changed.
+        // changed, and re-sends the option list (the mode rides in it on V2).
         assert_eq!(req0.limit, 0);
-        core.on_load_result(
+        land(
+            &mut core,
             1100,
             &req0,
-            &json!({
-                "replayMeta": { "cursor": "end", "hasMore": true, "totalMessages": 99, "turnActive": false },
-                "modes": { "currentModeId": "code" },
-                "configOptions": [],
+            json!({
+                "_meta": { "zcode": { "replayMeta": {
+                    "cursor": "end", "hasMore": true, "totalMessages": 99, "lastMessageId": "m_SEED"
+                } } },
+                "configOptions": [ { "configId": "mode", "category": "mode", "currentValue": "code" } ],
             }),
         );
         assert!(!core.loading_session);
         assert!(idx_of(&core, "SEED").is_some()); // zero replay: painted messages kept
         assert_eq!(core.total_messages, Some(99));
+        assert_eq!(core.current_mode_id.as_deref(), Some("code"));
         assert!(core.take_wire().is_empty()); // no tail replay was sent
 
         // History moved while away: the painted snapshot is dropped and the
         // tail replays the traditional way.
         core.load_session("sess_1");
         let req0b = expect_load(&mut core);
-        core.on_load_result(
+        land(
+            &mut core,
             1200,
             &req0b,
-            &json!({ "replayMeta": { "cursor": "end", "hasMore": true, "totalMessages": 100, "turnActive": false } }),
+            resume_result(
+                json!({ "cursor": "end", "hasMore": true, "totalMessages": 100, "lastMessageId": "m_OTHER" }),
+            ),
         );
         let req30b = expect_load(&mut core);
         assert_eq!(req30b.limit, REPLAY_TAIL_LIMIT);
@@ -2416,15 +4845,18 @@ mod tests {
             text_update("agent_message_chunk", Some("m_NEW"), "NEW"),
             None,
         );
-        core.on_load_result(
+        land(
+            &mut core,
             1301,
             &req30b,
-            &json!({ "replayMeta": { "cursor": "c1", "hasMore": false, "totalMessages": 100 } }),
+            resume_result(json!({ "cursor": "c1", "hasMore": false, "totalMessages": 100 })),
         );
         assert!(!core.loading_session);
         assert!(idx_of(&core, "NEW").is_some());
         assert!(idx_of(&core, "SEED").is_none()); // replaced by the fresh replay
         assert_eq!(core.total_messages, Some(100));
+        // The replay's (empty) option list replaced the reconciled one.
+        assert_eq!(core.current_mode_id, None);
 
         // closeSession leaves the session view but keeps the cache:
         // re-opening paints immediately and reconciles metadata-only again.
@@ -2435,10 +4867,13 @@ mod tests {
         assert!(idx_of(&core, "NEW").is_some()); // painted before any response
         let req0c = expect_load(&mut core);
         assert_eq!(req0c.limit, 0);
-        core.on_load_result(
+        land(
+            &mut core,
             1400,
             &req0c,
-            &json!({ "replayMeta": { "cursor": "end", "hasMore": false, "totalMessages": 100, "turnActive": false } }),
+            resume_result(
+                json!({ "lastMessageId": "m_NEW", "hasMore": false, "totalMessages": 100 }),
+            ),
         );
         assert!(!core.loading_session);
     }
@@ -2463,10 +4898,11 @@ mod tests {
             text_update("agent_message_chunk", Some("m_SEED"), "SEED"),
             None,
         );
-        core.on_load_result(
+        land(
+            &mut core,
             1001,
             &req30,
-            &json!({ "replayMeta": { "cursor": "c0", "hasMore": true, "totalMessages": 9 } }),
+            resume_result(json!({ "cursor": "c0", "hasMore": true, "totalMessages": 9 })),
         );
 
         // Wake-reconnect re-attach (auto): the reconcile is auto, and the
@@ -2475,14 +4911,19 @@ mod tests {
         let req0 = expect_load(&mut core);
         assert_eq!(req0.limit, 0);
         assert_eq!(req0.intent, LoadIntent::Auto);
-        core.on_load_result(
+        land(
+            &mut core,
             1100,
             &req0,
-            &json!({ "replayMeta": { "cursor": "end", "hasMore": true, "totalMessages": 10 } }),
+            resume_result(json!({ "cursor": "end", "hasMore": true, "totalMessages": 10 })),
         );
         let req30b = expect_load(&mut core);
         assert_eq!(req30b.limit, REPLAY_TAIL_LIMIT);
-        assert_eq!(req30b.intent, LoadIntent::Auto, "the tail replay stays auto");
+        assert_eq!(
+            req30b.intent,
+            LoadIntent::Auto,
+            "the tail replay stays auto"
+        );
     }
 
     #[test]
@@ -2492,20 +4933,22 @@ mod tests {
         core.on_initialize(Some("0.44.1"));
         core.load_session("sess_1");
         let req = expect_load(&mut core);
-        core.on_load_result(
+        land(
+            &mut core,
             1000,
             &req,
-            &json!({ "replayMeta": { "cursor": "c", "hasMore": false, "totalMessages": 1 } }),
+            resume_result(json!({ "cursor": "c", "hasMore": false, "totalMessages": 1 })),
         );
 
-        // Answer every load synchronously; each attach caches its session.
+        // Answer every resume synchronously; each attach caches its session.
         for id in ["lr_1", "lr_2", "lr_3", "lr_4", "lr_5", "lr_6"] {
             core.load_session(id);
             let req = expect_load(&mut core);
-            core.on_load_result(
+            land(
+                &mut core,
                 1100,
                 &req,
-                &json!({ "replayMeta": { "cursor": "c", "hasMore": false, "totalMessages": 1 } }),
+                resume_result(json!({ "cursor": "c", "hasMore": false, "totalMessages": 1 })),
             );
             assert!(!core.loading_session);
         }
@@ -2517,10 +4960,11 @@ mod tests {
         core.load_session("sess_1");
         let req = expect_load(&mut core);
         assert_eq!(req.limit, REPLAY_TAIL_LIMIT); // cache miss
-        core.on_load_result(
+        land(
+            &mut core,
             1200,
             &req,
-            &json!({ "replayMeta": { "cursor": "c", "hasMore": false, "totalMessages": 1 } }),
+            resume_result(json!({ "cursor": "c", "hasMore": false, "totalMessages": 1 })),
         );
         assert!(!core.loading_session);
     }
@@ -2528,14 +4972,14 @@ mod tests {
     #[test]
     fn a_turn_watched_live_reenters_without_a_full_replay_tail_id_reconcile() {
         // Base: a fresh replay left totalMessages=1, messages empty.
-        let mut core = fresh_core_with_replay(json!({
-            "replayMeta": { "cursor": "c", "hasMore": false, "totalMessages": 1 }
-        }));
+        let mut core = fresh_core_with_replay(resume_result(json!({
+            "cursor": "c", "hasMore": false, "totalMessages": 1
+        })));
 
         // A foreign turn runs while we watch: the live chunk lands, the turn
-        // ends, and the end-of-turn snapshot caches it — with a
-        // totalMessages count that still predates the turn.
-        core.on_turn_state(2000, "sess_1", true, None);
+        // ends, and the idle snapshot caches it — with a totalMessages count
+        // that still predates the turn.
+        running(&mut core, 2000, "sess_1");
         assert!(core.is_running);
         core.on_update(
             2001,
@@ -2544,7 +4988,7 @@ mod tests {
             None,
         );
         core.flush_update_batch(2100); // the 120ms coalescer fires
-        core.on_turn_state(2101, "sess_1", false, None);
+        idle(&mut core, 2101, "sess_1");
         assert!(!core.is_running);
         assert!(idx_of(&core, "LIVE1").is_some());
 
@@ -2556,10 +5000,13 @@ mod tests {
         assert!(idx_of(&core, "LIVE1").is_some()); // painted before any response
         let req0 = expect_load(&mut core);
         assert_eq!(req0.limit, 0);
-        core.on_load_result(
+        land(
+            &mut core,
             2200,
             &req0,
-            &json!({ "replayMeta": { "cursor": "c", "hasMore": false, "totalMessages": 2, "lastMessageId": "m_LIVE1", "turnActive": false } }),
+            resume_result(json!({
+                "cursor": "c", "hasMore": false, "totalMessages": 2, "lastMessageId": "m_LIVE1"
+            })),
         );
         assert!(!core.loading_session);
         assert!(idx_of(&core, "LIVE1").is_some()); // kept, not dropped for a replay
@@ -2571,31 +5018,33 @@ mod tests {
         core.load_session("sess_1");
         let req0b = expect_load(&mut core);
         assert_eq!(req0b.limit, 0);
-        core.on_load_result(
+        land(
+            &mut core,
             2300,
             &req0b,
-            &json!({ "replayMeta": { "cursor": "c", "hasMore": false, "totalMessages": 3, "turnActive": false } }),
+            resume_result(json!({ "cursor": "c", "hasMore": false, "totalMessages": 3 })),
         );
         let req30 = expect_load(&mut core);
         assert_eq!(req30.limit, REPLAY_TAIL_LIMIT); // full replay
-        core.on_load_result(
+        land(
+            &mut core,
             2400,
             &req30,
-            &json!({ "replayMeta": { "cursor": "c3", "hasMore": false, "totalMessages": 3 } }),
+            resume_result(json!({ "cursor": "c3", "hasMore": false, "totalMessages": 3 })),
         );
         assert!(!core.loading_session);
     }
 
     #[test]
     fn thought_tailed_turn_reconciles_on_the_raw_thought_id_local_tail_falls_back_to_count() {
-        let mut core = fresh_core_with_replay(json!({
-            "replayMeta": { "cursor": "c3", "hasMore": false, "totalMessages": 3 }
-        }));
+        let mut core = fresh_core_with_replay(resume_result(json!({
+            "cursor": "c3", "hasMore": false, "totalMessages": 3
+        })));
 
         // Foreign turn ending on a thought: the journal's newest entry — and
         // so the bridge's lastMessageId — is the thought's own
         // `thought_`-prefixed id.
-        core.on_turn_state(2000, "sess_1", true, None);
+        running(&mut core, 2000, "sess_1");
         core.on_update(
             2001,
             "sess_1",
@@ -2608,7 +5057,7 @@ mod tests {
             text_update("agent_thought_chunk", Some("thought_m_t1"), "TH1"),
             None,
         );
-        core.on_turn_state(2100, "sess_1", false, None);
+        idle(&mut core, 2100, "sess_1");
         assert!(idx_of(&core, "TH1").is_some());
 
         // Re-entry: both tails are the RAW thought id — equal ids keep the
@@ -2617,53 +5066,97 @@ mod tests {
         core.load_session("sess_1");
         let req0 = expect_load(&mut core);
         assert_eq!(req0.limit, 0);
-        core.on_load_result(
+        land(
+            &mut core,
             2200,
             &req0,
-            &json!({ "replayMeta": { "cursor": "c", "hasMore": false, "totalMessages": 2, "lastMessageId": "thought_m_t1", "turnActive": false } }),
+            resume_result(json!({
+                "cursor": "c", "hasMore": false, "totalMessages": 2, "lastMessageId": "thought_m_t1"
+            })),
         );
         assert!(!core.loading_session);
         assert!(idx_of(&core, "TH1").is_some()); // kept, not dropped for a replay
         assert!(core.take_wire().is_empty()); // and no full replay was sent
 
-        // A turn whose only trace is the optimistic prompt bubble (cancelled
-        // or failed before any backend content) leaves a LOCAL m-counter
-        // tail id that can never match a backend id: the count check
-        // decides — equal count keeps the snapshot, still no replay.
-        assert_eq!(core.send_prompt(2300, "PROMPT", vec![]), SendOutcome::Ran);
+        // A prompt whose answer named no message id (a bridge-local command)
+        // leaves its optimistic bubble on a LOCAL m-counter id that can never
+        // match a backend one: the count check decides — an equal count keeps
+        // the snapshot, still no replay.
+        assert_eq!(core.send_prompt(2300, "/clear", vec![]), SendOutcome::Ran);
         let req_p = find_prompt(&mut core);
-        core.on_prompt_result(2310, &req_p, &json!({ "stopReason": "end_turn" }));
+        core.on_prompt_result(2310, &req_p, &json!({}));
+        idle(&mut core, 2315, "sess_1");
         assert!(!core.is_running);
-        assert!(idx_of(&core, "PROMPT").is_some());
+        assert!(idx_of(&core, "/clear").is_some());
 
         core.load_session("sess_1");
         let req0b = expect_load(&mut core);
-        core.on_load_result(
+        land(
+            &mut core,
             2400,
             &req0b,
-            &json!({ "replayMeta": { "cursor": "c", "hasMore": false, "totalMessages": 3, "lastMessageId": "m_t1", "turnActive": false } }),
+            resume_result(
+                json!({ "cursor": "c", "hasMore": false, "totalMessages": 3, "lastMessageId": "m_t1" }),
+            ),
         );
         assert!(!core.loading_session);
-        assert!(idx_of(&core, "PROMPT").is_some()); // count check carried the verdict
+        assert!(idx_of(&core, "/clear").is_some()); // count check carried the verdict
         assert!(core.take_wire().is_empty()); // no full replay
 
         // ...but a moved count under a local tail still forces the full
         // replay.
         core.load_session("sess_1");
         let req0c = expect_load(&mut core);
-        core.on_load_result(
+        land(
+            &mut core,
             2500,
             &req0c,
-            &json!({ "replayMeta": { "cursor": "c", "hasMore": false, "totalMessages": 9, "lastMessageId": "m_t1", "turnActive": false } }),
+            resume_result(
+                json!({ "cursor": "c", "hasMore": false, "totalMessages": 9, "lastMessageId": "m_t1" }),
+            ),
         );
         let req30 = expect_load(&mut core);
         assert_eq!(req30.limit, REPLAY_TAIL_LIMIT);
-        core.on_load_result(
+        land(
+            &mut core,
             2600,
             &req30,
-            &json!({ "replayMeta": { "cursor": "c9", "hasMore": false, "totalMessages": 9 } }),
+            resume_result(json!({ "cursor": "c9", "hasMore": false, "totalMessages": 9 })),
         );
         assert!(!core.loading_session);
+    }
+
+    // ---- tests/cache-hit.test.ts ----
+
+    #[test]
+    fn the_idle_snapshot_feeds_the_cache_hit_readout_and_a_reload_keeps_it() {
+        let mut core = fresh_core_with_replay(resume_result(json!({})));
+        assert_eq!(core.cache_hit, None);
+
+        assert_eq!(core.send_prompt(2000, "hi", vec![]), SendOutcome::Ran);
+        let req = find_prompt(&mut core);
+        core.on_prompt_result(2100, &req, &started("msg_1"));
+        assert_eq!(
+            core.cache_hit, None,
+            "the insertion answer carries no usage"
+        );
+        // 8000 cached read / (1000 input + 8000 read + 1000 write) = 80%.
+        idle_with(&mut core, 2200, "sess_1", usage_cached(), 3000.0, None);
+        assert_eq!(core.cache_hit, Some(80));
+
+        // Reloading the session (switch away and back) keeps the readout:
+        // the turn-end snapshot caches cacheHit, so the title bar does not
+        // blank until the next locally-run turn.
+        core.load_session("sess_1");
+        assert_eq!(core.cache_hit, Some(80)); // painted from the cache
+        let req0 = expect_load(&mut core);
+        land(
+            &mut core,
+            2300,
+            &req0,
+            resume_result(json!({ "lastMessageId": "msg_1", "totalMessages": 1 })),
+        );
+        assert_eq!(core.cache_hit, Some(80));
     }
 
     // ---- tests/earlier-page-routing.test.ts ----
@@ -2773,7 +5266,7 @@ mod tests {
             ),
             EarlierOutcome::AwaitingQuiet
         );
-        // The collection window survives the response and settles only after
+        // The collection window survives the answer and settles only after
         // the burst goes quiet.
         assert_eq!(core.poll_earlier_window(2300), EarlierPoll::StillCollecting);
         assert_eq!(core.poll_earlier_window(2812), EarlierPoll::Applied(true));
@@ -2790,8 +5283,8 @@ mod tests {
     // ---- tests/earlier-late-page.test.ts ----
 
     #[test]
-    fn ordered_pages_still_work_notifications_then_response() {
-        // Marker-capable bridge: pages arrive before the response.
+    fn ordered_pages_still_work_notifications_then_answer() {
+        // Marker-capable bridge: pages arrive before the answer.
         let mut core = booted_with_tail("0.44.1", "c_tail");
         core.load_earlier(2000);
         let req = expect_load_earlier(&mut core);
@@ -2848,7 +5341,7 @@ mod tests {
         );
         assert_eq!(ids(&core), vec!["msg_x", "msg_y"]);
 
-        // The page's marked updates arrive after the response — outside the
+        // The page's marked updates arrive after the answer — outside the
         // collection window. They must still PREPEND (older content, top),
         // not append after the newest messages.
         for u in page_updates(true) {
@@ -2859,12 +5352,12 @@ mod tests {
     }
 
     #[test]
-    fn legacy_bridge_unmarked_page_arriving_after_the_response_still_prepends() {
+    fn legacy_bridge_unmarked_page_arriving_after_the_answer_still_prepends() {
         let mut core = booted_with_tail("0.43.0", "c_tail");
         core.load_earlier(2000);
         let _req = expect_load_earlier(&mut core);
 
-        // The response lands first (window stays open for a legacy bridge).
+        // The answer lands first (window stays open for a legacy bridge).
         assert_eq!(
             core.on_load_earlier_result(
                 2001,
@@ -2900,7 +5393,11 @@ mod tests {
         core.on_update(
             2002,
             "sess_1",
-            marked(text_update("agent_message_chunk", Some("msg_x"), "older a ")),
+            marked(text_update(
+                "agent_message_chunk",
+                Some("msg_x"),
+                "older a ",
+            )),
             None,
         );
         assert_eq!(
@@ -2927,13 +5424,16 @@ mod tests {
         let reloaded = core.on_load_earlier_failed("sess_1", "load_earlier failed: cursor expired");
         assert!(reloaded);
         assert!(!core.loading_earlier);
-        // A fresh tail attach is on the wire (cache hit -> limit 0).
+        // A fresh attach is on the wire (cache hit -> limit 0).
         let req0 = expect_load(&mut core);
         assert_eq!(req0.limit, 0);
-        core.on_load_result(
+        land(
+            &mut core,
             2100,
             &req0,
-            &json!({ "replayMeta": { "cursor": "c0", "hasMore": false, "totalMessages": 10, "turnActive": false } }),
+            resume_result(
+                json!({ "cursor": "c0", "hasMore": false, "totalMessages": 10, "lastMessageId": "msg_y" }),
+            ),
         );
         assert!(!core.loading_session);
     }
@@ -2949,7 +5449,7 @@ mod tests {
         let req = expect_load(&mut core);
 
         // The bridge streams part of the tail (three messages, four chunks
-        // each), then the phone's link dies before the load response
+        // each), then the phone's link dies before the resume answer
         // arrives. The held request rejects transiently ("connection
         // closed" — notices are not ported, so the transient flag only
         // shaped the notice).
@@ -2978,156 +5478,9 @@ mod tests {
         assert!(core.messages.is_empty());
     }
 
-    // ---- tests/cache-hit.test.ts ----
-
-    #[test]
-    fn a_prompt_response_with_cache_numbers_sets_cache_hit() {
-        let mut core = fresh_core_with_replay(json!({ "sessionId": "sess_1" }));
-        assert_eq!(core.cache_hit, None);
-
-        assert_eq!(core.send_prompt(2000, "hi", vec![]), SendOutcome::Ran);
-        let req = find_prompt(&mut core);
-        core.on_prompt_result(
-            2100,
-            &req,
-            &json!({ "stopReason": "end_turn", "usage": usage_cached() }),
-        );
-        // 8000 cached read / (1000 input + 8000 read + 1000 write) = 80%.
-        assert_eq!(core.cache_hit, Some(80));
-
-        // Reloading the session (switch away and back) keeps the readout:
-        // the turn-end snapshot carries cacheHit, so the title bar does not
-        // blank until the next locally-run turn.
-        core.load_session("sess_1");
-        assert_eq!(core.cache_hit, Some(80)); // painted from the cache
-        let req0 = expect_load(&mut core);
-        core.on_load_result(2200, &req0, &json!({ "sessionId": "sess_1" }));
-        let req30 = expect_load(&mut core);
-        core.on_load_result(2300, &req30, &json!({ "sessionId": "sess_1" }));
-        assert_eq!(core.cache_hit, Some(80));
-    }
-
-    #[test]
-    fn the_same_response_feeds_the_turn_speed_readout() {
-        let mut core = fresh_core_with_replay(json!({ "sessionId": "sess_1" }));
-
-        assert_eq!(core.send_prompt(2000, "again", vec![]), SendOutcome::Ran);
-        let req = find_prompt(&mut core);
-        // The fake bridge settles within one tick: the 0.1s floor applies —
-        // tps is the floor-divided rate, seconds the floored wall time.
-        core.on_prompt_result(
-            2000,
-            &req,
-            &json!({ "stopReason": "end_turn", "usage": usage_cached() }),
-        );
-        let ts = core.turn_stats.expect("turnStats set");
-        assert_eq!(ts.output_tokens, 500);
-        assert!(ts.seconds >= 0.1);
-        assert!(ts.tps > 0.0);
-
-        // Switching sessions keeps the readout (snapshot restore).
-        core.load_session("sess_1");
-        assert_eq!(core.turn_stats.map(|t| t.output_tokens), Some(500));
-    }
-
-    #[test]
-    fn a_foreign_turns_end_broadcast_feeds_the_readouts() {
-        let mut core = fresh_core_with_replay(json!({ "sessionId": "sess_1" }));
-
-        // A turn driven from ANOTHER client: the app only sees the
-        // turn-state broadcast, never a prompt response of its own.
-        core.on_turn_state(2000, "sess_1", true, None);
-        assert!(core.is_running);
-        core.on_turn_state(
-            2100,
-            "sess_1",
-            false,
-            Some(&json!({
-                "usage": {
-                    "totalTokens": 10500,
-                    "inputTokens": 1000,
-                    "outputTokens": 200,
-                    "cachedReadTokens": 8000,
-                    "cachedWriteTokens": 1000
-                },
-                "turnMs": 4000
-            })),
-        );
-        // 8000 / (1000 + 8000 + 1000) = 80%; 200 tokens over 4s = 50 tok/s.
-        assert_eq!(core.cache_hit, Some(80));
-        let ts = core.turn_stats.expect("turnStats set");
-        assert_eq!(ts.tps, 50.0);
-        assert_eq!(ts.output_tokens, 200);
-        assert_eq!(ts.seconds, 4.0);
-        assert!(!core.is_running);
-    }
-
-    // ADR-0037 (bridge): `llmMs` — the LLM-only clock (wall time minus the
-    // union of tool-execution windows) — replaces the wall clock as the tps
-    // denominator; `seconds` keeps showing the wall duration. Absent on old
-    // bridges → the wall fallback, byte-identical to the pre-ADR behavior.
-    #[test]
-    fn llm_ms_is_the_tps_denominator_and_seconds_stays_wall() {
-        let mut core = fresh_core_with_replay(json!({ "sessionId": "sess_1" }));
-
-        // Broadcast spelling: llmMs alongside turnMs on the END transition.
-        core.on_turn_state(2000, "sess_1", true, None);
-        core.on_turn_state(
-            2100,
-            "sess_1",
-            false,
-            Some(&json!({
-                "usage": {
-                    "totalTokens": 1200,
-                    "inputTokens": 1000,
-                    "outputTokens": 200
-                },
-                "turnMs": 4000, // wall would read 50 tok/s…
-                "llmMs": 1000   // …but only 1s was model time → 200 tok/s
-            })),
-        );
-        let ts = core.turn_stats.expect("turnStats set");
-        assert_eq!(ts.tps, 200.0);
-        assert_eq!(ts.seconds, 4.0); // wall duration kept
-        assert_eq!(ts.output_tokens, 200);
-
-        // Local prompt response spelling: _meta.zcode.usage.llmMs.
-        assert_eq!(core.send_prompt(2200, "fast", vec![]), SendOutcome::Ran);
-        let req = find_prompt(&mut core);
-        core.on_prompt_result(
-            2300,
-            &req,
-            &json!({
-                "stopReason": "end_turn",
-                "usage": usage_cached(),
-                "_meta": { "zcode": { "usage": { "llmMs": 2000 } } }
-            }),
-        );
-        let ts = core.turn_stats.expect("turnStats set");
-        assert_eq!(ts.tps, 250.0); // 500 tokens / 2s LLM clock
-        assert_eq!(ts.output_tokens, 500);
-        assert!(ts.seconds < 4.0); // wall stopwatch floor (~0.1s)
-
-        // Old bridge (no llmMs anywhere): wall-clock fallback as before.
-        core.on_turn_state(2400, "sess_1", true, None);
-        core.on_turn_state(
-            2500,
-            "sess_1",
-            false,
-            Some(&json!({
-                "usage": {
-                    "totalTokens": 1200,
-                    "inputTokens": 1000,
-                    "outputTokens": 200
-                },
-                "turnMs": 4000
-            })),
-        );
-        assert_eq!(core.turn_stats.expect("turnStats set").tps, 50.0);
-    }
-
     // Port anchor: the TS appStore editUserMessage/retryTurn semantics —
     // optimistic lock, ack-driven reload, boundary chip, unlock on failure.
+
     #[test]
     fn rewind_mark_lands_at_the_reload_boundary_and_clears() {
         let mut core = booted_with_tail("0.44.1", "cursor");
@@ -3148,28 +5501,27 @@ mod tests {
         ));
 
         // Ack = admission: reload the rewritten tail, arm the chip. The
-        // replacement turn keeps the composer locked via the reload's
-        // turnActive (absent here), never via the ack. The boot's snapshot
-        // is cached, so the reload is the usual double hop: a limit-0
-        // reconcile that sees the tail MOVE (the rewind rewrote it), then
-        // the full tail replay.
+        // replacement turn keeps the composer locked via its running
+        // snapshots, never via the ack. The boot's snapshot is cached, so
+        // the reload is the usual double hop: a limit-0 reconcile that sees
+        // the tail MOVE (the rewind rewrote it), then the full tail replay.
         core.on_rewind_result(RewindKind::Edit);
         let reconcile = expect_load(&mut core);
         assert_eq!(reconcile.limit, 0);
-        core.on_load_result(2001, &reconcile, &json!({}));
+        land(&mut core, 2001, &reconcile, resume_result(json!({})));
         let replay = expect_load(&mut core);
         assert_eq!(replay.limit, REPLAY_TAIL_LIMIT);
         for (kind, mid, text) in [
             ("user_message_chunk", "keep_1", "kept q "),
             ("agent_message_chunk", "keep_1", "kept a "),
         ] {
-            core.on_update(2000, "sess_1", text_update(kind, Some(mid), text), None);
+            core.on_update(2002, "sess_1", text_update(kind, Some(mid), text), None);
         }
-        core.on_load_result(2001, &replay, &json!({}));
+        land(&mut core, 2003, &replay, resume_result(json!({})));
         let (kind, at) = core.rewind_mark.expect("the chip landed");
         assert_eq!(kind, RewindKind::Edit);
         assert_eq!(at, core.messages.len(), "the boundary is the reload's end");
-        assert!(!core.is_running, "no turnActive in this replay");
+        assert!(!core.is_running, "no running snapshot in this replay");
 
         // load_earlier's prepend shifts indices — the anchor dies with it.
         core.has_more = true;

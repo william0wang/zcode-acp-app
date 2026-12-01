@@ -16,8 +16,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::json;
+use tokio::sync::mpsc;
 
-use super::{ConnState, Supervisor};
+use super::{ConnState, Supervisor, SupervisorEvent};
 use crate::clock::{BoxFuture, MockClock};
 use crate::http::{AbortSignal, HttpError, HttpRequest, HttpResponse, HttpTransport};
 use crate::hub::ConnectionProfile;
@@ -97,29 +98,35 @@ struct Env {
     http: Arc<KnobHttp>,
     factory: Arc<FakeWsFactory>,
     sup: Supervisor,
+    events: mpsc::UnboundedReceiver<SupervisorEvent>,
 }
 
-/// The reconnect-loop WS double: OPEN from birth, answers initialize,
-/// records every sent frame, dies on demand. Everything else (session/load,
-/// $/zcode/ping) goes unanswered — an unanswered ping is exactly the zombie
-/// probe case.
+/// The reconnect-loop WS double: OPEN from birth, answers initialize (as an
+/// ACP V2 bridge), records every sent frame, dies on demand. Everything else
+/// (session/resume, _zcode/ping) goes unanswered — an unanswered ping is
+/// exactly the zombie probe case.
 fn env() -> Env {
     let clock = Arc::new(MockClock::new());
     let http = Arc::new(KnobHttp::default());
     let factory = FakeWsFactory::new(true, true);
-    let sup = Supervisor::new(
-        http.clone(),
-        factory.clone(),
-        clock.clone(),
-        None,
-    );
-    Env { clock, http, factory, sup }
+    let (tx, events) = mpsc::unbounded_channel();
+    let sup = Supervisor::new(http.clone(), factory.clone(), clock.clone(), Some(tx));
+    Env {
+        clock,
+        http,
+        factory,
+        sup,
+        events,
+    }
 }
 
 async fn fresh_session(e: &Env) {
     e.sup.disconnect_hub();
     e.sup
-        .connect_to_hub(ConnectionProfile { hub_url: "http://hub".into(), token: "t".into() })
+        .connect_to_hub(ConnectionProfile {
+            hub_url: "http://hub".into(),
+            token: "t".into(),
+        })
         .await;
     assert_eq!(e.sup.state().instances.len(), 1);
     e.sup.connect_instance("inst1", None, false).await;
@@ -174,8 +181,8 @@ async fn the_watchdog_tears_down_a_try_reconnect_wedged_past_every_budget() {
     e.clock.advance(1_000).await; // tryReconnect starts; the await hangs
     assert_eq!(e.sup.state().conn_state, ConnState::Reconnecting);
     e.clock.advance(60_000).await; // far past fetch + WS deadlines
-    // The wedge: the fired timer left a stale handle, and the zombie await
-    // ignores the fetch deadline. Exactly one probe call ever happened.
+                                   // The wedge: the fired timer left a stale handle, and the zombie await
+                                   // ignores the fetch deadline. Exactly one probe call ever happened.
     assert_eq!(e.http.probe_calls.load(Ordering::SeqCst), 1);
     // The periodic probe (20s tick in the app; called directly here) sees an
     // attempt that outlived every legitimate budget and forces a teardown.
@@ -215,7 +222,7 @@ async fn streaming_traffic_suppresses_the_open_state_liveness_probe() {
     tokio::spawn(async move { sup.wake_probe().await });
     e.clock.advance(0).await;
     assert_eq!(e.sup.state().conn_state, ConnState::Open);
-    assert_eq!(ws.sent_frames("$/zcode/ping").len(), 0);
+    assert_eq!(ws.sent_frames("_zcode/ping").len(), 0);
 
     // After 30s of silence the probe runs; an unanswered ping (5s budget)
     // tears the zombie down so the reconnect loop takes over.
@@ -223,7 +230,7 @@ async fn streaming_traffic_suppresses_the_open_state_liveness_probe() {
     let sup = e.sup.clone();
     tokio::spawn(async move { sup.wake_probe().await });
     e.clock.advance(0).await;
-    assert_eq!(ws.sent_frames("$/zcode/ping").len(), 1);
+    assert_eq!(ws.sent_frames("_zcode/ping").len(), 1);
     e.clock.advance(5_000).await;
     assert_eq!(e.sup.state().conn_state, ConnState::Reconnecting);
 }
@@ -261,7 +268,10 @@ async fn hub_unreachable_keeps_retrying_in_place() {
     e.clock.advance(10_000).await;
     let state = e.sup.state();
     assert_eq!(state.conn_state, ConnState::Reconnecting);
-    assert!(state.hub_offline, "three consecutive network failures flag the hub offline");
+    assert!(
+        state.hub_offline,
+        "three consecutive network failures flag the hub offline"
+    );
     // The instance target survives: the session is never bounced out.
     assert_eq!(state.instance_id.as_deref(), Some("inst1"));
 }
@@ -281,4 +291,79 @@ async fn a_listing_without_the_instance_resets_to_idle() {
     assert_eq!(state.conn_state, ConnState::Idle);
     assert_eq!(state.instance_id, None);
     assert_eq!(state.active_session_id, None);
+}
+
+/// Drain the supervisor's event stream until one matches; None if the stream
+/// runs dry first.
+async fn next_event(
+    e: &mut Env,
+    mut keep: impl FnMut(&SupervisorEvent) -> bool,
+) -> Option<SupervisorEvent> {
+    for _ in 0..200 {
+        loop {
+            match e.events.try_recv() {
+                Ok(event) => {
+                    if keep(&event) {
+                        return Some(event);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        e.clock.advance(0).await;
+    }
+    None
+}
+
+/// A bridge whose handshake answers a pre-V2 protocol is reported once and
+/// never retried: a backoff loop would redial a bridge that cannot change
+/// its answer. Once the bridge is updated, the next connect goes through.
+#[tokio::test]
+async fn a_bridge_too_old_for_v2_is_reported_once_and_never_retried() {
+    let mut e = env();
+    e.factory.speak_v2.store(false, Ordering::SeqCst);
+    e.sup.disconnect_hub();
+    e.sup
+        .connect_to_hub(ConnectionProfile {
+            hub_url: "http://hub".into(),
+            token: "t".into(),
+        })
+        .await;
+    e.sup.connect_instance("inst1", None, false).await;
+
+    let reported = next_event(&mut e, |event| {
+        matches!(event, SupervisorEvent::BridgeTooOld)
+    })
+    .await;
+    assert!(
+        reported.is_some(),
+        "the too-old bridge must be reported; state: {:?}",
+        e.sup.state()
+    );
+    assert_eq!(e.sup.state().conn_state, ConnState::Idle);
+
+    // Far past every backoff budget: no redial, no loop.
+    e.clock.advance(120_000).await;
+    assert_eq!(e.sup.state().conn_state, ConnState::Idle);
+    let looped = next_event(&mut e, |event| {
+        matches!(
+            event,
+            SupervisorEvent::State(ConnState::Reconnecting)
+                | SupervisorEvent::State(ConnState::Connecting)
+        )
+    })
+    .await;
+    assert!(
+        looped.is_none(),
+        "a too-old bridge is not retried; state: {:?}",
+        e.sup.state()
+    );
+
+    // The bridge is updated: the retry connects and attaches as usual.
+    e.factory.speak_v2.store(true, Ordering::SeqCst);
+    e.sup.connect_instance("inst1", None, false).await;
+    wait_until(&e, |s| {
+        s.conn_state == ConnState::Open && s.active_session_id.is_some()
+    })
+    .await;
 }

@@ -111,11 +111,7 @@ pub fn ws_url(hub_url: &str, instance_id: &str) -> Result<String, String> {
 pub struct TungsteniteWsFactory;
 
 impl WsFactory for TungsteniteWsFactory {
-    fn connect(
-        &self,
-        url: &str,
-        bearer: &str,
-    ) -> BoxFuture<'static, Result<WsConnect, String>> {
+    fn connect(&self, url: &str, bearer: &str) -> BoxFuture<'static, Result<WsConnect, String>> {
         self.connect_with_headers(url, bearer, &[])
     }
 
@@ -154,8 +150,9 @@ impl WsFactory for TungsteniteWsFactory {
                 );
                 request.headers_mut().insert(name, val);
             }
-            let (socket, _response) =
-                tokio_tungstenite::connect_async(request).await.map_err(|e| e.to_string())?;
+            let (socket, _response) = tokio_tungstenite::connect_async(request)
+                .await
+                .map_err(|e| e.to_string())?;
 
             use futures_util::{SinkExt, StreamExt};
             let (mut sink, mut stream) = socket.split();
@@ -226,7 +223,11 @@ impl WsFactory for TungsteniteWsFactory {
                             // 2026-10-21, 99 connects in three minutes).
                             // Backpressure stalls the socket read instead —
                             // exactly what a browser WebSocket does.
-                            if event_tx.send(WsEvent::Text(text.to_string())).await.is_err() {
+                            if event_tx
+                                .send(WsEvent::Text(text.to_string()))
+                                .await
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -287,9 +288,12 @@ pub(crate) mod fake {
         pub sent: Mutex<Vec<Value>>,
         events: mpsc::Sender<WsEvent>,
         /// Whether `initialize` requests get an immediate canned reply (the
-        /// reconnect-wedge double answers them; the acp-connection double
+        /// reconnect-loop double answers them; the acp-connection double
         /// leaves answering to the test).
         pub auto_answer_initialize: bool,
+        /// Whether the canned `initialize` answer speaks ACP V2; a double
+        /// standing in for a pre-V2 bridge answers protocol 1 instead.
+        pub speak_v2: bool,
         pub closed: AtomicBool,
         pub ready_state: AtomicU8,
     }
@@ -332,10 +336,19 @@ pub(crate) mod fake {
                 && frame.get("method").and_then(Value::as_str) == Some("initialize")
             {
                 if let Some(id) = frame.get("id") {
+                    let result = if self.speak_v2 {
+                        serde_json::json!({
+                            "protocolVersion": 2,
+                            "info": { "name": "fake-bridge", "version": "0.98.0" },
+                            "capabilities": { "session": {} },
+                        })
+                    } else {
+                        serde_json::json!({ "protocolVersion": 1, "agentCapabilities": {} })
+                    };
                     let reply = serde_json::json!({
                         "jsonrpc": "2.0",
                         "id": id,
-                        "result": { "protocolVersion": 1, "agentCapabilities": {} },
+                        "result": result,
                     })
                     .to_string();
                     let _ = self.events.try_send(WsEvent::Text(reply));
@@ -357,6 +370,9 @@ pub(crate) mod fake {
         /// double's `queueMicrotask(onopen)`).
         pub open_on_connect: bool,
         pub auto_answer_initialize: bool,
+        /// Whether the sockets this factory hands out answer `initialize` as
+        /// an ACP V2 bridge (the default) or as a pre-V2 one.
+        pub speak_v2: AtomicBool,
         /// Last (url, bearer) handed to connect — bearer-auth assertions.
         pub last_connect: Mutex<Option<(String, String)>>,
         /// Extra headers the last connect_with_headers carried (ADR-0011
@@ -372,6 +388,7 @@ pub(crate) mod fake {
                 current: Mutex::new(None),
                 open_on_connect,
                 auto_answer_initialize,
+                speak_v2: AtomicBool::new(true),
                 last_connect: Mutex::new(None),
                 last_headers: Mutex::new(Vec::new()),
                 fail: AtomicBool::new(false),
@@ -379,7 +396,11 @@ pub(crate) mod fake {
         }
 
         pub fn current(&self) -> Arc<FakeWs> {
-            self.current.lock().unwrap().clone().expect("no fake ws created yet")
+            self.current
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("no fake ws created yet")
         }
     }
 
@@ -411,6 +432,7 @@ pub(crate) mod fake {
                 sent: Mutex::new(Vec::new()),
                 events: event_tx,
                 auto_answer_initialize: self.auto_answer_initialize,
+                speak_v2: self.speak_v2.load(Ordering::SeqCst),
                 closed: AtomicBool::new(false),
                 ready_state: AtomicU8::new(if self.open_on_connect { 1 } else { 0 }),
             });
@@ -430,8 +452,14 @@ mod tests {
 
     #[test]
     fn ws_url_maps_scheme_strips_slashes_and_sets_instance() {
-        assert_eq!(ws_url("http://hub", "i1").unwrap(), "ws://hub/acp?instance=i1");
-        assert_eq!(ws_url("https://hub/", "i1").unwrap(), "wss://hub/acp?instance=i1");
+        assert_eq!(
+            ws_url("http://hub", "i1").unwrap(),
+            "ws://hub/acp?instance=i1"
+        );
+        assert_eq!(
+            ws_url("https://hub/", "i1").unwrap(),
+            "wss://hub/acp?instance=i1"
+        );
         assert_eq!(
             ws_url("http://hub:8377/base/", "i 1").unwrap(),
             "ws://hub:8377/base/acp?instance=i%201"
@@ -476,10 +504,7 @@ mod tests {
 
         // Open must be the FIRST event, ahead of the server's text frame.
         assert_eq!(events.recv().await, Some(WsEvent::Open));
-        assert_eq!(
-            events.recv().await,
-            Some(WsEvent::Text("hi".to_string()))
-        );
+        assert_eq!(events.recv().await, Some(WsEvent::Text("hi".to_string())));
 
         // Send + close round-trip.
         stream.send(r#"{"probe":1}"#);
@@ -566,7 +591,11 @@ mod tests {
             while seen < FRAMES {
                 match ws.next().await {
                     Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => {
-                        assert_eq!(text, format!(r#"{{"n":{seen}}}"#), "frame {seen} lost/reordered");
+                        assert_eq!(
+                            text,
+                            format!(r#"{{"n":{seen}}}"#),
+                            "frame {seen} lost/reordered"
+                        );
                         seen += 1;
                     }
                     _ => break,

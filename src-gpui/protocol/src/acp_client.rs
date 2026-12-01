@@ -3,17 +3,24 @@
 //! sockets never fire WS events), JSON-RPC request/notification routing,
 //! server-request (permission/elicitation) dispatch, streaming
 //! `session/update` dispatch with the notification-level `_meta`, and the
-//! `$/zcode/*` bridge extensions.
+//! bridge's private `_zcode/*` extensions.
+//!
+//! ACP V2 only (app ADR-0011): the handshake asks for protocol 2, and a
+//! bridge that answers anything else is too old for this client
+//! ([`ConnectError::TooOld`]) — there is no V1 fallback. The running state
+//! of a session is read off the V2 `state_update` snapshots (derived here
+//! into [`AcpHandlers::on_state_update`]); the V1 `$/zcode/turnState` and
+//! `$/zcode/ask_settled` notifications no longer exist on this face.
 //!
 //! One connection owns one socket, bound to one bridge instance for its
 //! whole lifetime; reconnection means building a new one (REMOTE-CLIENTS.md).
 //!
 //! Desktop Presence: `initialize` carries
-//! `clientInfo: { name: "zcode-acp-remote-desktop", version }` — the identity
+//! `info: { name: "zcode-acp-remote-desktop", version }` — the identity
 //! the hub peeks off the first frame (zcode-acp-server
 //! `src/remote/hub-server.ts` `DESKTOP_CLIENT_NAME`); while it is connected,
 //! every NEW session incubates headless (docs/adr/0010). The mobile TS app
-//! sends no clientInfo — this is the desktop-only addition.
+//! sends its own name — this is the desktop-only addition.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -24,7 +31,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::acp::{ConfigOption, SessionUpdate};
 use crate::clock::{BoxFuture, Clock};
-use crate::session::LoadIntent;
+use crate::replay::read_replay_meta;
+use crate::session::{current_mode_of, parse_config_options, LoadIntent};
 use crate::ws::{WsEvent, WsFactory, WsStream};
 
 /// The Desktop Presence identity (server hub-server.ts `DESKTOP_CLIENT_NAME`).
@@ -33,6 +41,9 @@ pub const DESKTOP_CLIENT_NAME: &str = "zcode-acp-remote-desktop";
 /// Deadline for open + initialize; WS events alone can't be trusted to fire
 /// (zombie sockets after deep sleep / network switch).
 pub const CONNECT_TIMEOUT_MS: u64 = 15_000;
+
+/// The protocol this client speaks (app ADR-0011: V2 only).
+pub const PROTOCOL_VERSION: i64 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AcpConnectionState {
@@ -49,16 +60,19 @@ pub struct ServerRequest {
     pub params: Value,
 }
 
-/// Turn usage/wall-time carried by the `$/zcode/turnState` END transition —
-/// optional, both fields (bridge emits them so attach-only clients can paint
-/// cache/speed readouts for turns driven from elsewhere).
-#[derive(Debug, Clone, PartialEq)]
-pub struct TurnStateInfo {
+/// What a V2 `state_update` snapshot says about the session's last
+/// foreground work — present on the idle snapshot (usage, the wall / LLM-only
+/// clocks, how it ended) or, for the bridge's `_zcode_loading` state, on what
+/// is being loaded.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StateInfo {
     pub usage: Option<Value>,
     pub turn_ms: Option<f64>,
     /// Bridge-measured LLM-only turn time (tool windows excluded); absent on
     /// older bridges, where the readout falls back to `turn_ms`.
     pub llm_ms: Option<f64>,
+    pub stop_reason: Option<String>,
+    pub loading: Option<Value>,
 }
 
 /// Connection events, the TS `AcpHandlers` trait-for-trait.
@@ -69,22 +83,24 @@ pub trait AcpHandlers: Send + Sync {
     fn on_update(&self, session_id: &str, update: &SessionUpdate, meta: Option<&Value>);
     fn on_server_request(&self, req: ServerRequest, respond: ServerResponder);
     fn on_cancel_request(&self, id: u64);
-    /// `$/zcode/ask_settled` — the bridge's cross-client dismissal hint: an
-    /// interaction ask (permission/elicitation) was decided on another
-    /// client, or the bridge's wait broke. The losing client's card must
-    /// dismiss. Default no-op: the ACP SDK never forwards
-    /// `$/cancel_request` to losers, so this notification is the only
-    /// working dismissal (zcode-acp-server `emitAskSettled`).
-    fn on_ask_settled(&self, _session_id: &str, _kind: Option<&str>, _tool_call_id: Option<&str>) {}
-    fn on_turn_state(&self, session_id: &str, running: bool, turn: Option<TurnStateInfo>);
+    /// The running state derived from a V2 `state_update` (the update itself
+    /// still reaches `on_update`). `running` covers `running`,
+    /// `requires_action` and the bridge's `_zcode_loading`; the idle snapshot
+    /// carries the turn's usage block, its clocks and its stop reason.
+    fn on_state_update(&self, session_id: &str, running: bool, turn: Option<StateInfo>);
     fn on_workflow_list_changed(&self) {}
-    /// `$/zcode/session_closed` — the bridge's cross-client retirement
+    /// `_zcode/session_closed` — the bridge's cross-client retirement
     /// notice: another client closed this conversation through the hub, and
     /// a serve bridge is about to self-exit when that was its last session
     /// (ADR-0006/0016). Holders drop the session's tab instead of reading
     /// the following disconnect as a dead backend to revive. One copy per
     /// session alias — route by the payload's session id. Default no-op.
     fn on_session_closed(&self, _session_id: &str) {}
+    /// `_zcode/queue_changed` — upstream's prompt-queue view for the session
+    /// (items, autoDrain, followupMode, inputRouting, availability): the
+    /// single source for the queued-prompt UI. `view` is the whole params
+    /// object (`sessionId` included). Default no-op.
+    fn on_queue_changed(&self, _session_id: &str, _view: &Value) {}
 }
 
 /// Answer channel for a server request — carries the request id back on the
@@ -97,20 +113,38 @@ pub struct ServerResponder {
 
 impl std::fmt::Debug for ServerResponder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ServerResponder").field("id", &self.id).finish()
+        f.debug_struct("ServerResponder")
+            .field("id", &self.id)
+            .finish()
     }
 }
 
 impl ServerResponder {
     pub fn send(&self, result: Value) {
-        self.core.send_json(&json!({ "jsonrpc": "2.0", "id": self.id, "result": result }));
+        self.core
+            .send_json(&json!({ "jsonrpc": "2.0", "id": self.id, "result": result }));
     }
 }
 
-/// Request failure. Messages match the TS spellings verbatim — callers (and
-/// the ported tests) match on them.
+/// Request failure: the message (the TS spellings verbatim — callers and the
+/// ported tests match on them), the JSON-RPC error's `data` when the server
+/// sent one (the bridge names its reasons there, e.g. `reasonCode`), and its
+/// `code` (`-32602` is the V2 "no such background work" answer; locally
+/// refused sends carry none).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AcpRequestError(pub String);
+pub struct AcpRequestError(pub String, pub Option<Value>, pub Option<i64>);
+
+impl AcpRequestError {
+    /// The bridge's `data.reasonCode` of a rejected request, when it named one.
+    pub fn reason_code(&self) -> Option<&str> {
+        self.1.as_ref()?.get("reasonCode").and_then(Value::as_str)
+    }
+
+    /// The JSON-RPC error code, for a server-sent error.
+    pub fn code(&self) -> Option<i64> {
+        self.2
+    }
+}
 
 impl std::fmt::Display for AcpRequestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -130,10 +164,13 @@ pub enum ConnectError {
     WebSocket,
     #[error("{0}")]
     Initialize(String),
+    /// The bridge answered a pre-V2 handshake: this client speaks V2 only.
+    #[error("bridge does not speak ACP V2")]
+    TooOld,
 }
 
 /// `initialize` result — kept raw; helpers read the capability probes we
-/// consume (`agentCapabilities._meta.zcode.fs`, `agentInfo.version`).
+/// consume (`capabilities._meta.zcode.fs`, `info.version`).
 #[derive(Debug, Clone)]
 pub struct AcpInitializeResult {
     pub raw: Value,
@@ -147,24 +184,24 @@ impl AcpInitializeResult {
     /// The zcode fs capability (Session Files gating).
     pub fn fs_capability(&self) -> bool {
         self.raw
-            .pointer("/agentCapabilities/_meta/zcode/fs")
+            .pointer("/capabilities/_meta/zcode/fs")
             .and_then(Value::as_bool)
             == Some(true)
     }
 
-    /// The zcode rewind capability (`session/edit_user_message` +
-    /// `session/retry_turn`, bridge spec §4.4): absence is the unsupported
-    /// spelling, same as `fs`.
+    /// The zcode rewind capability (`_zcode/session/edit_user_message` +
+    /// `_zcode/session/retry_turn`, bridge spec §4.4): absence is the
+    /// unsupported spelling, same as `fs`.
     pub fn rewind_capability(&self) -> bool {
         self.raw
-            .pointer("/agentCapabilities/_meta/zcode/rewind")
+            .pointer("/capabilities/_meta/zcode/rewind")
             .and_then(Value::as_bool)
             == Some(true)
     }
 
     /// The bridge's advertised version (page-marker gating on the TS side).
     pub fn agent_version(&self) -> Option<&str> {
-        self.raw.pointer("/agentInfo/version").and_then(Value::as_str)
+        self.raw.pointer("/info/version").and_then(Value::as_str)
     }
 }
 
@@ -180,7 +217,7 @@ struct ConnCore {
     phase: Mutex<Phase>,
     socket_open: AtomicBool,
     next_id: AtomicU64,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, AcpRequestError>>>>,
     closed_by_us: AtomicBool,
     handlers: Arc<dyn AcpHandlers>,
 }
@@ -203,7 +240,7 @@ impl ConnCore {
     fn fail_all_pending(&self, message: &str) {
         let mut pending = self.pending.lock().unwrap();
         for (_, tx) in pending.drain() {
-            let _ = tx.send(Err(message.to_string()));
+            let _ = tx.send(Err(AcpRequestError(message.to_string(), None, None)));
         }
     }
 }
@@ -232,7 +269,10 @@ impl AcpConnection {
         handlers: Arc<dyn AcpHandlers>,
         factory: Arc<dyn WsFactory>,
         clock: Arc<dyn Clock>,
-    ) -> (AcpConnection, BoxFuture<'static, Result<AcpInitializeResult, ConnectError>>) {
+    ) -> (
+        AcpConnection,
+        BoxFuture<'static, Result<AcpInitializeResult, ConnectError>>,
+    ) {
         handlers.on_state(AcpConnectionState::Connecting);
         let url = match crate::ws::ws_url(hub_url, instance_id) {
             Ok(url) => url,
@@ -248,9 +288,8 @@ impl AcpConnection {
                         handlers,
                     }),
                 };
-                let fut: BoxFuture<'static, _> = Box::pin(async move {
-                    Err(ConnectError::WebSocket)
-                });
+                let fut: BoxFuture<'static, _> =
+                    Box::pin(async move { Err(ConnectError::WebSocket) });
                 return (conn, fut);
             }
         };
@@ -303,27 +342,36 @@ impl AcpConnection {
                         Ok(Err(e)) => return Err(e),
                         Err(_) => return Err(ConnectError::ClosedBeforeOpen),
                     }
-                    // …then initialize (protocolVersion MUST be the number 1).
-                    // The form capability makes the bridge route
+                    // …then initialize (protocol 2 — this client speaks V2
+                    // only). The form capability makes the bridge route
                     // ExitPlanMode / AskUserQuestion through the richer
                     // elicitation/create form deterministically (capabilities
-                    // OR-merge across attached clients). clientInfo is the
+                    // OR-merge across attached clients). URL elicitation (an
+                    // MCP server's browser authorization) has no dialog here
+                    // and is not declared: the bridge opens the browser on
+                    // its own machine when nobody takes it. Prompt
+                    // suggestions are a phone affordance and cost model
+                    // calls, so they are not declared either. `info` is the
                     // Desktop Presence identity (module doc).
                     let params = json!({
-                        "protocolVersion": 1,
-                        "clientCapabilities": { "elicitation": { "form": true } },
-                        "clientInfo": {
+                        "protocolVersion": PROTOCOL_VERSION,
+                        "info": {
                             "name": DESKTOP_CLIENT_NAME,
                             "version": env!("CARGO_PKG_VERSION"),
                         },
+                        "capabilities": { "elicitation": { "form": {} } },
                     });
                     let result = core
                         .request_eager("initialize", params)
                         .map_err(|e| ConnectError::Initialize(e.0))?;
-                    match result.await {
-                        Ok(raw) => Ok(raw),
-                        Err(e) => Err(ConnectError::Initialize(e.0)),
+                    let raw = result.await.map_err(|e| ConnectError::Initialize(e.0))?;
+                    // Anything but protocol 2 is a bridge too old for this
+                    // client — no fallback (app ADR-0011).
+                    if raw.get("protocolVersion").and_then(Value::as_i64) != Some(PROTOCOL_VERSION)
+                    {
+                        return Err(ConnectError::TooOld);
                     }
+                    Ok(raw)
                 };
                 tokio::pin!(work);
                 tokio::pin!(deadline);
@@ -369,7 +417,7 @@ impl AcpConnection {
     /// JSON-RPC request. Registers the pending entry EAGERLY (at call time,
     /// like the TS promise executor) so a subsequent `close()` rejects it
     /// with "connection closed" rather than "connection not open". No
-    /// timeout: `session/prompt` legitimately runs for minutes.
+    /// timeout: a turn's history replay legitimately runs for a long time.
     pub fn request(
         &self,
         method: &str,
@@ -411,7 +459,11 @@ impl ConnCore {
         params: Value,
     ) -> Result<BoxFuture<'static, Result<Value, AcpRequestError>>, AcpRequestError> {
         if !self.socket_open.load(Ordering::SeqCst) {
-            return Err(AcpRequestError("connection not open".to_string()));
+            return Err(AcpRequestError(
+                "connection not open".to_string(),
+                None,
+                None,
+            ));
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
@@ -420,10 +472,10 @@ impl ConnCore {
         Ok(Box::pin(async move {
             match rx.await {
                 Ok(Ok(value)) => Ok(value),
-                Ok(Err(message)) => Err(AcpRequestError(message)),
+                Ok(Err(error)) => Err(error),
                 // Pending entries are only dropped by fail_all_pending, so a
                 // dropped channel always means "connection closed".
-                Err(_) => Err(AcpRequestError("connection closed".to_string())),
+                Err(_) => Err(AcpRequestError("connection closed".to_string(), None, None)),
             }
         }))
     }
@@ -473,6 +525,45 @@ async fn pump(
     *core.phase.lock().unwrap() = Phase::Closed;
 }
 
+/// A V2 `state_update` snapshot → the running-state entry point (the TS
+/// `dispatchState`). Idle carries the last foreground work's usage, clocks
+/// and stop reason; every other state (`running`, `requires_action`, the
+/// bridge's `_zcode_loading`) reads as running.
+fn dispatch_state(core: &Arc<ConnCore>, session_id: &str, update: &SessionUpdate) {
+    let rest = &update.rest;
+    let state = rest.get("state").and_then(Value::as_str).unwrap_or("");
+    if state == "idle" {
+        let meta = rest.get("_meta").and_then(|m| m.get("zcode"));
+        let num = |k: &str| meta.and_then(|m| m.get(k)).and_then(Value::as_f64);
+        core.handlers.on_state_update(
+            session_id,
+            false,
+            Some(StateInfo {
+                usage: rest.get("usage").filter(|u| !u.is_null()).cloned(),
+                turn_ms: num("turnMs"),
+                llm_ms: num("llmMs"),
+                stop_reason: rest
+                    .get("stopReason")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                loading: None,
+            }),
+        );
+        return;
+    }
+    let turn = if state == "_zcode_loading" {
+        rest.get("loading")
+            .filter(|l| !l.is_null())
+            .map(|loading| StateInfo {
+                loading: Some(loading.clone()),
+                ..StateInfo::default()
+            })
+    } else {
+        None
+    };
+    core.handlers.on_state_update(session_id, true, turn);
+}
+
 /// One inbound text frame — the TS `handleMessage`.
 fn route_message(core: &Arc<ConnCore>, data: &str) {
     let Ok(msg) = serde_json::from_str::<Value>(data) else {
@@ -507,7 +598,9 @@ fn route_message(core: &Arc<ConnCore>, data: &str) {
                 let session_id = params
                     .and_then(|p| p.get("sessionId"))
                     .and_then(Value::as_str);
-                let update = params.and_then(|p| p.get("update")).filter(|u| u.is_object());
+                let update = params
+                    .and_then(|p| p.get("update"))
+                    .filter(|u| u.is_object());
                 let (Some(session_id), Some(update)) = (session_id, update) else {
                     return;
                 };
@@ -518,54 +611,15 @@ fn route_message(core: &Arc<ConnCore>, data: &str) {
                     .get("_meta")
                     .or_else(|| params.and_then(|p| p.get("_meta")))
                     .filter(|m| m.is_object());
+                // The running state is derived first; the update itself still
+                // reaches on_update (replay kinds ride the same frames).
+                if update.session_update == "state_update" {
+                    dispatch_state(core, session_id, &update);
+                }
                 core.handlers.on_update(session_id, &update, meta);
             }
-            "$/zcode/turnState" => {
-                let p = params;
-                let session_id = p.and_then(|p| p.get("sessionId")).and_then(Value::as_str);
-                let running = p.and_then(|p| p.get("running")).and_then(Value::as_bool);
-                let (Some(session_id), Some(running)) = (session_id, running) else {
-                    return;
-                };
-                let usage = p
-                    .and_then(|p| p.get("usage"))
-                    .filter(|u| !u.is_null())
-                    .cloned();
-                let turn_ms = p.and_then(|p| p.get("turnMs")).and_then(Value::as_f64);
-                let llm_ms = p.and_then(|p| p.get("llmMs")).and_then(Value::as_f64);
-                // The turn block exists only when the END transition carries
-                // at least one of usage / turnMs.
-                let turn = if usage.is_some() || turn_ms.is_some() {
-                    Some(TurnStateInfo {
-                        usage,
-                        turn_ms,
-                        llm_ms,
-                    })
-                } else {
-                    None
-                };
-                core.handlers.on_turn_state(session_id, running, turn);
-            }
-            "$/zcode/workflowListChanged" => core.handlers.on_workflow_list_changed(),
-            "$/zcode/ask_settled" => {
-                // Payload: {sessionId, kind: "permission"|"elicitation",
-                // toolCallId?} — best-effort, missing fields fall back to
-                // None (session-keyed dismissal).
-                if let Some(session_id) = params
-                    .and_then(|p| p.get("sessionId"))
-                    .and_then(Value::as_str)
-                {
-                    let kind = params
-                        .and_then(|p| p.get("kind"))
-                        .and_then(Value::as_str);
-                    let tool_call_id = params
-                        .and_then(|p| p.get("toolCallId"))
-                        .and_then(Value::as_str);
-                    core.handlers
-                        .on_ask_settled(session_id, kind, tool_call_id);
-                }
-            }
-            "$/zcode/session_closed" => {
+            "_zcode/workflowListChanged" => core.handlers.on_workflow_list_changed(),
+            "_zcode/session_closed" => {
                 // Payload: {sessionId} — one copy per session alias.
                 if let Some(session_id) = params
                     .and_then(|p| p.get("sessionId"))
@@ -574,11 +628,22 @@ fn route_message(core: &Arc<ConnCore>, data: &str) {
                     core.handlers.on_session_closed(session_id);
                 }
             }
-            "$/cancel_request" => {
-                if let Some(id) = params
-                    .and_then(|p| p.get("id"))
-                    .and_then(Value::as_u64)
+            "_zcode/queue_changed" => {
+                // The view is the whole params object (sessionId included).
+                if let Some(session_id) = params
+                    .and_then(|p| p.get("sessionId"))
+                    .and_then(Value::as_str)
                 {
+                    let view = params.cloned().unwrap_or_else(|| json!({}));
+                    core.handlers.on_queue_changed(session_id, &view);
+                }
+            }
+            "$/cancel_request" => {
+                // V2 spells the target `requestId` (V1 used `id`).
+                let target = params
+                    .and_then(|p| p.get("requestId").or_else(|| p.get("id")))
+                    .and_then(Value::as_u64);
+                if let Some(id) = target {
                     core.handlers.on_cancel_request(id);
                 }
             }
@@ -597,7 +662,9 @@ fn route_message(core: &Arc<ConnCore>, data: &str) {
                     .filter(|s| !s.is_empty())
                     .unwrap_or("JSON-RPC error")
                     .to_string();
-                let _ = tx.send(Err(message));
+                let data = err.get("data").filter(|d| d.is_object()).cloned();
+                let code = err.get("code").and_then(Value::as_i64);
+                let _ = tx.send(Err(AcpRequestError(message, data, code)));
             } else {
                 let _ = tx.send(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
             }
@@ -606,11 +673,12 @@ fn route_message(core: &Arc<ConnCore>, data: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// session/new and session/load wire shapes (src/store/appStore.ts)
+// session/new and session/resume wire shapes (src/store/appStore.ts)
 // ---------------------------------------------------------------------------
 
-/// Attach tail size: a `session/load` replays only the last
-/// [`REPLAY_TAIL_LIMIT`] messages; older pages arrive via `session/load_earlier`.
+/// Attach tail size: a `session/resume` replays only the last
+/// [`REPLAY_TAIL_LIMIT`] messages; older pages arrive via
+/// `_zcode/session/load_earlier`.
 pub const REPLAY_TAIL_LIMIT: u64 = 30;
 
 /// `session/new` params. `cwd` is REQUIRED by the ACP schema — the serve-mode
@@ -620,36 +688,52 @@ pub fn session_new_params(cwd: &str) -> Value {
     json!({ "cwd": cwd, "mcpServers": [] })
 }
 
-/// `session/load` params. `cwd` is REQUIRED by the SDK schema (no default);
-/// the bridge ignores the value on load (roots are backend-authoritative),
-/// so an unknown workspace sends a "/" placeholder. The tail-replay limit
-/// rides in `_meta` (top-level unknown keys are stripped by the SDK schema);
-/// limit 0 is the bridge's metadata-only attach. `intent` (see
+/// `session/resume` params. `cwd` is REQUIRED by the SDK schema (no default);
+/// the bridge ignores the value on resume (roots are backend-authoritative),
+/// so an unknown workspace sends a "/" placeholder. `limit` 0 is the
+/// state-only sync (no `replayFrom`: nothing is replayed, the client gets
+/// the snapshot and the option lists); a positive limit rides the bridge's
+/// private cursor type (`_zcode_tail` — turn-aligned message count; V2
+/// requires the `_` prefix on cursors it does not define). `intent` (see
 /// [`crate::session::LoadIntent`]): only `Auto` is sent — `User` keeps the
-/// old wire shape (the field's absence is the bridge's "user" default).
-pub fn session_load_params(
-    session_id: &str,
-    cwd: &str,
-    limit: u64,
-    intent: LoadIntent,
-) -> Value {
-    let mut zcode = json!({ "limit": limit });
+/// wire shape free of the key (the field's absence is the bridge's "user"
+/// default).
+pub fn session_resume_params(session_id: &str, cwd: &str, limit: u64, intent: LoadIntent) -> Value {
+    let mut zcode = json!({});
     if intent == LoadIntent::Auto {
         zcode["intent"] = json!("auto");
     }
-    json!({
+    let mut params = json!({
         "sessionId": session_id,
         "cwd": cwd,
         "mcpServers": [],
         "_meta": { "zcode": zcode },
+    });
+    if limit > 0 {
+        params["replayFrom"] = json!({ "type": "_zcode_tail", "limit": limit });
+    }
+    params
+}
+
+/// `session/set_config_option` params (model / mode / thought). ACP V2
+/// TYPES the value: `type` sits beside it and a bare one is refused -32602
+/// ("expected string, received undefined") — the V1 face took a bare value.
+/// Every option the bridge advertises is an id-valued select, so the
+/// spelling is always "id" (SDK 2.12.0 `ActiveSession.setConfigOption`).
+pub fn set_config_params(session_id: &str, config_id: &str, value: &str) -> Value {
+    json!({
+        "sessionId": session_id,
+        "configId": config_id,
+        "type": "id",
+        "value": value,
     })
 }
 
-/// The `_meta.zcode.sessionClosed` flag on a `session/load` answer: the
-/// bridge retired this conversation on a remote close and — because the load
-/// declared `auto` intent — replayed the history without re-arming
-/// discovery. The caller retires its tab locally and does not retry
-/// (REMOTE-CLIENTS "Closing a session").
+/// The `_meta.zcode.sessionClosed` flag on a `session/resume` answer: the
+/// bridge retired this conversation on a remote close and — because the
+/// resume declared `auto` intent — answered without re-arming discovery. The
+/// caller retires its tab locally and does not retry (REMOTE-CLIENTS
+/// "Closing a session").
 pub fn load_result_session_closed(result: &Value) -> bool {
     result
         .pointer("/_meta/zcode/sessionClosed")
@@ -657,82 +741,40 @@ pub fn load_result_session_closed(result: &Value) -> bool {
         == Some(true)
 }
 
-/// The attach response's `replayMeta` (bridge additive; src/store/replay.ts
-/// `ReplayMeta`). Cursor fields are absent on older bridges.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct ReplayMeta {
-    pub cursor: Option<String>,
-    pub has_more: Option<bool>,
-    pub total_messages: Option<u64>,
-    /// Id of the newest message at the slice's end anchor — the preferred
-    /// reconcile key over `totalMessages` (which drifts stale after turns
-    /// watched live).
-    pub last_message_id: Option<String>,
-    /// A turn is still in flight for this session (someone else's prompt, or
-    /// one that survived our reconnect).
-    pub turn_active: Option<bool>,
-}
-
-pub fn replay_meta(result: &Value) -> Option<ReplayMeta> {
-    let meta = result.get("replayMeta")?;
-    let read = |key: &str| meta.get(key);
-    Some(ReplayMeta {
-        cursor: read("cursor").and_then(Value::as_str).map(str::to_string),
-        has_more: read("hasMore").and_then(Value::as_bool),
-        total_messages: read("totalMessages").and_then(Value::as_u64),
-        last_message_id: read("lastMessageId")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        turn_active: read("turnActive").and_then(Value::as_bool),
-    })
-}
-
-/// The session facts both `session/new` and `session/load` answers carry
+/// The session facts both `session/new` and `session/resume` answers carry
 /// (src/store/appStore.ts `createProjectSession` / `loadSession`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SessionAttachInfo {
     pub session_id: Option<String>,
     pub config_options: Vec<ConfigOption>,
     pub current_mode_id: Option<String>,
-    pub replay: Option<ReplayMeta>,
+    pub replay: Option<crate::replay::ReplayMeta>,
 }
 
 pub fn parse_session_new_result(result: &Value) -> SessionAttachInfo {
+    let config_options = parse_config_options(result);
     SessionAttachInfo {
         session_id: result
             .get("sessionId")
             .and_then(Value::as_str)
             .map(str::to_string),
-        config_options: parse_config_options(result),
-        current_mode_id: result
-            .pointer("/modes/currentModeId")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+        current_mode_id: current_mode_of(&config_options),
+        config_options,
         replay: None, // session/new has no replay
     }
 }
 
-pub fn parse_session_load_result(result: &Value) -> SessionAttachInfo {
+pub fn parse_session_resume_result(result: &Value) -> SessionAttachInfo {
+    let config_options = parse_config_options(result);
     SessionAttachInfo {
         session_id: result
             .get("sessionId")
             .and_then(Value::as_str)
             .map(str::to_string),
-        config_options: parse_config_options(result),
-        current_mode_id: result
-            .pointer("/modes/currentModeId")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        replay: replay_meta(result),
+        current_mode_id: current_mode_of(&config_options),
+        config_options,
+        replay: read_replay_meta(result),
     }
-}
-
-fn parse_config_options(result: &Value) -> Vec<ConfigOption> {
-    result
-        .get("configOptions")
-        .and_then(Value::as_array)
-        .map(|rows| rows.iter().filter_map(|r| serde_json::from_value(r.clone()).ok()).collect())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -10,17 +10,23 @@
 //! are ignored, never rejected. Optional fields stay optional; `_meta` flags
 //! (`zcode.collapsed`, `zcode.earlierPage`) ride either on the update itself
 //! or on the notification envelope — both placements are accepted.
+//!
+//! ACP V2 only (app ADR-0011): the kinds below are the V2 spellings — whole
+//! `user_message` / `agent_message` / `agent_thought`, `tool_call_update`
+//! with upsert semantics (the first update of an unknown card creates it),
+//! `plan_update` / `plan_removed`. The bridge's V1 `tool_call` and
+//! `current_mode_update` never reach this client.
 
 use serde_json::Value;
 
 use crate::acp::{
     content_diff_blocks, content_text, ConfigOption, ContextUsage, SessionUpdate, SlashCommand,
 };
-use crate::chat::{ChatMessage, ChatPart, ChatRole, ToolCallPart, TurnStats};
+use crate::chat::{ChatMessage, ChatPart, ChatRole, CompactionPart, ToolCallPart, TurnStats};
 
 /// Server-side tail replay (REMOTE-CLIENTS.md "Tail replay and history
 /// pagination"): attach ships only the last [`REPLAY_TAIL_LIMIT`] messages;
-/// older pages arrive via `session/load_earlier`.
+/// older pages arrive via `_zcode/session/load_earlier`.
 pub const REPLAY_TAIL_LIMIT: u32 = 30;
 pub const EARLIER_PAGE_LIMIT: u32 = 50;
 /// Per-session replay cache bound (LRU): a wake-reconnect or a switch back
@@ -108,17 +114,18 @@ pub fn is_local_message_id(id: Option<&str>) -> bool {
     match id {
         Some(s) => {
             let bytes = s.as_bytes();
-            bytes.len() >= 2
-                && bytes[0] == b'm'
-                && bytes[1..].iter().all(|b| b.is_ascii_digit())
+            bytes.len() >= 2 && bytes[0] == b'm' && bytes[1..].iter().all(|b| b.is_ascii_digit())
         }
         None => false,
     }
 }
 
-/// Pagination metadata from a `session/load` / `session/load_earlier`
-/// response. Field-level Optionals mirror the TS typeof guards at use sites;
-/// a missing or wrongly-typed field reads as absent.
+/// Pagination metadata from a `session/resume` answer (where it rides
+/// `_meta.zcode.replayMeta`) or an `_zcode/session/load_earlier` answer
+/// (top-level `replayMeta`). Field-level Optionals mirror the TS typeof
+/// guards at use sites; a missing or wrongly-typed field reads as absent.
+/// There is no running-state flag here: on V2 the `state_update` snapshot
+/// that precedes the resume answer owns it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ReplayMeta {
     pub cursor: Option<String>,
@@ -126,12 +133,8 @@ pub struct ReplayMeta {
     pub total_messages: Option<u64>,
     /// Bridge additive: id of the newest message at the slice's end anchor.
     /// Preferred reconcile key over `totalMessages` (which drifts stale after
-    /// turns watched live); absent on older bridges.
+    /// turns watched live).
     pub last_message_id: Option<String>,
-    /// Bridge flag: a turn is still in flight for this session (someone
-    /// else's prompt, or one that survived our reconnect) — restore the
-    /// running UI.
-    pub turn_active: Option<bool>,
 }
 
 fn opt_str(v: Option<&Value>) -> Option<String> {
@@ -157,19 +160,22 @@ fn opt_u64(v: Option<&Value>) -> Option<u64> {
     v.and_then(Value::as_u64)
 }
 
-/// Reads `result.replayMeta`; None when the result is not an object or has
-/// no `replayMeta` object.
+fn replay_meta_object(result: &Value) -> Option<&Value> {
+    let v2 = result.pointer("/_meta/zcode/replayMeta");
+    let meta = v2.or_else(|| result.get("replayMeta"))?;
+    meta.is_object().then_some(meta)
+}
+
+/// Reads the replay metadata off a result: `_meta.zcode.replayMeta` first
+/// (the `session/resume` answer), then a top-level `replayMeta` (the
+/// `_zcode/session/load_earlier` answer). None when neither is an object.
 pub fn read_replay_meta(result: &Value) -> Option<ReplayMeta> {
-    let meta = result.get("replayMeta")?;
-    if !meta.is_object() {
-        return None;
-    }
+    let meta = replay_meta_object(result)?;
     Some(ReplayMeta {
         cursor: opt_str(meta.get("cursor")),
         has_more: opt_bool(meta.get("hasMore")),
         total_messages: opt_u64(meta.get("totalMessages")),
         last_message_id: opt_str(meta.get("lastMessageId")),
-        turn_active: opt_bool(meta.get("turnActive")),
     })
 }
 
@@ -417,7 +423,10 @@ pub fn find_tool_call_part(msgs: &[ChatMessage], tool_call_id: &str) -> Option<T
 
 /// Same lookup, but returns message/part indices so the caller can replace
 /// the part in place (tool_call dedupe on insert). Empty ids never match.
-pub fn find_tool_call_part_index(msgs: &[ChatMessage], tool_call_id: &str) -> Option<(usize, usize)> {
+pub fn find_tool_call_part_index(
+    msgs: &[ChatMessage],
+    tool_call_id: &str,
+) -> Option<(usize, usize)> {
     if tool_call_id.is_empty() {
         return None;
     }
@@ -436,6 +445,15 @@ pub fn find_tool_call_part_index(msgs: &[ChatMessage], tool_call_id: &str) -> Op
     None
 }
 
+/// One V2 `notice` update: `severity` (info | warning | error), the required
+/// `title`, an optional `description`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoticeInfo {
+    pub severity: String,
+    pub title: String,
+    pub description: Option<String>,
+}
+
 /// What one applied update changed. Each [`apply_one`] branch produces at
 /// most one of these (exactly the TS single-key patch objects); `Nothing` is
 /// the TS `null` return.
@@ -446,11 +464,13 @@ pub enum ApplyPatch {
     /// Plan is a full snapshot; `None` payload clears it (empty entry list).
     Plan(Option<Vec<PlanEntry>>),
     ConfigOptions(Vec<ConfigOption>),
-    CurrentMode(String),
     Usage(ContextUsage),
     /// Full snapshot, overwrite semantics (the bridge re-sends after each
-    /// session/load).
+    /// session/resume).
     AvailableCommands(Vec<SlashCommand>),
+    /// A session-level notice — not a transcript part; the session routes it
+    /// to its transient or standing notice by severity.
+    Notice(NoticeInfo),
     Nothing,
 }
 
@@ -467,6 +487,52 @@ pub fn apply_one(
     let kind = u.session_update.as_str();
     let rest = &u.rest;
 
+    if kind == "user_message" || kind == "agent_message" || kind == "agent_thought" {
+        // A whole message (V2): the bridge echoes an inserted user message
+        // under the backend's id — the sender's optimistic bubble already
+        // shows that text under the id it adopted from the prompt answer, so
+        // an identical text part means "already rendered".
+        let role = if kind == "user_message" {
+            ChatRole::User
+        } else {
+            ChatRole::Assistant
+        };
+        let content = rest.get("content").cloned().unwrap_or(Value::Null);
+        let text = content_text(&content);
+        if text.is_empty() {
+            return ApplyPatch::Nothing;
+        }
+        let wire_id = rest
+            .get("messageId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        if let Some(m) = wire_id.and_then(|id| msgs.iter().find(|m| m.id == id)) {
+            let already_rendered = m
+                .parts
+                .iter()
+                .any(|p| matches!(p, ChatPart::Text { text: t } if *t == text));
+            if already_rendered {
+                return ApplyPatch::Nothing;
+            }
+        }
+        let part_kind = if kind == "agent_thought" {
+            TextPartKind::Thought
+        } else {
+            TextPartKind::Text
+        };
+        append_chunk_message(msgs, u, role, &text, part_kind, ids, now_ms);
+        if role == ChatRole::User {
+            if let Some(m) = msgs
+                .iter_mut()
+                .find(|m| Some(m.id.as_str()) == wire_id && m.mid.is_none())
+            {
+                // A live user message is addressable too (V2: the wire id IS
+                // the backend's message id) — the rewind gate reads `mid`.
+                m.mid = Some(m.id.clone());
+            }
+        }
+        return ApplyPatch::Messages;
+    }
     if kind == "user_message_chunk" || kind == "agent_message_chunk" {
         let role = if kind == "user_message_chunk" {
             ChatRole::User
@@ -520,108 +586,109 @@ pub fn apply_one(
         );
         return ApplyPatch::Messages;
     }
-    if kind == "tool_call" {
+    // V2 has only `tool_call_update` (upsert semantics): an update for a card
+    // nobody created yet is the creation — streaming arguments arrive this
+    // way. A card that exists is patched in place.
+    if kind == "tool_call_update" {
+        let tool_call_id = js_string_or(rest.get("toolCallId"), "");
         let update_meta = rest.get("_meta");
         let claude_meta = update_meta.and_then(|m| m.get("claudeCode"));
         let zcode_meta = update_meta.and_then(|m| m.get("zcode"));
-        // Replay harness folds (server 0.6.0): handoff summaries and
-        // rewritten tool transcripts arrive as completed tool_calls flagged
-        // in _meta.zcode.
-        let fold = match zcode_meta {
-            Some(z) if z.get("collapsed") == Some(&Value::Bool(true)) => {
-                opt_str(z.get("kind"))
+
+        if find_tool_call_part_index(msgs, &tool_call_id).is_none() {
+            // Replay harness folds (server 0.6.0): rewritten tool transcripts
+            // arrive as completed cards flagged in _meta.zcode.
+            let fold = match zcode_meta {
+                Some(z) if z.get("collapsed") == Some(&Value::Bool(true)) => opt_str(z.get("kind")),
+                _ => None,
+            };
+            let content = rest.get("content").cloned().unwrap_or(Value::Null);
+            let diffs = content_diff_blocks(&content);
+            // The bridge ships the plan/question text as the card's initial
+            // content — keep it in detail so approval cards can show it.
+            let part = ToolCallPart {
+                tool_call_id: tool_call_id.clone(),
+                tool_name: js_string_or(rest.get("title").or_else(|| rest.get("name")), "tool"),
+                detail: content_text(&content),
+                status: js_string_or(rest.get("status"), "pending"),
+                kind: opt_str(rest.get("kind")),
+                raw_name: opt_str(claude_meta.and_then(|c| c.get("toolName")))
+                    .or_else(|| opt_str(rest.get("name"))),
+                raw_input: raw_input_text(rest.get("rawInput")),
+                fold_kind: fold,
+                diffs: if diffs.is_empty() { None } else { Some(diffs) },
+            };
+            let mid = rest
+                .get("messageId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            if let Some(mid) = mid {
+                if let Some(i) = msgs.iter().position(|m| m.id == mid) {
+                    msgs[i].parts.push(ChatPart::ToolCall(part));
+                } else {
+                    msgs.push(ChatMessage {
+                        id: mid.to_owned(),
+                        role: ChatRole::Assistant,
+                        parts: vec![ChatPart::ToolCall(part)],
+                        created_at: now_ms,
+                        collapsed: None,
+                        mid: zcode_mid(u, meta),
+                    });
+                }
+                return ApplyPatch::Messages;
             }
-            _ => None,
-        };
-        let content = rest.get("content").cloned().unwrap_or(Value::Null);
-        let diffs = content_diff_blocks(&content);
-        // The bridge ships the plan/question text as the tool_call's initial
-        // content — keep it in detail so approval cards can show it.
-        let part = ToolCallPart {
-            tool_call_id: js_string_or(rest.get("toolCallId"), ""),
-            tool_name: js_string_or(rest.get("title"), "tool"),
-            detail: content_text(&content),
-            status: js_string_or(rest.get("status"), "pending"),
-            kind: opt_str(rest.get("kind")),
-            raw_name: opt_str(claude_meta.and_then(|c| c.get("toolName"))),
-            raw_input: raw_input_text(rest.get("rawInput")),
-            fold_kind: fold,
-            diffs: if diffs.is_empty() { None } else { Some(diffs) },
-        };
-        // Dedupe on every insert (REPLAY-GUIDE contract): a reannounced
-        // interaction (e.g. a still-pending plan approval) reuses its
-        // toolCallId, and replay can deliver the same historical call again.
-        // Replace the existing part in place instead of appending a second.
-        if let Some((mi, pi)) = find_tool_call_part_index(msgs, &part.tool_call_id) {
-            msgs[mi].parts[pi] = ChatPart::ToolCall(part);
+            // A message-id-less tool_call is a live-stream card: the model's own
+            // call, or sub-agent/background activity the backend rolls up into
+            // this session's event stream (those arrive at arbitrary points of
+            // the host's streaming text). Splicing a trailing message that is
+            // mid-text splits the sentence in two — the next chunk of that
+            // message would open a new part AFTER the card. A dedicated card
+            // message keeps the text whole: id'd chunks keep appending to their
+            // own message, which sits above the cards.
+            let target = match msgs.last().filter(|m| m.role == ChatRole::Assistant) {
+                Some(m)
+                    if !matches!(
+                        m.parts.last(),
+                        Some(ChatPart::Text { .. }) | Some(ChatPart::Thought { .. })
+                    ) =>
+                {
+                    m.id.clone()
+                }
+                _ => {
+                    let message = ids.new_message(ChatRole::Assistant, now_ms);
+                    let id = message.id.clone();
+                    msgs.push(message);
+                    id
+                }
+            };
+            if let Some(m) = msgs.iter_mut().find(|m| m.id == target) {
+                m.parts.push(ChatPart::ToolCall(part));
+            }
             return ApplyPatch::Messages;
         }
-        let mid = rest
-            .get("messageId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
-        if let Some(mid) = mid {
-            if let Some(i) = msgs.iter().position(|m| m.id == mid) {
-                msgs[i].parts.push(ChatPart::ToolCall(part));
-            } else {
-                msgs.push(ChatMessage {
-                    id: mid.to_owned(),
-                    role: ChatRole::Assistant,
-                    parts: vec![ChatPart::ToolCall(part)],
-                    created_at: now_ms,
-                    collapsed: None,
-                    mid: zcode_mid(u, meta),
-                });
-            }
-            return ApplyPatch::Messages;
-        }
-        // A message-id-less tool_call is a live-stream card: the model's own
-        // call, or sub-agent/background activity the backend rolls up into
-        // this session's event stream (those arrive at arbitrary points of
-        // the host's streaming text). Splicing a trailing message that is
-        // mid-text splits the sentence in two — the next chunk of that
-        // message would open a new part AFTER the card. A dedicated card
-        // message keeps the text whole: id'd chunks keep appending to their
-        // own message, which sits above the cards.
-        let target = match msgs.last().filter(|m| m.role == ChatRole::Assistant) {
-            Some(m)
-                if !matches!(
-                    m.parts.last(),
-                    Some(ChatPart::Text { .. }) | Some(ChatPart::Thought { .. })
-                ) =>
-            {
-                m.id.clone()
-            }
-            _ => {
-                let message = ids.new_message(ChatRole::Assistant, now_ms);
-                let id = message.id.clone();
-                msgs.push(message);
-                id
-            }
-        };
-        if let Some(m) = msgs.iter_mut().find(|m| m.id == target) {
-            m.parts.push(ChatPart::ToolCall(part));
-        }
-        return ApplyPatch::Messages;
-    }
-    if kind == "tool_call_update" {
-        let tool_call_id = js_string_or(rest.get("toolCallId"), "");
+
+        // The card exists: patch it in place.
         let content = rest.get("content");
         let owned = content.cloned().unwrap_or(Value::Null);
         let chunk = content_text(&owned);
         let diff_blocks = content_diff_blocks(&owned);
         // Terminal-channel Bash (enabled while an editor client is attached):
-        // output streams as _meta.terminal_output.data deltas — append them
-        // so the card keeps its output; the terminal_exit update then only
-        // closes.
-        let term_text = rest
-            .get("_meta")
-            .and_then(|m| m.get("terminal_output"))
+        // output streams as deltas in `_meta.zcode.terminalOutput.data` (V2)
+        // — append them so the card keeps its output; the terminal-exit
+        // update then only closes.
+        let term_text = zcode_meta
+            .and_then(|z| z.get("terminalOutput"))
             .and_then(|t| t.get("data"))
             .and_then(Value::as_str);
         // Non-terminal tools may carry a rawOutput string without content
         // blocks.
         let raw_out = rest.get("rawOutput").and_then(Value::as_str);
+        // V2 upserts: a later update may complete the card's identity (the
+        // first update of a streaming call carries only the id).
+        let title = opt_str(rest.get("title"));
+        let name = opt_str(rest.get("name"));
+        let kind_patch = opt_str(rest.get("kind"));
+        let raw_input_patch = raw_input_text(rest.get("rawInput"));
         // An update carrying content blocks REPLACES the whole collection
         // (text and diffs); a status-only update leaves them untouched.
         let has_content = content
@@ -667,6 +734,23 @@ pub fn apply_one(
                     if let Some(s) = &status {
                         t.status = s.clone();
                     }
+                    if let Some(title) = &title {
+                        t.tool_name = title.clone();
+                    }
+                    if kind_patch.is_some() {
+                        t.kind = kind_patch.clone();
+                    }
+                    if name.is_some() {
+                        t.raw_name = name.clone();
+                    }
+                    // Filled at creation only: a card that never got its
+                    // rawInput (created by a bare id update) takes the first
+                    // one an update brings.
+                    if t.raw_input.is_none() {
+                        if let Some(raw_input) = &raw_input_patch {
+                            t.raw_input = Some(raw_input.clone());
+                        }
+                    }
                     if has_content {
                         t.diffs = if diff_blocks.is_empty() {
                             None
@@ -680,10 +764,15 @@ pub fn apply_one(
         }
         return ApplyPatch::Nothing;
     }
-    if kind == "plan" {
+    if kind == "plan_update" {
         // Plan updates are full snapshots; render the latest one as a live
-        // status area outside the message stream.
-        let raw = rest.get("entries").and_then(Value::as_array);
+        // status area outside the message stream. V2 nests the entries under
+        // `plan`.
+        let raw = rest.get("entries").and_then(Value::as_array).or_else(|| {
+            rest.get("plan")
+                .and_then(|p| p.get("entries"))
+                .and_then(Value::as_array)
+        });
         let entries: Vec<PlanEntry> = raw
             .map(|arr| {
                 arr.iter()
@@ -706,6 +795,9 @@ pub fn apply_one(
             Some(entries)
         });
     }
+    if kind == "plan_removed" {
+        return ApplyPatch::Plan(None);
+    }
     if kind == "config_option_update" {
         let opts = rest
             .get("configOptions")
@@ -717,12 +809,6 @@ pub fn apply_one(
             });
         return match opts {
             Some(opts) => ApplyPatch::ConfigOptions(opts),
-            None => ApplyPatch::Nothing,
-        };
-    }
-    if kind == "current_mode_update" {
-        return match opt_str(rest.get("currentModeId")) {
-            Some(mode) => ApplyPatch::CurrentMode(mode),
             None => ApplyPatch::Nothing,
         };
     }
@@ -741,16 +827,85 @@ pub fn apply_one(
             Some(arr) => {
                 let commands: Vec<SlashCommand> = arr
                     .iter()
-                    .filter(|c| {
-                        c.get("name")
-                            .map(|n| n.is_string())
-                            .unwrap_or(false)
-                    })
+                    .filter(|c| c.get("name").map(|n| n.is_string()).unwrap_or(false))
                     .filter_map(|c| serde_json::from_value::<SlashCommand>(c.clone()).ok())
                     .collect();
                 ApplyPatch::AvailableCommands(commands)
             }
         };
+    }
+    if kind == "compaction_update" {
+        // A compaction's lifecycle row: created when it starts, patched in
+        // place when it ends. A completion that arrives without a start (the
+        // client joined mid-compaction, or a replayed row) still leaves a
+        // divider.
+        let status = rest
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if !matches!(
+            status.as_str(),
+            "in_progress" | "completed" | "failed" | "cancelled"
+        ) {
+            return ApplyPatch::Nothing;
+        }
+        let id = rest
+            .get("compactionId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("compact")
+            .to_owned();
+        // Search backwards: the running row sits near the end.
+        let existing = msgs.iter().enumerate().rev().find_map(|(i, m)| {
+            m.parts
+                .iter()
+                .position(|p| matches!(p, ChatPart::Compaction(c) if c.id == id))
+                .map(|at| (i, at))
+        });
+        let summary = rest
+            .get("summary")
+            .map(content_text)
+            .filter(|s| !s.is_empty());
+        let error = rest
+            .get("error")
+            .and_then(|e| {
+                e.get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| e.as_str())
+            })
+            .map(str::to_owned);
+        let part = ChatPart::Compaction(CompactionPart {
+            id,
+            status,
+            summary,
+            error,
+        });
+        match existing {
+            Some((i, at)) => msgs[i].parts[at] = part,
+            None => {
+                let mut fresh = ids.new_message(ChatRole::Assistant, now_ms);
+                fresh.parts.push(part);
+                msgs.push(fresh);
+            }
+        }
+        return ApplyPatch::Messages;
+    }
+    if kind == "notice" {
+        let title = opt_str(rest.get("title")).unwrap_or_default();
+        let description = opt_str(rest.get("description")).filter(|d| !d.is_empty());
+        if title.is_empty() && description.is_none() {
+            return ApplyPatch::Nothing;
+        }
+        return ApplyPatch::Notice(NoticeInfo {
+            severity: rest
+                .get("severity")
+                .and_then(Value::as_str)
+                .unwrap_or("info")
+                .to_owned(),
+            title,
+            description,
+        });
     }
     // Unknown kinds (additive-only contract): ignore.
     ApplyPatch::Nothing
@@ -876,10 +1031,7 @@ mod tests {
             collapsed: None,
             mid: None,
         };
-        assert_eq!(
-            snapshot_tail_id(&[thought]).as_deref(),
-            Some("thought_m9")
-        );
+        assert_eq!(snapshot_tail_id(&[thought]).as_deref(), Some("thought_m9"));
     }
 
     #[test]
@@ -954,7 +1106,9 @@ mod tests {
         );
         assert_eq!(
             msgs[0].parts[2],
-            ChatPart::Text { text: "more".into() }
+            ChatPart::Text {
+                text: "more".into()
+            }
         );
         // No messageId: merges into the trailing same-role message.
         apply_one(
@@ -967,7 +1121,9 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert_eq!(
             msgs[0].parts[2],
-            ChatPart::Text { text: "more tail".into() }
+            ChatPart::Text {
+                text: "more tail".into()
+            }
         );
     }
 
@@ -1005,7 +1161,7 @@ mod tests {
             let mut rest = serde_json::Map::new();
             rest.insert("toolCallId".to_owned(), json!(id));
             rest.insert("title".to_owned(), json!("Bash: research"));
-            SessionUpdate::with_rest("tool_call", rest)
+            SessionUpdate::with_rest("tool_call_update", rest)
         };
         apply_one(&mut msgs, &card("tc_1"), None, &mut ids, 2);
         apply_one(&mut msgs, &card("tc_2"), None, &mut ids, 3);
@@ -1016,7 +1172,10 @@ mod tests {
         assert_eq!(msgs[0].parts.len(), 1);
         assert!(matches!(&msgs[0].parts[0], ChatPart::Text { text } if text == "we can "));
         assert_eq!(msgs[1].parts.len(), 2);
-        assert!(msgs[1].parts.iter().all(|p| matches!(p, ChatPart::ToolCall(_))));
+        assert!(msgs[1]
+            .parts
+            .iter()
+            .all(|p| matches!(p, ChatPart::ToolCall(_))));
         // The text continues into its own message — healed, one part.
         apply_one(
             &mut msgs,
@@ -1043,7 +1202,7 @@ mod tests {
             let mut rest = serde_json::Map::new();
             rest.insert("toolCallId".to_owned(), json!(id));
             rest.insert("title".to_owned(), json!("Read"));
-            SessionUpdate::with_rest("tool_call", rest)
+            SessionUpdate::with_rest("tool_call_update", rest)
         };
         apply_one(&mut msgs, &card("tc_1"), None, &mut ids, 1);
         apply_one(&mut msgs, &card("tc_2"), None, &mut ids, 2);
@@ -1075,7 +1234,13 @@ mod tests {
             "rawInput".to_owned(),
             json!({ "prompt": "find the ADR", "subagent_type": "Explore" }),
         );
-        apply_one(&mut msgs, &SessionUpdate::with_rest("tool_call", rest), None, &mut ids, 1);
+        apply_one(
+            &mut msgs,
+            &SessionUpdate::with_rest("tool_call_update", rest),
+            None,
+            &mut ids,
+            1,
+        );
         let ChatPart::ToolCall(tc) = &msgs[0].parts[0] else {
             panic!("tool card");
         };
@@ -1090,12 +1255,21 @@ mod tests {
             .ok()
             .as_deref()
         );
-        // An update never carries rawInput — the creation copy survives.
+        // A later update without rawInput leaves the creation copy in place.
         let mut upd = serde_json::Map::new();
         upd.insert("toolCallId".to_owned(), json!("tc_task"));
         upd.insert("status".to_owned(), json!("completed"));
-        upd.insert("content".to_owned(), json!([{ "type": "text", "text": "result" }]));
-        apply_one(&mut msgs, &SessionUpdate::with_rest("tool_call_update", upd), None, &mut ids, 2);
+        upd.insert(
+            "content".to_owned(),
+            json!([{ "type": "text", "text": "result" }]),
+        );
+        apply_one(
+            &mut msgs,
+            &SessionUpdate::with_rest("tool_call_update", upd),
+            None,
+            &mut ids,
+            2,
+        );
         let ChatPart::ToolCall(tc) = &msgs[0].parts[0] else {
             panic!("tool card");
         };
@@ -1104,7 +1278,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_call_parts_dedupe_on_tool_call_id() {
+    fn a_readvertised_call_patches_the_one_card() {
         let mut msgs = Vec::new();
         let mut ids = factory();
         let mut rest = serde_json::Map::new();
@@ -1121,13 +1295,14 @@ mod tests {
         );
         apply_one(
             &mut msgs,
-            &SessionUpdate::with_rest("tool_call", rest.clone()),
+            &SessionUpdate::with_rest("tool_call_update", rest.clone()),
             None,
             &mut ids,
             1,
         );
-        // Same toolCallId reannounced (replay re-delivery): replaced in
-        // place, never a second part.
+        // Same toolCallId readvertised (a still-pending interaction, or a
+        // replay re-delivery): patched in place, never a second card. Fields
+        // the update does not carry keep the creation copy.
         rest.insert(
             "content".to_owned(),
             json!({ "type": "text", "text": "output v2" }),
@@ -1135,7 +1310,7 @@ mod tests {
         rest.insert("status".to_owned(), json!("completed"));
         apply_one(
             &mut msgs,
-            &SessionUpdate::with_rest("tool_call", rest),
+            &SessionUpdate::with_rest("tool_call_update", rest),
             None,
             &mut ids,
             2,
@@ -1167,10 +1342,13 @@ mod tests {
         let mut call = serde_json::Map::new();
         call.insert("toolCallId".to_owned(), json!("tc_1"));
         call.insert("title".to_owned(), json!("Bash"));
-        call.insert("content".to_owned(), json!({ "type": "text", "text": "v1" }));
+        call.insert(
+            "content".to_owned(),
+            json!({ "type": "text", "text": "v1" }),
+        );
         apply_one(
             &mut msgs,
-            &SessionUpdate::with_rest("tool_call", call),
+            &SessionUpdate::with_rest("tool_call_update", call),
             None,
             &mut ids,
             1,
@@ -1216,7 +1394,7 @@ mod tests {
         term.insert("toolCallId".to_owned(), json!("tc_1"));
         term.insert(
             "_meta".to_owned(),
-            json!({ "terminal_output": { "data": "line1\n" } }),
+            json!({ "zcode": { "terminalOutput": { "terminalId": "t_1", "data": "line1\n" } } }),
         );
         apply_one(
             &mut msgs,
@@ -1247,7 +1425,11 @@ mod tests {
         with_diff.insert("toolCallId".to_owned(), json!("tc_1"));
         with_diff.insert(
             "content".to_owned(),
-            json!([{ "type": "diff", "path": "/a", "oldText": null, "newText": "n" }]),
+            json!([{
+                "type": "diff",
+                "changes": [{ "operation": "add", "path": "/a" }],
+                "_meta": { "zcode": { "diff": { "path": "/a", "oldText": null, "newText": "n" } } }
+            }]),
         );
         apply_one(
             &mut msgs,
@@ -1292,7 +1474,7 @@ mod tests {
             call.insert("status".to_owned(), json!("pending"));
             apply_one(
                 &mut msgs,
-                &SessionUpdate::with_rest("tool_call", call),
+                &SessionUpdate::with_rest("tool_call_update", call),
                 None,
                 &mut ids,
                 1,
@@ -1323,19 +1505,130 @@ mod tests {
     }
 
     #[test]
+    fn a_compaction_is_a_lifecycle_row() {
+        let mut msgs = Vec::new();
+        let mut ids = factory();
+        let row = |id: &str, status: &str| {
+            SessionUpdate::with_rest(
+                "compaction_update",
+                serde_json::Map::from_iter([
+                    ("compactionId".to_owned(), json!(id)),
+                    ("status".to_owned(), json!(status)),
+                ]),
+            )
+        };
+        fn compaction(m: &ChatMessage) -> &CompactionPart {
+            match m.parts.first() {
+                Some(ChatPart::Compaction(c)) => c,
+                other => panic!("expected a compaction row, got {other:?}"),
+            }
+        }
+
+        // Live: the start creates a spinner row; the end patches it in place
+        // and carries no summary.
+        assert_eq!(
+            apply_one(
+                &mut msgs,
+                &row("compact_a", "in_progress"),
+                None,
+                &mut ids,
+                1
+            ),
+            ApplyPatch::Messages
+        );
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(compaction(&msgs[0]).status, "in_progress");
+        assert_eq!(
+            apply_one(&mut msgs, &row("compact_a", "completed"), None, &mut ids, 2),
+            ApplyPatch::Messages
+        );
+        assert_eq!(msgs.len(), 1);
+        let done = compaction(&msgs[0]);
+        assert_eq!(done.status, "completed");
+        assert_eq!((done.summary.clone(), done.error.clone()), (None, None));
+
+        // Replay: a completed row with its summary; the fold flags ride `_meta`.
+        let replayed = SessionUpdate::with_rest(
+            "compaction_update",
+            serde_json::Map::from_iter([
+                ("compactionId".to_owned(), json!("histfold_1")),
+                ("status".to_owned(), json!("completed")),
+                (
+                    "summary".to_owned(),
+                    json!([{ "type": "text", "text": "Earlier work, summarized." }]),
+                ),
+                (
+                    "_meta".to_owned(),
+                    json!({ "zcode": { "title": "Compact summary", "collapsed": "compact" } }),
+                ),
+            ]),
+        );
+        assert_eq!(
+            apply_one(&mut msgs, &replayed, None, &mut ids, 3),
+            ApplyPatch::Messages
+        );
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(
+            compaction(&msgs[1]).summary.as_deref(),
+            Some("Earlier work, summarized.")
+        );
+
+        // A failure that lands without a start still leaves its divider.
+        let failed = SessionUpdate::with_rest(
+            "compaction_update",
+            serde_json::Map::from_iter([
+                ("compactionId".to_owned(), json!("compact_b")),
+                ("status".to_owned(), json!("failed")),
+                (
+                    "error".to_owned(),
+                    json!({ "message": "context was not compressed" }),
+                ),
+            ]),
+        );
+        assert_eq!(
+            apply_one(&mut msgs, &failed, None, &mut ids, 4),
+            ApplyPatch::Messages
+        );
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(
+            compaction(&msgs[2]).error.as_deref(),
+            Some("context was not compressed")
+        );
+
+        // Anything else is not a lifecycle (additive-only contract).
+        let odd = row("compact_c", "paused");
+        assert_eq!(
+            apply_one(&mut msgs, &odd, None, &mut ids, 5),
+            ApplyPatch::Nothing
+        );
+        assert_eq!(msgs.len(), 3);
+
+        // The row survives the snapshot cache round-trip.
+        let back: Vec<ChatMessage> =
+            serde_json::from_str(&serde_json::to_string(&msgs).unwrap()).expect("serializable");
+        assert_eq!(back, msgs);
+    }
+
+    #[test]
     fn session_level_kinds_carry_their_own_values() {
         let mut msgs = Vec::new();
         let mut ids = factory();
 
+        // V2 nests the entries under `plan`.
         let plan = SessionUpdate::with_rest(
-            "plan",
-            serde_json::Map::from_iter([
-                ("entries".to_owned(), json!([
-                    { "content": "step one", "status": "completed" },
-                    { "content": "step two", "status": "pending" },
-                    { "status": "no content dropped" },
-                ])),
-            ]),
+            "plan_update",
+            serde_json::Map::from_iter([(
+                "plan".to_owned(),
+                json!({
+                    "type": "items",
+                    "planId": "plan",
+                    "entries": [
+                        { "content": "step one", "status": "completed" },
+                        { "content": "step two", "status": "pending" },
+                        { "status": "no content dropped" },
+                    ]
+                }),
+            )]),
         );
         assert_eq!(
             apply_one(&mut msgs, &plan, None, &mut ids, 1),
@@ -1350,13 +1643,13 @@ mod tests {
                 },
             ]))
         );
-        // An emptied plan clears the snapshot.
-        let empty_plan = SessionUpdate::with_rest(
-            "plan",
-            serde_json::Map::from_iter([("entries".to_owned(), json!([]))]),
+        // The bridge's spelling of an emptied plan clears the snapshot.
+        let removed = SessionUpdate::with_rest(
+            "plan_removed",
+            serde_json::Map::from_iter([("planId".to_owned(), json!("plan"))]),
         );
         assert_eq!(
-            apply_one(&mut msgs, &empty_plan, None, &mut ids, 2),
+            apply_one(&mut msgs, &removed, None, &mut ids, 2),
             ApplyPatch::Plan(None)
         );
 
@@ -1369,7 +1662,10 @@ mod tests {
         );
         assert_eq!(
             apply_one(&mut msgs, &usage, None, &mut ids, 3),
-            ApplyPatch::Usage(ContextUsage { used: 120, size: 200 })
+            ApplyPatch::Usage(ContextUsage {
+                used: 120,
+                size: 200
+            })
         );
         // Missing size -> no patch (both numbers required).
         let half = SessionUpdate::with_rest(
@@ -1381,13 +1677,15 @@ mod tests {
             ApplyPatch::Nothing
         );
 
+        // The mode rides the option list on V2; the V1 spelling is dropped by
+        // the bridge and ignored here too.
         let mode = SessionUpdate::with_rest(
             "current_mode_update",
             serde_json::Map::from_iter([("currentModeId".to_owned(), json!("code"))]),
         );
         assert_eq!(
             apply_one(&mut msgs, &mode, None, &mut ids, 5),
-            ApplyPatch::CurrentMode("code".into())
+            ApplyPatch::Nothing
         );
 
         let commands = SessionUpdate::with_rest(
@@ -1413,11 +1711,224 @@ mod tests {
             ApplyPatch::Nothing
         );
 
+        // A notice is a session-level value, never a transcript part.
+        let notice = SessionUpdate::with_rest(
+            "notice",
+            serde_json::Map::from_iter([
+                ("severity".to_owned(), json!("warning")),
+                ("title".to_owned(), json!("Plugins degraded")),
+                ("description".to_owned(), json!("2 plugins failed to load")),
+            ]),
+        );
+        assert_eq!(
+            apply_one(&mut msgs, &notice, None, &mut ids, 9),
+            ApplyPatch::Notice(NoticeInfo {
+                severity: "warning".into(),
+                title: "Plugins degraded".into(),
+                description: Some("2 plugins failed to load".into()),
+            })
+        );
+        // An empty notice carries nothing; severity defaults to info.
+        let bare = SessionUpdate::new("notice");
+        assert_eq!(
+            apply_one(&mut msgs, &bare, None, &mut ids, 10),
+            ApplyPatch::Nothing
+        );
+        let untitled = SessionUpdate::with_rest(
+            "notice",
+            serde_json::Map::from_iter([("description".to_owned(), json!("just a line"))]),
+        );
+        assert_eq!(
+            apply_one(&mut msgs, &untitled, None, &mut ids, 11),
+            ApplyPatch::Notice(NoticeInfo {
+                severity: "info".into(),
+                title: String::new(),
+                description: Some("just a line".into()),
+            })
+        );
+
         // Empty chunk text is a no-op.
         let empty_chunk = chunk("agent_message_chunk", Some("m_x"), "");
         assert_eq!(
-            apply_one(&mut msgs, &empty_chunk, None, &mut ids, 8),
+            apply_one(&mut msgs, &empty_chunk, None, &mut ids, 12),
             ApplyPatch::Nothing
         );
+    }
+
+    #[test]
+    fn whole_messages_render_once() {
+        let mut msgs = Vec::new();
+        let mut ids = factory();
+        let whole = |kind: &str, mid: &str, text: &str| {
+            let mut rest = serde_json::Map::new();
+            rest.insert(
+                "content".to_owned(),
+                json!([{ "type": "text", "text": text }]),
+            );
+            rest.insert("messageId".to_owned(), json!(mid));
+            SessionUpdate::with_rest(kind, rest)
+        };
+        // The optimistic bubble adopted the backend's id from the prompt
+        // answer and already shows the text: the bridge's whole-message echo
+        // under that id is already rendered.
+        apply_one(
+            &mut msgs,
+            &chunk("user_message_chunk", Some("u-1"), "hi"),
+            None,
+            &mut ids,
+            1,
+        );
+        assert_eq!(
+            apply_one(
+                &mut msgs,
+                &whole("user_message", "u-1", "hi"),
+                None,
+                &mut ids,
+                2
+            ),
+            ApplyPatch::Nothing
+        );
+        assert_eq!(msgs.len(), 1);
+        // A whole message nobody rendered yet lands as one message under its
+        // id; a user message is addressable (mid = the wire id).
+        assert_eq!(
+            apply_one(
+                &mut msgs,
+                &whole("agent_message", "a-1", "hello"),
+                None,
+                &mut ids,
+                3
+            ),
+            ApplyPatch::Messages
+        );
+        assert_eq!(msgs[1].id, "a-1");
+        assert_eq!(msgs[1].role, ChatRole::Assistant);
+        assert_eq!(
+            msgs[1].parts,
+            vec![ChatPart::Text {
+                text: "hello".into()
+            }]
+        );
+        assert_eq!(
+            apply_one(
+                &mut msgs,
+                &whole("user_message", "u-2", "next"),
+                None,
+                &mut ids,
+                4
+            ),
+            ApplyPatch::Messages
+        );
+        assert_eq!(msgs[2].mid.as_deref(), Some("u-2"));
+        // A thought is a whole message too, as a thought part.
+        apply_one(
+            &mut msgs,
+            &whole("agent_thought", "thought_a2", "hmm"),
+            None,
+            &mut ids,
+            5,
+        );
+        assert_eq!(
+            msgs[3].parts,
+            vec![ChatPart::Thought { text: "hmm".into() }]
+        );
+        // Different text under a known id is a new part of that message, not
+        // a duplicate echo.
+        apply_one(
+            &mut msgs,
+            &whole("user_message", "u-2", " and more"),
+            None,
+            &mut ids,
+            6,
+        );
+        assert_eq!(
+            msgs[2].parts,
+            vec![ChatPart::Text {
+                text: "next and more".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn replay_meta_is_read_from_both_placements() {
+        // The session/resume answer nests it under _meta.zcode.
+        let resume = json!({
+            "configOptions": [],
+            "_meta": { "zcode": { "replayMeta": {
+                "cursor": "c", "hasMore": true, "totalMessages": 99, "lastMessageId": "m_1"
+            } } }
+        });
+        let meta = read_replay_meta(&resume).expect("resume meta");
+        assert_eq!(meta.cursor.as_deref(), Some("c"));
+        assert_eq!(meta.has_more, Some(true));
+        assert_eq!(meta.total_messages, Some(99));
+        assert_eq!(meta.last_message_id.as_deref(), Some("m_1"));
+        // The _zcode/session/load_earlier answer keeps it top-level.
+        let page = json!({ "replayMeta": { "cursor": "p", "hasMore": false } });
+        let meta = read_replay_meta(&page).expect("page meta");
+        assert_eq!(meta.cursor.as_deref(), Some("p"));
+        assert_eq!(meta.has_more, Some(false));
+        assert_eq!(meta.total_messages, None);
+        assert!(read_replay_meta(&json!({ "replayMeta": "bad" })).is_none());
+        assert!(read_replay_meta(&json!({})).is_none());
+        assert!(read_replay_meta(&Value::Null).is_none());
+    }
+
+    #[test]
+    fn a_bare_id_update_creates_and_a_later_one_completes_the_card() {
+        // Streaming calls arrive as a bare id first (V2 upsert); the title
+        // and the arguments follow in later updates.
+        let mut msgs = Vec::new();
+        let mut ids = factory();
+        let mut bare = serde_json::Map::new();
+        bare.insert("toolCallId".to_owned(), json!("tc_stream"));
+        apply_one(
+            &mut msgs,
+            &SessionUpdate::with_rest("tool_call_update", bare),
+            None,
+            &mut ids,
+            1,
+        );
+        let part = find_tool_call_part(&msgs, "tc_stream").expect("card created");
+        assert_eq!(part.tool_name, "tool");
+        assert_eq!(part.status, "pending");
+        assert_eq!(part.raw_name, None);
+        let mut named = serde_json::Map::new();
+        named.insert("toolCallId".to_owned(), json!("tc_stream"));
+        named.insert("title".to_owned(), json!("Read: src/main.rs"));
+        named.insert("name".to_owned(), json!("Read"));
+        named.insert("kind".to_owned(), json!("read"));
+        named.insert("status".to_owned(), json!("in_progress"));
+        named.insert("rawInput".to_owned(), json!({ "file_path": "src/main.rs" }));
+        apply_one(
+            &mut msgs,
+            &SessionUpdate::with_rest("tool_call_update", named),
+            None,
+            &mut ids,
+            2,
+        );
+        let part = find_tool_call_part(&msgs, "tc_stream").expect("card");
+        assert_eq!(part.tool_name, "Read: src/main.rs");
+        assert_eq!(part.raw_name.as_deref(), Some("Read"));
+        assert_eq!(part.kind.as_deref(), Some("read"));
+        assert_eq!(part.status, "in_progress");
+        assert_eq!(
+            part.raw_input.as_deref(),
+            Some("{\n  \"file_path\": \"src/main.rs\"\n}")
+        );
+        // A title-less creation falls back to the raw name.
+        let mut name_only = serde_json::Map::new();
+        name_only.insert("toolCallId".to_owned(), json!("tc_name"));
+        name_only.insert("name".to_owned(), json!("Grep"));
+        apply_one(
+            &mut msgs,
+            &SessionUpdate::with_rest("tool_call_update", name_only),
+            None,
+            &mut ids,
+            3,
+        );
+        let part = find_tool_call_part(&msgs, "tc_name").expect("card");
+        assert_eq!(part.tool_name, "Grep");
+        assert_eq!(part.raw_name.as_deref(), Some("Grep"));
     }
 }

@@ -36,9 +36,24 @@ pub struct ToolCallPart {
     pub diffs: Option<Vec<AcpDiffContent>>,
 }
 
+/// A context compaction in the transcript (V2 `compaction_update`): a
+/// spinner row while it runs, a divider once it ended. The summary exists on
+/// replayed rows only — the live completion reports the outcome alone.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactionPart {
+    pub id: String,
+    /// `in_progress` | `completed` | `failed` | `cancelled`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// One rendered part of a chat message (TS `ChatPart` union, tagged by
-/// `type`): plain text, thought text, prompt-attachment image, or a tool
-/// call card.
+/// `type`): plain text, thought text, prompt-attachment image, a tool call
+/// card, or a compaction row.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum ChatPart {
@@ -53,6 +68,7 @@ pub enum ChatPart {
         image: String,
     },
     ToolCall(ToolCallPart),
+    Compaction(CompactionPart),
 }
 
 /// A compressed prompt attachment ready for the wire (ADR 0007): base64
@@ -90,10 +106,12 @@ pub struct ChatMessage {
     /// instead of a wall of user text (`_meta.zcode.collapsed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collapsed: Option<bool>,
-    /// Replay-only rewind handle (`_meta.zcode.mid`, bridge spec §4.3):
-    /// present iff this row is a backend-addressable message. Live echoes
-    /// and local optimistic bubbles never carry one — presence is the UI's
-    /// addressable gate next to the connection-level `rewind_capable`.
+    /// Rewind handle (bridge spec §4.3): present iff this row carries the
+    /// backend's message id — a replayed row through `_meta.zcode.mid`, and
+    /// on ACP V2 the locally sent prompt too (the bridge echoes an inserted
+    /// user message under the id `session/prompt` answered with, which the
+    /// bubble adopts). Presence is the UI's addressable gate next to the
+    /// connection-level `rewind_capable`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mid: Option<String>,
 }

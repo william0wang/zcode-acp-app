@@ -30,6 +30,9 @@
 //!   EADDRINUSE race adjudication, guided token setup (desktop-only logic)
 //! - [`hub`] — hub discovery/history/fs REST payloads, connection profiles
 //! - [`acp`] — ACP `session/update` wire types and content-block helpers
+//! - [`background`] — a session's background work on the V2 wire: shells
+//!   (terminals), subagents (child sessions), workflow runs (tool calls)
+//!   (`src/store/background.ts`)
 //! - [`approval`] — approval card semantics: the three card shapes (Plan /
 //!   Tool / Question), `session/request_permission` / `elicitation/create`
 //!   parsing, context matched by `toolCallId`, and the Permission Race state
@@ -66,6 +69,7 @@
 pub mod acp;
 pub mod acp_client;
 pub mod approval;
+pub mod background;
 pub mod bootstrap;
 pub mod chat;
 pub mod clock;

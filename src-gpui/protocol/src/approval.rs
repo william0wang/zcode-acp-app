@@ -10,11 +10,10 @@
 //! options alone.
 //!
 //! Permission Race (CONTEXT.md): first-response-wins across clients. The
-//! losing dismissal signals are `$/cancel_request` (the protocol-level
-//! cancel, TS `onCancelRequest`) and — what the bridge actually broadcasts,
-//! because the Node SDK never forwards the cancellation — `$/zcode/ask_settled`
-//! (`zcode-acp-server` `emitAskSettled`, mirrored by martty's
-//! `dismiss_ask_for_session`). Both drop the pending card without answering.
+//! losing dismissal is the protocol-level `$/cancel_request` (TS
+//! `onCancelRequest`, spelled with `requestId` on V2) — it drops the pending
+//! card without answering. (The V1 face's `$/zcode/ask_settled` broadcast is
+//! not sent to a V2 connection.)
 
 use std::collections::HashMap;
 
@@ -26,6 +25,8 @@ use crate::chat::{ChatMessage, ChatPart, ChatRole, ToolCallPart};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PermissionOption {
     pub option_id: String,
+    /// V2 option kind (`allow_once` | `allow_always` | `reject_once` |
+    /// `reject_always`); the bridge fills it on every option.
     pub kind: Option<String>,
     pub name: Option<String>,
 }
@@ -130,7 +131,10 @@ pub enum ApprovalShape {
 /// (PermissionDialog.tsx `isPlan` / `isQuestion`).
 pub fn permission_shape(pending: &PendingPermission) -> ApprovalShape {
     let ctx = pending.context.as_ref();
-    if ctx.map(|c| c.kind.as_deref() == Some("switch_mode")).unwrap_or(false) {
+    if ctx
+        .map(|c| c.kind.as_deref() == Some("switch_mode"))
+        .unwrap_or(false)
+    {
         return ApprovalShape::Plan;
     }
     let has = |id: &str| pending.options.iter().any(|o| o.option_id == id);
@@ -231,19 +235,34 @@ fn ask_question_from_wire(tool_call_id: Option<&str>, raw_input: Option<&Value>)
         return None;
     }
     let idx = tool_call_id
-        .and_then(|id| id.split('_').filter_map(|seg| seg.parse::<usize>().ok()).next())
+        .and_then(|id| {
+            id.split('_')
+                .filter_map(|seg| seg.parse::<usize>().ok())
+                .next()
+        })
         .map(|i| i.min(texts.len() - 1))
         .unwrap_or(0);
     texts.get(idx).map(|s| s.to_string())
 }
 
+/// The tool call a V2 permission request is about. The request is
+/// self-contained: `subject.toolCall` is the call even when its
+/// `tool_call_update` never reached this transcript (the ask was re-delivered
+/// after a reconnect). None for any other subject.
+pub fn permission_tool_call(params: &Value) -> Option<&Value> {
+    let subject = params.get("subject").filter(|s| s.is_object())?;
+    if subject.get("type").and_then(Value::as_str) != Some("tool_call") {
+        return None;
+    }
+    subject.get("toolCall").filter(|tc| tc.is_object())
+}
+
 /// Builds the card context from a `session/request_permission` params object
-/// (appStore.ts `resolveApprovalContext`). Wire-provided popup fields (bridge
-/// 0.33+ `toolCall.title` / `toolCall.content`) are preferred over the matched
-/// tool_call part and the INPUT_KEYS heuristic; `plan` rides on
-/// `toolCall.rawInput.plan`.
+/// (appStore.ts `resolveApprovalContext`). Wire-provided popup fields (the
+/// call's `title` / `content`) are preferred over the matched tool_call part
+/// and the INPUT_KEYS heuristic; `plan` rides on `toolCall.rawInput.plan`.
 pub fn build_approval_context(params: &Value, messages: &[ChatMessage]) -> Option<ApprovalContext> {
-    let tc = params.get("toolCall").filter(|v| v.is_object())?;
+    let tc = permission_tool_call(params)?;
     let tool_call_id = tc
         .get("toolCallId")
         .and_then(Value::as_str)
@@ -338,14 +357,8 @@ pub fn parse_permission(
                     let option_id = row.get("optionId").and_then(Value::as_str)?;
                     Some(PermissionOption {
                         option_id: option_id.to_string(),
-                        kind: row
-                            .get("kind")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                        name: row
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
+                        kind: row.get("kind").and_then(Value::as_str).map(str::to_string),
+                        name: row.get("name").and_then(Value::as_str).map(str::to_string),
                     })
                 })
                 .collect::<Vec<_>>()
@@ -387,10 +400,11 @@ pub fn parse_elicitation(request_id: u64, params: &Value) -> Option<PendingElici
         let Some(prop) = prop.as_object() else {
             continue;
         };
-        let variants = prop
-            .get("oneOf")
-            .and_then(Value::as_array)
-            .or_else(|| prop.get("items").and_then(|i| i.get("anyOf")).and_then(Value::as_array));
+        let variants = prop.get("oneOf").and_then(Value::as_array).or_else(|| {
+            prop.get("items")
+                .and_then(|i| i.get("anyOf"))
+                .and_then(Value::as_array)
+        });
         let Some(variants) = variants else {
             continue; // not a question field (additive schema)
         };
@@ -495,9 +509,9 @@ pub fn elicitation_result(answers: Option<&ElicitAnswers>) -> Value {
             for (key, value) in fields {
                 let v = match value {
                     ElicitValue::One(s) => Value::String(s.clone()),
-                    ElicitValue::Many(list) => Value::Array(
-                        list.iter().map(|s| Value::String(s.clone())).collect(),
-                    ),
+                    ElicitValue::Many(list) => {
+                        Value::Array(list.iter().map(|s| Value::String(s.clone())).collect())
+                    }
                 };
                 content.insert(key.clone(), v);
             }
@@ -621,12 +635,19 @@ impl ApprovalCore {
             "session/request_permission" => {
                 let pending = parse_permission(request_id, params, messages);
                 let session_id = pending.session_id.clone();
-                // The short toast title: the wire title, the raw toolName
-                // param, or "tool" (appStore.ts).
+                // The short toast title: the request's V2 `title` (the bridge
+                // fills it from the call's title), else the raw toolName
+                // param, else "tool" (appStore.ts).
                 let title = params
-                    .pointer("/toolCall/title")
+                    .get("title")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        permission_tool_call(params)
+                            .and_then(|tc| tc.get("title"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    })
                     .or_else(|| {
                         params
                             .get("toolName")
@@ -738,40 +759,6 @@ impl ApprovalCore {
         cleared
     }
 
-    /// `$/zcode/ask_settled`: the ask was decided on another client (or the
-    /// bridge's wait broke) — dismiss this session's copy of the dialog. The
-    /// winning client already removed its own entry, so this is a no-op
-    /// there. Returns the dropped request ids so the caller can drop their
-    /// responders.
-    pub fn on_ask_settled(
-        &mut self,
-        session_id: &str,
-        kind: Option<&str>,
-        tool_call_id: Option<&str>,
-    ) -> Vec<u64> {
-        let mut removed = Vec::new();
-        if kind.map(|k| k == "permission").unwrap_or(true) {
-            let matches = self.permissions.get(session_id).is_some_and(|p| {
-                tool_call_id
-                    .map(|id| p.context.as_ref().and_then(|c| c.tool_call_id.as_deref()) == Some(id))
-                    .unwrap_or(true)
-            });
-            if matches {
-                if let Some(p) = self.permissions.remove(session_id) {
-                    removed.push(p.request_id);
-                }
-            }
-        }
-        if kind.map(|k| k == "elicitation").unwrap_or(true) {
-            // Elicitation asks carry no toolCallId in the settle payload;
-            // kind alone addresses them.
-            if let Some(e) = self.elicitations.remove(session_id) {
-                removed.push(e.request_id);
-            }
-        }
-        removed
-    }
-
     /// The pending ask of one session — the card renders ONLY there
     /// (PermissionDialog's `permissions[activeSessionId]`).
     pub fn pending_for_session(&self, session_id: &str) -> Option<PendingAsk> {
@@ -861,7 +848,12 @@ mod tests {
     use crate::chat::{ChatMessage, ChatPart, ToolCallPart};
     use serde_json::json;
 
-    fn msg_with_tool_call(id: &str, name: &str, raw_name: Option<&str>, detail: &str) -> ChatMessage {
+    fn msg_with_tool_call(
+        id: &str,
+        name: &str,
+        raw_name: Option<&str>,
+        detail: &str,
+    ) -> ChatMessage {
         ChatMessage {
             id: format!("m_{id}"),
             role: ChatRole::Assistant,
@@ -892,15 +884,16 @@ mod tests {
         ];
         let params = json!({
             "sessionId": "s1",
+            "title": "Edit: file.rs",
             "options": [{ "optionId": "allow_once", "kind": "allow_once", "name": "Allow" }],
-            "toolCall": {
+            "subject": { "type": "tool_call", "toolCall": {
                 "toolCallId": "tc_2",
                 "title": "Edit: file.rs",
                 "rawInput": { "file_path": "/x.rs", "command": "none" },
                 "content": [
                     { "type": "content", "content": { "type": "text", "text": "wire body" } }
                 ]
-            }
+            } }
         });
         let ctx = build_approval_context(&params, &messages).expect("context");
         // Part fields enrich: raw backend name and kind come from the matched
@@ -917,10 +910,15 @@ mod tests {
 
     #[test]
     fn context_falls_back_to_the_matched_part_when_the_wire_carries_nothing() {
-        let messages = vec![msg_with_tool_call("tc_9", "Bash: npm test", None, "part-only detail")];
+        let messages = vec![msg_with_tool_call(
+            "tc_9",
+            "Bash: npm test",
+            None,
+            "part-only detail",
+        )];
         let params = json!({
             "sessionId": "s1",
-            "toolCall": { "toolCallId": "tc_9", "rawInput": null }
+            "subject": { "type": "tool_call", "toolCall": { "toolCallId": "tc_9", "rawInput": null } }
         });
         let ctx = build_approval_context(&params, &messages).expect("context");
         assert_eq!(ctx.title.as_deref(), Some("Bash: npm test"));
@@ -930,23 +928,44 @@ mod tests {
 
     #[test]
     fn context_without_any_signal_is_none() {
-        let params = json!({ "sessionId": "s1", "toolCall": {} });
+        let params =
+            json!({ "sessionId": "s1", "subject": { "type": "tool_call", "toolCall": {} } });
         assert_eq!(build_approval_context(&params, &[]), None);
-        // No toolCall object at all.
-        assert_eq!(build_approval_context(&json!({ "sessionId": "s1" }), &[]), None);
+        // No tool-call subject at all.
+        assert_eq!(
+            build_approval_context(&json!({ "sessionId": "s1" }), &[]),
+            None
+        );
+        assert_eq!(
+            build_approval_context(
+                &json!({ "sessionId": "s1", "toolCall": { "toolCallId": "tc_1" } }),
+                &[]
+            ),
+            None,
+            "the V1 placement (a top-level toolCall, no subject) is not read"
+        );
+        // Another subject type is not a tool permission.
+        assert_eq!(
+            build_approval_context(
+                &json!({ "subject": { "type": "other", "toolCall": { "toolCallId": "tc_1" } } }),
+                &[]
+            ),
+            None
+        );
     }
 
     #[test]
     fn wire_only_ask_user_question_rebuilds_the_card_when_the_part_is_missing() {
         let params = json!({
-            "toolCall": {
+            "title": "Which version?",
+            "subject": { "type": "tool_call", "toolCall": {
                 "toolCallId": "tc_9_1",
                 "rawInput": { "questions": [
                     { "question": "Which library?", "options": [{ "label": "A" }] },
                     { "question": "Which version?", "options": [{ "label": "1" }] }
                 ] },
                 "title": "Which version?"
-            }
+            } }
         });
         let ctx = build_approval_context(&params, &[]).expect("context");
         assert_eq!(ctx.tool_name.as_deref(), Some("AskUserQuestion"));
@@ -958,10 +977,10 @@ mod tests {
         // Multi-select popups carry `_N_M`; the FIRST numeric segment is the
         // question index.
         let params = json!({
-            "toolCall": {
+            "subject": { "type": "tool_call", "toolCall": {
                 "toolCallId": "ask_1_0",
                 "rawInput": { "questions": [ { "question": "Q0" }, { "question": "Q1" } ] }
-            }
+            } }
         });
         let ctx = build_approval_context(&params, &[]).expect("context");
         assert_eq!(ctx.tool_name.as_deref(), Some("AskUserQuestion"));
@@ -971,7 +990,9 @@ mod tests {
     #[test]
     fn non_question_raw_input_stays_a_plain_tool_card() {
         let params = json!({
-            "toolCall": { "toolCallId": "call_1", "rawInput": { "command": "npm test" } }
+            "subject": { "type": "tool_call", "toolCall": {
+                "toolCallId": "call_1", "rawInput": { "command": "npm test" }
+            } }
         });
         let ctx = build_approval_context(&params, &[]).expect("context");
         assert_eq!(ctx.tool_name, None);
@@ -985,11 +1006,11 @@ mod tests {
         user_msg.role = ChatRole::User;
         let messages = vec![user_msg];
         let params = json!({
-            "toolCall": {
+            "subject": { "type": "tool_call", "toolCall": {
                 "toolCallId": "tc_p",
                 "rawInput": { "plan": "# The plan" },
                 "title": "Ready to code?"
-            }
+            } }
         });
         let ctx = build_approval_context(&params, &messages).expect("context");
         assert_eq!(ctx.plan.as_deref(), Some("# The plan"));
@@ -1016,12 +1037,18 @@ mod tests {
                 ..Default::default()
             }),
         };
-        assert_eq!(permission_shape(&mk(Some("switch_mode"), &[])), ApprovalShape::Plan);
+        assert_eq!(
+            permission_shape(&mk(Some("switch_mode"), &[])),
+            ApprovalShape::Plan
+        );
         assert_eq!(
             permission_shape(&mk(None, &["approve", "reject"])),
             ApprovalShape::Plan
         );
-        assert_eq!(permission_shape(&mk(None, &["allow_once"])), ApprovalShape::Tool);
+        assert_eq!(
+            permission_shape(&mk(None, &["allow_once"])),
+            ApprovalShape::Tool
+        );
         let question = PendingPermission {
             context: Some(ApprovalContext {
                 tool_name: Some("AskUserQuestion".into()),
@@ -1094,7 +1121,10 @@ mod tests {
         assert_eq!(q0.other_key.as_deref(), Some("q_0_other"));
         assert!(!q0.multi);
         assert_eq!(
-            q0.options.iter().map(|o| o.value.as_str()).collect::<Vec<_>>(),
+            q0.options
+                .iter()
+                .map(|o| o.value.as_str())
+                .collect::<Vec<_>>(),
             vec!["serde"]
         );
         let q1 = &form.fields[1];
@@ -1165,8 +1195,14 @@ mod tests {
                 description: None,
                 multi: true,
                 options: vec![
-                    ElicitOption { value: "x".into(), label: "X".into() },
-                    ElicitOption { value: "y".into(), label: "Y".into() },
+                    ElicitOption {
+                        value: "x".into(),
+                        label: "X".into(),
+                    },
+                    ElicitOption {
+                        value: "y".into(),
+                        label: "Y".into(),
+                    },
                 ],
             },
         ];
@@ -1183,7 +1219,10 @@ mod tests {
         assert_eq!(
             answers,
             vec![
-                ("q_0_other".to_string(), ElicitValue::One("custom".to_string())),
+                (
+                    "q_0_other".to_string(),
+                    ElicitValue::One("custom".to_string())
+                ),
                 ("q_1".to_string(), ElicitValue::Many(vec!["x".to_string()])),
             ]
         );
@@ -1205,15 +1244,16 @@ mod tests {
     fn permission_params(tool_call_id: &str, option_ids: &[&str]) -> Value {
         json!({
             "sessionId": "sess_1",
+            "title": "Bash: npm test",
             "options": option_ids
                 .iter()
                 .map(|id| json!({ "optionId": id, "kind": "allow_once", "name": id }))
                 .collect::<Vec<_>>(),
-            "toolCall": {
+            "subject": { "type": "tool_call", "toolCall": {
                 "toolCallId": tool_call_id,
                 "title": "Bash: npm test",
                 "rawInput": { "command": "npm test" }
-            }
+            } }
         })
     }
 
@@ -1248,7 +1288,10 @@ mod tests {
         // First answer wins locally: the result carries the selected option,
         // and a second answer for the same id is a no-op.
         let out = core.answer_permission(10, "allow_once").expect("answered");
-        assert_eq!(out.result.pointer("/outcome/optionId"), Some(&json!("allow_once")));
+        assert_eq!(
+            out.result.pointer("/outcome/optionId"),
+            Some(&json!("allow_once"))
+        );
         assert_eq!(out.cleared_sessions, vec!["sess_1"]);
         assert!(core.answer_permission(10, "deny").is_none());
         assert!(!core.has_pending("sess_1"));
@@ -1290,26 +1333,10 @@ mod tests {
     }
 
     #[test]
-    fn ask_settled_dismisses_by_session_kind_and_tool_call_id() {
+    fn cancel_request_drops_an_elicitation_too() {
+        // A V2 loser is dismissed by the protocol-level cancel for both ask
+        // kinds — there is no separate settle notification on this face.
         let mut core = ApprovalCore::new();
-        core.on_request(
-            20,
-            "session/request_permission",
-            &permission_params("tc_4", &["approve", "reject"]),
-            &[],
-            Some("sess_1"),
-        );
-        // toolCallId mismatch: not ours, stays.
-        assert!(core
-            .on_ask_settled("sess_1", Some("permission"), Some("other_tc"))
-            .is_empty());
-        assert!(core.has_pending("sess_1"));
-        // Matching id (or no id) drops it.
-        let removed = core.on_ask_settled("sess_1", Some("permission"), Some("tc_4"));
-        assert_eq!(removed, vec![20]);
-        assert!(!core.has_pending("sess_1"));
-
-        // Elicitation settles by kind (no toolCallId on that payload shape).
         let form = json!({
             "sessionId": "sess_1",
             "message": "Please answer the question.",
@@ -1326,8 +1353,10 @@ mod tests {
             }
         });
         core.on_request(21, "elicitation/create", &form, &[], Some("sess_1"));
-        let removed = core.on_ask_settled("sess_1", Some("elicitation"), None);
-        assert_eq!(removed, vec![21]);
+        assert!(core.has_pending("sess_1"));
+        assert_eq!(core.on_cancel_request(21), vec!["sess_1"]);
+        assert!(!core.has_pending("sess_1"));
+        assert!(core.answer_elicitation(21, None).is_none());
     }
 
     #[test]
@@ -1403,7 +1432,10 @@ mod tests {
         let out = core
             .answer_elicitation(
                 50,
-                Some(&vec![("approval".to_string(), ElicitValue::One("approve".into()))]),
+                Some(&vec![(
+                    "approval".to_string(),
+                    ElicitValue::One("approve".into()),
+                )]),
             )
             .expect("answered");
         assert_eq!(
@@ -1421,14 +1453,56 @@ mod tests {
         let long = "x".repeat(80);
         let params = json!({
             "sessionId": "other",
-            "toolCall": { "toolCallId": "tc", "title": long }
+            "title": long,
+            "subject": { "type": "tool_call", "toolCall": { "toolCallId": "tc", "title": long } }
         });
         let mut core = ApprovalCore::new();
-        let report = core.on_request(60, "session/request_permission", &params, &[], Some("active"));
-        assert_eq!(report.toast.unwrap().chars().count(), "approval requested: ".len() + 60);
+        let report = core.on_request(
+            60,
+            "session/request_permission",
+            &params,
+            &[],
+            Some("active"),
+        );
+        assert_eq!(
+            report.toast.unwrap().chars().count(),
+            "approval requested: ".len() + 60
+        );
 
-        let bare = json!({ "sessionId": "other", "toolCall": { "toolCallId": "tc" } });
-        let report = core.on_request(61, "session/request_permission", &bare, &[], Some("active"));
+        // No request title: the call's own title is read.
+        let titled = json!({
+            "sessionId": "other",
+            "subject": { "type": "tool_call", "toolCall": { "toolCallId": "tc", "title": "Read: x" } }
+        });
+        let report = core.on_request(
+            61,
+            "session/request_permission",
+            &titled,
+            &[],
+            Some("active"),
+        );
+        assert_eq!(report.toast.as_deref(), Some("approval requested: Read: x"));
+
+        let bare = json!({
+            "sessionId": "other",
+            "subject": { "type": "tool_call", "toolCall": { "toolCallId": "tc" } }
+        });
+        let report = core.on_request(62, "session/request_permission", &bare, &[], Some("active"));
         assert_eq!(report.toast.as_deref(), Some("approval requested: tool"));
+
+        // A title-less call falls back to the raw toolName param.
+        let named = json!({
+            "sessionId": "other",
+            "toolName": "Bash",
+            "subject": { "type": "tool_call", "toolCall": { "toolCallId": "tc" } }
+        });
+        let report = core.on_request(
+            63,
+            "session/request_permission",
+            &named,
+            &[],
+            Some("active"),
+        );
+        assert_eq!(report.toast.as_deref(), Some("approval requested: Bash"));
     }
 }
