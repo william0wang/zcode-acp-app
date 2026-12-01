@@ -4,7 +4,8 @@ ZCode ACP: the app for zcode-acp-server. Three clients over one family of
 products — a native desktop workbench in Rust on gpui-kit (`src-gpui/`), and
 an Android app plus a Web SPA sharing one Tauri 2 + React codebase (`src/`).
 All of them attach to a Hub over WebSocket and drive the same agent sessions
-as the desktop editor.
+as the desktop editor. They speak the bridge's V2 face of ACP only (Protocol
+face in the server glossary); there is no V1 fallback.
 
 Two identifiers keep the historical `zcode-acp-remote` spelling on
 purpose: the desktop client's wire identity (`zcode-acp-remote-desktop`, matched
@@ -56,6 +57,12 @@ capability must be reachable on the desktop — that completeness comes first,
 and reshaping the interaction to desktop conventions comes second. The mobile
 app is the capability reference, never the layout reference: a missing
 capability is a gap by definition; a different layout is not.
+Amended 2026-11-29 (user): parity is not the driver of the bridge's V2 work
+— each surface is built there for its own best form, and the desktop is not
+aligned with the mobile (ADR-0011 amendment). A capability may take a
+different form per surface, or exist on one only (draft-completion input
+prediction is mobile-only, selection side chat is desktop-only), and a
+one-surface capability is not a gap in the other.
 _Avoid_: UI port, pixel parity, mobile skin
 
 **Desktop Presence**:
@@ -122,7 +129,9 @@ _Avoid_: archive, all-sessions list
 
 **Session Activity**:
 The per-session display state in the session list: awaiting confirmation,
-running, just finished (60s window after a turn ends), or idle. Derived from
+running, just finished (60s window after a turn ends), or idle. A session
+whose reply ended is idle even while its Background Tasks keep running —
+those are listed on the session, not folded into running. Derived from
 bridge-wide broadcasts; not persisted and unknown for other sessions until the
 first broadcast after a reconnect.
 _Avoid_: session status, online status

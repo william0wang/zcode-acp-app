@@ -104,3 +104,56 @@ Keeping In-flight Content through a Re-entry while the turn is still running.
 It is only ever done mid-turn: once no turn is running, the replay is the
 whole truth.
 _Avoid_: preserving draft output, keeping stale messages
+
+## Background Tasks
+
+**Background Task**:
+Work a session keeps running after its reply ended: a background shell, a
+subagent, or a workflow run. It is listed on the session and never makes the
+session running — only the session's own reply does.
+_Avoid_: background job, running task
+
+**Subagent Session**:
+A subagent's own conversation, opened from its Background Task. It can be read
+while it runs and stopped from the same place; nothing can be typed into it.
+_Avoid_: subagent thread, agent log, child session
+
+**Background Terminal**:
+The shell of a background-shell Background Task, shown with its live output
+and exit status and stopped from the same place. Read and stop only.
+_Avoid_: terminal card, background bash output, Session Terminal (the user's
+own dock)
+
+## Prompting
+
+**Prompt Queue**:
+The per-session line of prompts waiting for the running reply to end. A queued
+prompt keeps its place and can be edited, reordered, sent now, or deleted; the
+queue drains by itself or waits, by the user's choice.
+_Avoid_: pending messages, outbox, queued drafts
+
+**Input Prediction**:
+Up to three short continuations the backend proposes for the draft in the
+composer — each request is one model call. Shown as hints; never sent without
+the user's choice.
+_Avoid_: autocomplete, ghost hint, suggestion
+
+## Turn Follow-up
+
+**Turn Change Detail**:
+The files one turn changed — additions, deletions, which tools wrote them —
+and whether they were put back afterwards.
+_Avoid_: diff (one tool call's change), file list
+
+**File Rewind**:
+Putting back the files one turn changed, after a preview that says which can
+be restored safely, which cannot, and which are ignored.
+_Avoid_: rollback, undo, revert turn
+
+## Session Listing
+
+**Archived Session**:
+A conversation put away from the ordinary lists without being deleted. It
+stays resumable and can be taken out of the archive at any time.
+_Avoid_: closed session (a Close retires a conversation from remote discovery
+— a different action), deleted session, history
