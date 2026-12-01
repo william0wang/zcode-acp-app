@@ -343,3 +343,134 @@ test("{ reload: true } skips the merge and streams the replay over a cleared vie
   expect(has("R1")).toBe(false);
   expect(ws.loads().length).toBe(2); // one load, no reconcile
 });
+
+// ACP V2 carries the slash menu on the `session/resume` RESPONSE alone (no
+// `available_commands_update` notification, unlike V1), so every attach path
+// has to take it from there — a re-entry that leaves the list cleared empties
+// the "/" completion menu for the rest of the session.
+test("the slash menu survives every re-entry path (V2: availableCommands ride the resume response)", async () => {
+  const { store, ws } = await attach("sess_menu");
+  const state = () => store.getState();
+  const menu = () => state().availableCommands.map((c) => c.name);
+  const commands = [{ name: "compact", description: "Compress the context" }];
+  const settled = (lastMessageId: string, totalMessages: number, turnActive = false) => ({
+    availableCommands: commands,
+    replayMeta: {
+      cursor: "c0",
+      hasMore: false,
+      totalMessages,
+      lastMessageId,
+      turnActive,
+    },
+  });
+
+  // First attach (the streamed replay).
+  replayChunk(ws, "sess_menu", "M1", { messageId: "mid_m1" });
+  ws.settleLoad(settled("mid_m1", 1));
+  await vi.waitFor(() => expect(state().loadingSession).toBe(false));
+  await flush();
+  expect(menu()).toEqual(["compact"]);
+
+  // Resident re-entry, nothing changed.
+  void state().loadSession("sess_menu");
+  await vi.waitFor(() => expect(ws.loads().length).toBe(2));
+  ws.settleLoad(settled("mid_m1", 1));
+  await vi.waitFor(() => expect(state().loadingSession).toBe(false));
+  await flush();
+  expect(menu()).toEqual(["compact"]);
+
+  // A turn landed while we were away: the captured tail replay.
+  void state().loadSession("sess_menu");
+  await vi.waitFor(() => expect(ws.loads().length).toBe(3));
+  ws.settleLoad(settled("mid_m2", 2));
+  await vi.waitFor(() => expect(ws.loads().length).toBe(4));
+  replayChunk(ws, "sess_menu", "M1", { messageId: "mid_m1" });
+  replayChunk(ws, "sess_menu", "M2", { messageId: "mid_m2" });
+  ws.settleLoad(settled("mid_m2", 2));
+  await vi.waitFor(() => expect(state().loadingSession).toBe(false));
+  await flush();
+  expect(menu()).toEqual(["compact"]);
+});
+
+// ACP V2 puts `replayMeta` under `_meta.zcode.replayMeta` and spells option ids
+// as `configId` (no separate `modes` block). Reading only V1 top-level fields
+// left `readReplayMeta === null` (wiping `isRunning` to false on every resume,
+// collapsing the live thinking card, breaking pagination and cache reconcile)
+// and left `configOptions[i].id === undefined` (breaking model/mode/thought
+// sheets and `currentModeId`).
+test("V2 session/resume restores running state, pagination, cache reconcile, configOptions, and currentModeId", async () => {
+  const { store, ws } = await attach("sess_v2_meta");
+  const state = () => store.getState();
+  const v2ConfigOptions = [
+    {
+      configId: "mode",
+      name: "Mode",
+      category: "mode",
+      currentValue: "plan",
+      options: [
+        { value: "build", name: "Build" },
+        { value: "plan", name: "Plan" },
+      ],
+    },
+    {
+      configId: "thought",
+      name: "Thought",
+      category: "thought_level",
+      currentValue: "high",
+      options: [
+        { value: "low", name: "Low" },
+        { value: "high", name: "High" },
+      ],
+    },
+  ];
+  const v2Result = (lastMessageId: string, totalMessages: number, turnActive: boolean) => ({
+    configOptions: v2ConfigOptions,
+    _meta: {
+      zcode: {
+        replayMeta: {
+          cursor: "c_v2",
+          hasMore: true,
+          totalMessages,
+          lastMessageId,
+          turnActive,
+        },
+      },
+    },
+  });
+
+  // First attach while a turn is running: isRunning + activity + pagination +
+  // normalized configOptions + currentModeId must all come through.
+  replayChunk(ws, "sess_v2_meta", "Working", { messageId: "mid_v2_1" });
+  ws.settleLoad(v2Result("mid_v2_1", 42, true));
+  await vi.waitFor(() => expect(state().loadingSession).toBe(false));
+  await flush();
+  expect(state().isRunning).toBe(true);
+  expect(state().sessionStates["sess_v2_meta"]?.running).toBe(true);
+  expect(state().hasMore).toBe(true);
+  expect(state().replayCursor).toBe("c_v2");
+  expect(state().totalMessages).toBe(42);
+  expect(state().configOptions.map((o) => o.id)).toEqual(["mode", "thought"]);
+  expect(state().currentModeId).toBe("plan");
+
+  // Turn ends, then resident re-entry with unchanged tail: V2 `_meta.zcode.replayMeta`
+  // must hit the metadata-only unchanged path (1 load, NOT a redundant tail replay).
+  ws.server({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId: "sess_v2_meta",
+      update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" },
+    },
+  });
+  await flush();
+  expect(state().isRunning).toBe(false);
+
+  void state().loadSession("sess_v2_meta");
+  await vi.waitFor(() => expect(ws.loads().length).toBe(2));
+  ws.settleLoad(v2Result("mid_v2_1", 42, false));
+  await vi.waitFor(() => expect(state().loadingSession).toBe(false));
+  await flush();
+  expect(ws.loads().length).toBe(2);
+  expect(state().configOptions.map((o) => o.id)).toEqual(["mode", "thought"]);
+  expect(state().currentModeId).toBe("plan");
+});
