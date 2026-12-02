@@ -90,8 +90,8 @@ use protocol::rewind::{
     RewindPreview,
 };
 use protocol::session::{
-    ForceSendOutcome, ForceSendRefusal, LoadEarlierRequest, LoadIntent, PromptFailure,
-    PromptRequest, QueueFailure, RewindKind, SendOutcome, SessionCore, WireRequest,
+    ForceSendOutcome, ForceSendRefusal, HeldQueueDisposition, LoadEarlierRequest, LoadIntent,
+    PromptFailure, PromptRequest, QueueFailure, RewindKind, SendOutcome, SessionCore, WireRequest,
 };
 use protocol::settings::BackendRestartResult;
 use protocol::settings_client::{HubApiError as SettingsApiError, HubHttpClient};
@@ -394,10 +394,36 @@ pub enum UiCommand {
     QueueSendNow { queue_item_id: String },
     /// Drop an item of the server queue (`_zcode/queue/delete`).
     QueueDiscard { queue_item_id: String },
-    /// A server queue item returned to the composer: the item is deleted
-    /// upstream and its text re-enters the input as a prefill (there is no
-    /// in-place edit on this client — "edit" is delete + prefill).
+    /// Acquire the in-place edit lock on a server queue item
+    /// (`_zcode/queue/lockEdit`) and prefill the composer with its text so
+    /// Send rewrites it in place (`_zcode/queue/edit`).
     QueueEdit { queue_item_id: String },
+    /// Cancel an active in-place queue edit and release its upstream lock
+    /// (`_zcode/queue/releaseEdit`).
+    QueueCancelEdit,
+    /// Release an in-place edit lock held on a queued item (ours or another
+    /// device's) via `_zcode/queue/releaseEdit`.
+    QueueReleaseEdit { queue_item_id: String },
+    /// Move a server queue item one slot earlier (`direction < 0`) or later
+    /// (`direction > 0`) via `_zcode/queue/reorder`.
+    QueueReorder { queue_item_id: String, direction: i8 },
+    /// Toggle automatic draining of the server queue (`_zcode/queue/setAutoDrain`).
+    QueueSetAutoDrain { auto_drain: bool },
+    /// Toggle how prompts sent during a turn are delivered: `true` = guide
+    /// into the running turn, `false` = queue (`_zcode/queue/setMode`).
+    QueueSetFollowupMode { guide: bool },
+    /// Apply model/mode configuration to queued items (`_zcode/queue/applyConfig`).
+    QueueApplyConfig {
+        queue_item_ids: Vec<String>,
+        model_selection: Option<serde_json::Value>,
+        mode: Option<String>,
+    },
+    /// Answer the held-queue choice dialog: `Some(disposition)` sends the held
+    /// draft carrying `heldQueueDisposition` + `expectedHeldQueueItemIds`;
+    /// `None` cancels the dialog and returns the draft to the composer.
+    AnswerHeldQueueChoice {
+        disposition: Option<HeldQueueDisposition>,
+    },
     /// Re-handshake an Unsupported tab (its bridge was updated since).
     RetryTab { id: u64 },
     /// The load-earlier control: one page of older history for the active
@@ -1162,8 +1188,19 @@ pub struct TabView {
     pub pending: Vec<PendingDraftView>,
     /// Upstream's prompt queue for the active session (ACP V2: the view the
     /// bridge pushes), in queue order. The tray lists these after the
-    /// outbox rows, each with send-now / edit / discard.
+    /// outbox rows, each with send-now / edit / reorder / discard.
     pub server_queue: Vec<protocol::session::ServerQueueItem>,
+    /// Session-wide server queue settings and action availability for the
+    /// active session (auto-drain, pause reason, follow-up mode, permissions).
+    pub server_queue_meta: ServerQueueMetaView,
+    /// Active in-place queue edit state for the active session, if any.
+    pub queue_editing: Option<QueueEditingView>,
+    /// This desktop driver's stable editor id for `_zcode/queue/lockEdit` and
+    /// identifying locks held by this window vs another device.
+    pub queue_editor_id: String,
+    /// Open held-queue choice modal when a send landed on a paused queue with
+    /// waiting items (`InputRouting::Choice` / `heldQueueDispositionRequired`).
+    pub held_queue_choice: Option<HeldQueueChoiceView>,
     /// The active session's background work (ACP V2): shells, subagents and
     /// workflow runs in registration order — finished ones linger until
     /// dismissed. Each names what stops it.
@@ -1213,6 +1250,58 @@ pub struct TabView {
     /// The open per-turn file-change detail & file-rewind dialog (V2
     /// `_zcode/rewind/*`) for the active session, if any.
     pub change_detail: Option<ChangeDetailView>,
+}
+
+/// Session-wide server queue settings and action permissions for the active tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerQueueMetaView {
+    pub auto_drain: bool,
+    pub pause_reason: Option<String>,
+    pub followup_guide: bool,
+    pub can_send_now: bool,
+    pub can_edit: bool,
+    pub can_set_followup_mode: bool,
+}
+
+impl Default for ServerQueueMetaView {
+    fn default() -> Self {
+        Self {
+            auto_drain: true,
+            pause_reason: None,
+            followup_guide: false,
+            can_send_now: true,
+            can_edit: true,
+            can_set_followup_mode: true,
+        }
+    }
+}
+
+/// Lifecycle phase of an in-place server queue item edit (`lockEdit` → `edit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueEditPhase {
+    Locking,
+    Editing,
+    Saving,
+}
+
+/// Snapshot view of the active tab's in-place queue edit session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueEditingView {
+    pub session_id: String,
+    pub queue_item_id: String,
+    pub phase: QueueEditPhase,
+    /// True once the item disappeared from the queue or its lock was taken
+    /// by another editor — Send will post the text as a new message instead.
+    pub target_gone: bool,
+}
+
+/// Snapshot view of an open held-queue choice modal for the active session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldQueueChoiceView {
+    pub session_id: String,
+    pub draft_text: String,
+    pub draft_images: usize,
+    pub queue_item_ids: Vec<String>,
 }
 
 /// Lifecycle state of `_zcode/rewind/file_changes` inside [`ChangeDetailView`].
@@ -1845,6 +1934,23 @@ enum LoopEvent {
         result: Result<Value, AcpRequestError>,
         command: bool,
     },
+    /// `_zcode/queue/lockEdit` settled for an in-place edit attempt.
+    QueueLockEditResult {
+        tab: u64,
+        seq: u64,
+        session_id: String,
+        queue_item_id: String,
+        result: Result<Value, AcpRequestError>,
+    },
+    /// `_zcode/queue/edit` settled for an in-place edit submission.
+    QueueSaveEditResult {
+        tab: u64,
+        seq: u64,
+        session_id: String,
+        queue_item_id: String,
+        text: String,
+        result: Result<Value, AcpRequestError>,
+    },
     /// A background cancel settled on a tab: the request hands the item back
     /// for the answer (`SessionCore::on_background_cancel_result`).
     BackgroundCancelResult {
@@ -2268,6 +2374,8 @@ fn loop_event_tab(ev: &LoopEvent) -> Option<u64> {
         | LoopEvent::StateUpdate { tab, .. }
         | LoopEvent::QueueChanged { tab, .. }
         | LoopEvent::QueueResult { tab, .. }
+        | LoopEvent::QueueLockEditResult { tab, .. }
+        | LoopEvent::QueueSaveEditResult { tab, .. }
         | LoopEvent::Closed { tab }
         | LoopEvent::ProbeResult { tab, .. }
         | LoopEvent::NewSession { tab, .. }
@@ -2417,6 +2525,26 @@ impl ProtocolRuntime {
 /// 0.17.0 per-session semantics, CONTEXT.md "Approval Card"). The attach
 /// target is remembered so a reconnect re-attaches the same session (replay
 /// is the catch-up); `None` means the tab boots a fresh `session/new`.
+/// Driver-internal state for an in-place queue item edit (`lockEdit` → `edit`).
+#[derive(Debug, Clone)]
+struct QueueEditingState {
+    session_id: String,
+    queue_item_id: String,
+    phase: QueueEditPhase,
+    /// Set once a queue view confirms upstream recorded our `editor_id` lock.
+    lock_seen: bool,
+    seq: u64,
+    original_text: String,
+}
+
+/// Driver-internal state for a pending held-queue confirmation dialog.
+#[derive(Debug, Clone)]
+struct HeldQueueChoiceState {
+    session_id: String,
+    draft: PromptDraft,
+    queue_item_ids: Vec<String>,
+}
+
 struct Tab {
     id: u64,
     instance_id: String,
@@ -2466,6 +2594,18 @@ struct Tab {
     /// in-flight `_zcode/rewind/*` answers for the same turn cannot clobber a
     /// newer open or retry.
     change_detail_seq: u64,
+    /// Active in-place queue edit lock/save session on this tab.
+    queue_editing: Option<QueueEditingState>,
+    /// Monotonic generation for in-place queue edit lock/save requests.
+    queue_edit_seq: u64,
+    /// Copy of the driver's stable editor id (for view projection without
+    /// needing `&Driver`).
+    queue_editor_id: String,
+    /// Item ids for which we already fired an orphan `releaseEdit`, cleared
+    /// once the item no longer carries our lock or the socket drops.
+    orphan_releases_sent: std::collections::HashSet<String>,
+    /// Pending held-queue clear-or-keep choice on this tab.
+    held_choice: Option<HeldQueueChoiceState>,
 }
 
 impl Tab {
@@ -2474,6 +2614,46 @@ impl Tab {
         self.change_detail
             .as_ref()
             .filter(|d| Some(d.session_id.as_str()) == self.core.active_session_id.as_deref())
+    }
+
+    /// The active in-place queue edit view for the tab's active session.
+    fn active_queue_editing(&self, editor_id: &str) -> Option<QueueEditingView> {
+        let editing = self.queue_editing.as_ref()?;
+        if Some(editing.session_id.as_str()) != self.core.active_session_id.as_deref() {
+            return None;
+        }
+        let item = self
+            .core
+            .server_queues
+            .get(&editing.session_id)
+            .and_then(|v| {
+                v.items
+                    .iter()
+                    .find(|i| i.queue_item_id == editing.queue_item_id)
+            });
+        let lock_theirs = item.is_some_and(|i| i.edit_locked && !i.locked_by(editor_id));
+        let lock_lost = editing.lock_seen && item.is_some_and(|i| !i.edit_locked);
+        let target_gone = item.is_none() || lock_theirs || lock_lost;
+        Some(QueueEditingView {
+            session_id: editing.session_id.clone(),
+            queue_item_id: editing.queue_item_id.clone(),
+            phase: editing.phase,
+            target_gone,
+        })
+    }
+
+    /// The open held-queue choice view for the tab's active session.
+    fn active_held_choice(&self) -> Option<HeldQueueChoiceView> {
+        let choice = self.held_choice.as_ref()?;
+        if Some(choice.session_id.as_str()) != self.core.active_session_id.as_deref() {
+            return None;
+        }
+        Some(HeldQueueChoiceView {
+            session_id: choice.session_id.clone(),
+            draft_text: choice.draft.text.clone(),
+            draft_images: choice.draft.images.len(),
+            queue_item_ids: choice.queue_item_ids.clone(),
+        })
     }
 
     /// The notice the chat column paints, if any: only while the rejected
@@ -3285,6 +3465,10 @@ struct Driver {
 
     /// Workbench-level ephemeral toast (notify-toast semantics).
     toast: ToastState,
+    /// Stable editor id this desktop instance sends with
+    /// `_zcode/queue/lockEdit` and `_zcode/queue/edit` so upstream and this
+    /// UI can distinguish our edit lock from another device's.
+    queue_editor_id: String,
 
     last_fingerprint: u64,
 }
@@ -3305,6 +3489,7 @@ impl Driver {
         clock: Arc<dyn Clock>,
         loop_tx: UnboundedSender<LoopEvent>,
     ) -> Self {
+        let queue_editor_id = format!("gpui-{}-{}", std::process::id(), clock.now_ms());
         Self {
             factory,
             clock,
@@ -3388,6 +3573,7 @@ impl Driver {
             model_tests: std::collections::HashMap::new(),
             model_test_pending: None,
             toast: ToastState::new(),
+            queue_editor_id,
             last_fingerprint: 0,
         }
     }
@@ -3464,6 +3650,11 @@ impl Driver {
             notice: None,
             change_detail: None,
             change_detail_seq: 0,
+            queue_editing: None,
+            queue_edit_seq: 0,
+            queue_editor_id: self.queue_editor_id.clone(),
+            orphan_releases_sent: std::collections::HashSet::new(),
+            held_choice: None,
         });
         self.active_tab = Some(id);
         traceln!("[driver] tab {id} opened (instance {})", self.tabs.last().unwrap().instance_id);
@@ -3477,7 +3668,12 @@ impl Driver {
         // seen so the remote-open watch never pops a tab back for a
         // conversation whose id has not reached discovery yet (our own
         // new/resumed session inside the heartbeat + poll lag, up to ~25s).
-        let (conn, held, closed): (Option<_>, Vec<String>, Option<ClosedTab>) = match self.tab(id) {
+        let (conn, held, closed, edit_lock): (
+            Option<_>,
+            Vec<String>,
+            Option<ClosedTab>,
+            Option<(String, String)>,
+        ) = match self.tab(id) {
             Some(t) => {
                 let closed = ClosedTab {
                     instance_id: t.instance_id.clone(),
@@ -3487,6 +3683,10 @@ impl Driver {
                         .or_else(|| t.core.active_session_id.clone()),
                     cwd: t.cwd.clone(),
                 };
+                let edit_lock = t
+                    .queue_editing
+                    .as_ref()
+                    .map(|e| (e.session_id.clone(), e.queue_item_id.clone()));
                 (
                     t.conn.clone(),
                     [t.target.clone(), t.core.active_session_id.clone()]
@@ -3494,16 +3694,38 @@ impl Driver {
                         .flatten()
                         .collect(),
                     Some(closed),
+                    edit_lock,
                 )
             }
-            None => (None, Vec::new(), None),
+            None => (None, Vec::new(), None, None),
         };
         for sid in held {
             self.seen_at.insert(sid, now);
         }
         if let Some(conn) = conn {
-            self.closing.insert(id);
-            conn.close();
+            // Best-effort release if this tab was holding an in-place edit lock
+            // so the queued item is not left frozen after the tab closes.
+            if let Some((session_id, queue_item_id)) = edit_lock {
+                let release_conn = conn.clone();
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        release_conn.request(
+                            "_zcode/queue/releaseEdit",
+                            json!({
+                                "sessionId": session_id,
+                                "queueItemId": queue_item_id,
+                            }),
+                        ),
+                    )
+                    .await;
+                    release_conn.close();
+                });
+                self.closing.insert(id);
+            } else {
+                self.closing.insert(id);
+                conn.close();
+            }
         }
         // The reopen stack (req 2.5): bounded, newest last.
         if let Some(closed) = closed {
@@ -7363,6 +7585,7 @@ impl Driver {
         };
         let (conn, outbox) = wires;
         let cwd = self.tab(tab_id).map(|t| t.cwd.clone()).unwrap_or_default();
+        let queue_edit_seq = self.tab(tab_id).map(|t| t.queue_edit_seq).unwrap_or(0);
         for wire in outbox {
             let tx = self.loop_tx.clone();
             match wire {
@@ -7512,15 +7735,44 @@ impl Driver {
                     mut params,
                 } => {
                     let conn = conn.clone();
+                    let queue_item_id = params
+                        .get("queueItemId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let new_text = params
+                        .get("newText")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
                     tokio::spawn(async move {
                         params["sessionId"] = json!(session_id);
                         let res = conn.request(&method, params).await;
-                        let _ = tx.send(LoopEvent::QueueResult {
-                            tab: tab_id,
-                            session_id,
-                            result: res,
-                            command: true,
-                        });
+                        if method == "_zcode/queue/lockEdit" {
+                            let _ = tx.send(LoopEvent::QueueLockEditResult {
+                                tab: tab_id,
+                                seq: queue_edit_seq,
+                                session_id,
+                                queue_item_id,
+                                result: res,
+                            });
+                        } else if method == "_zcode/queue/edit" {
+                            let _ = tx.send(LoopEvent::QueueSaveEditResult {
+                                tab: tab_id,
+                                seq: queue_edit_seq,
+                                session_id,
+                                queue_item_id,
+                                text: new_text,
+                                result: res,
+                            });
+                        } else {
+                            let _ = tx.send(LoopEvent::QueueResult {
+                                tab: tab_id,
+                                session_id,
+                                result: res,
+                                command: true,
+                            });
+                        }
                     });
                 }
                 WireRequest::CancelBackground {
@@ -7619,6 +7871,13 @@ impl Driver {
         // socket, and keeping `applying: true` would trap the user.
         t.change_detail = None;
         t.change_detail_seq = t.change_detail_seq.wrapping_add(1);
+        // Same for an in-place queue edit or held-queue choice: the reconnect
+        // replay + fresh queue view will rebuild truth (and release any orphan
+        // edit lock we left behind upstream).
+        t.queue_editing = None;
+        t.queue_edit_seq = t.queue_edit_seq.wrapping_add(1);
+        t.orphan_releases_sent.clear();
+        t.held_choice = None;
     }
 
     fn handle_loop_event(&mut self, ev: LoopEvent, now: u64) {
@@ -7809,6 +8068,7 @@ impl Driver {
                 if let Some(t) = self.tab_mut(tab) {
                     t.core.on_queue_view(now, &session_id, &view);
                 }
+                self.after_queue_view_updated(tab, &session_id);
             }
             LoopEvent::QueueResult {
                 tab,
@@ -7829,11 +8089,176 @@ impl Driver {
                             // else the error's own wording.
                             QueueFailure::Refused(reason) if command => {
                                 toast_text =
-                                    Some(queue_refusal_text(reason.as_deref().unwrap_or(&e.0)));
+                                    queue_refusal_text(reason.as_deref().unwrap_or(&e.0));
                             }
                             QueueFailure::Refused(_) => {}
                         },
                     }
+                }
+                self.after_queue_view_updated(tab, &session_id);
+                if let Some(text) = toast_text {
+                    self.toast.notify(now, &text);
+                }
+            }
+            LoopEvent::QueueLockEditResult {
+                tab,
+                seq,
+                session_id,
+                queue_item_id,
+                result,
+            } => {
+                let mut prefill = None;
+                let mut toast_text = None;
+                let editor_id = self.queue_editor_id.clone();
+                if let Some(t) = self.tab_mut(tab) {
+                    match result {
+                        Ok(value) => {
+                            t.core.on_queue_result(now, &session_id, &value);
+                            let noop = value.pointer("/ack/status").and_then(Value::as_str)
+                                == Some("noop");
+                            let matches = t.queue_editing.as_ref().is_some_and(|e| {
+                                e.seq == seq
+                                    && e.session_id == session_id
+                                    && e.queue_item_id == queue_item_id
+                            });
+                            if matches {
+                                if noop {
+                                    t.queue_editing = None;
+                                } else {
+                                    let locked = t
+                                        .core
+                                        .server_queues
+                                        .get(&session_id)
+                                        .is_some_and(|v| {
+                                            v.items.iter().any(|i| {
+                                                i.queue_item_id == queue_item_id
+                                                    && i.locked_by(&editor_id)
+                                            })
+                                        });
+                                    if let Some(editing) = t.queue_editing.as_mut() {
+                                        editing.phase = QueueEditPhase::Editing;
+                                        editing.lock_seen |= locked;
+                                        prefill = Some(PromptDraft {
+                                            text: editing.original_text.clone(),
+                                            images: Vec::new(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let matches = t.queue_editing.as_ref().is_some_and(|ed| {
+                                ed.seq == seq
+                                    && ed.session_id == session_id
+                                    && ed.queue_item_id == queue_item_id
+                            });
+                            if matches {
+                                t.queue_editing = None;
+                            }
+                            if let QueueFailure::Refused(reason) =
+                                t.core.on_queue_failed(&session_id, &e)
+                            {
+                                if matches {
+                                    toast_text =
+                                        queue_refusal_text(reason.as_deref().unwrap_or(&e.0));
+                                }
+                            }
+                        }
+                    }
+                }
+                self.after_queue_view_updated(tab, &session_id);
+                if let Some(draft) = prefill {
+                    let _ = self.ev_tx.send(RuntimeEvent::ComposerPrefill(draft));
+                }
+                if let Some(text) = toast_text {
+                    self.toast.notify(now, &text);
+                }
+            }
+            LoopEvent::QueueSaveEditResult {
+                tab,
+                seq,
+                session_id,
+                queue_item_id,
+                text,
+                result,
+            } => {
+                let mut prefill = None;
+                let mut toast_text = None;
+                let mut fallback_send = None;
+                if let Some(t) = self.tab_mut(tab) {
+                    let matches = t.queue_editing.as_ref().is_some_and(|e| {
+                        e.seq == seq
+                            && e.session_id == session_id
+                            && e.queue_item_id == queue_item_id
+                    });
+                    match result {
+                        Ok(value) => {
+                            t.core.on_queue_result(now, &session_id, &value);
+                            let noop = value.pointer("/ack/status").and_then(Value::as_str)
+                                == Some("noop");
+                            if !matches {
+                                // Cancelled while the save was in flight: a
+                                // rewrite that did not land is still owed back
+                                // to the composer.
+                                if noop {
+                                    prefill = Some(PromptDraft {
+                                        text,
+                                        images: Vec::new(),
+                                    });
+                                }
+                            } else {
+                                t.queue_editing = None;
+                                if noop {
+                                    fallback_send = Some(text);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let failure = t.core.on_queue_failed(&session_id, &e);
+                            if !matches {
+                                prefill = Some(PromptDraft {
+                                    text,
+                                    images: Vec::new(),
+                                });
+                            } else {
+                                let reason = match &failure {
+                                    QueueFailure::Refused(r) => r.as_deref(),
+                                    QueueFailure::Transport => None,
+                                };
+                                let gone = matches!(
+                                    reason,
+                                    Some(
+                                        "queue.itemMissing"
+                                            | "guard.queueEditLockLost"
+                                            | "guard.queueItemNotEditable"
+                                    )
+                                );
+                                if gone {
+                                    t.queue_editing = None;
+                                    fallback_send = Some(text);
+                                } else {
+                                    if let Some(editing) = t.queue_editing.as_mut() {
+                                        editing.phase = QueueEditPhase::Editing;
+                                    }
+                                    prefill = Some(PromptDraft {
+                                        text,
+                                        images: Vec::new(),
+                                    });
+                                    if let QueueFailure::Refused(r) = failure {
+                                        toast_text =
+                                            queue_refusal_text(r.as_deref().unwrap_or(&e.0));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                self.after_queue_view_updated(tab, &session_id);
+                if let Some(new_msg) = fallback_send {
+                    self.submit_normal_prompt_on_tab(tab, now, new_msg, Vec::new());
+                }
+                if let Some(draft) = prefill {
+                    let _ = self.ev_tx.send(RuntimeEvent::ComposerPrefill(draft));
                 }
                 if let Some(text) = toast_text {
                     self.toast.notify(now, &text);
@@ -7841,7 +8266,9 @@ impl Driver {
             }
             LoopEvent::NewSession { tab, result } => match result {
                 Ok(info) => {
+                    self.cancel_queue_edit_on_tab(tab);
                     if let Some(t) = self.tab_mut(tab) {
+                        t.held_choice = None;
                         // A new session attaches with no history; the core
                         // resets the tab's view and re-reads the fresh
                         // session's (empty) server queue.
@@ -7943,14 +8370,51 @@ impl Driver {
                             // replay is the answer. An image draft the server
                             // would not queue (Attachments) waits for a free
                             // session and goes out on its own: nothing to say.
+                            let mut held_stale = false;
                             let reason = match t.core.on_prompt_failed(Some(&req), &e) {
                                 Some(PromptFailure::Rejected(reason)) => Some(reason),
-                                // The paused queue: upstream's own wording
-                                // names what it wants decided first.
-                                Some(PromptFailure::Held) => Some(e.0.clone()),
+                                // The paused queue: open the clear-or-keep
+                                // choice dialog against the current queue
+                                // instead of stranding the draft behind a
+                                // banner.
+                                Some(PromptFailure::Held) => {
+                                    if let Some(draft) = t.core.take_first_pending(&req.session_id)
+                                    {
+                                        t.held_choice = Some(HeldQueueChoiceState {
+                                            session_id: req.session_id.clone(),
+                                            draft,
+                                            queue_item_ids: t
+                                                .core
+                                                .held_queue_item_ids(&req.session_id),
+                                        });
+                                        t.core.refresh_server_queue(&req.session_id);
+                                    }
+                                    None
+                                }
+                                // The queue changed while the choice dialog
+                                // was open: ask again against the updated list
+                                // and tell the user why.
+                                Some(PromptFailure::HeldStale) => {
+                                    held_stale = true;
+                                    if let Some(draft) = t.core.take_first_pending(&req.session_id)
+                                    {
+                                        t.held_choice = Some(HeldQueueChoiceState {
+                                            session_id: req.session_id.clone(),
+                                            draft,
+                                            queue_item_ids: t
+                                                .core
+                                                .held_queue_item_ids(&req.session_id),
+                                        });
+                                        t.core.refresh_server_queue(&req.session_id);
+                                    }
+                                    None
+                                }
                                 Some(PromptFailure::Transport | PromptFailure::Attachments)
                                 | None => None,
                             };
+                            if held_stale {
+                                toast_text = Some(t!("notice.heldQueueChanged").into_owned());
+                            }
                             if let Some(reason) = reason {
                                 t.notice = Some(TabNotice {
                                     session_id: req.session_id.clone(),
@@ -8852,14 +9316,107 @@ impl Driver {
     // ---- commands ----
 
     /// Puts a server-queue command on the active tab's wire (`_zcode/queue/
-    /// sendNow`, `_zcode/queue/delete`). A command the core refuses on the
-    /// spot — upstream's availability says no — raises the toast its wire
-    /// refusal would: a button that does nothing reads as dead. A closed
-    /// connection stays silent (the banner speaks for it).
+    /// After a queue view update lands on `tab`: confirm `lock_seen` when our
+    /// active edit lock appears on the view, and release any orphan lock our
+    /// editor id still holds on an item we are not actively editing.
+    fn after_queue_view_updated(&mut self, tab: u64, session_id: &str) {
+        let editor_id = self.queue_editor_id.clone();
+        let Some(t) = self.tab_mut(tab) else {
+            return;
+        };
+        let items: Vec<(String, bool)> = t
+            .core
+            .server_queues
+            .get(session_id)
+            .map(|v| {
+                v.items
+                    .iter()
+                    .map(|i| (i.queue_item_id.clone(), i.locked_by(&editor_id)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(editing) = t.queue_editing.as_mut() {
+            if editing.session_id == session_id
+                && !editing.lock_seen
+                && items
+                    .iter()
+                    .any(|(id, ours)| *ours && id == &editing.queue_item_id)
+            {
+                editing.lock_seen = true;
+            }
+        }
+        // Drop stale orphan-release markers for items no longer locked by us.
+        t.orphan_releases_sent.retain(|id| {
+            items
+                .iter()
+                .any(|(item_id, ours)| *ours && item_id == id)
+        });
+        let active_edit_id = t
+            .queue_editing
+            .as_ref()
+            .filter(|e| e.session_id == session_id)
+            .map(|e| e.queue_item_id.clone());
+        let mut orphans = Vec::new();
+        for (item_id, ours) in items {
+            if !ours {
+                continue;
+            }
+            if active_edit_id.as_deref() == Some(item_id.as_str()) {
+                continue;
+            }
+            if t.orphan_releases_sent.insert(item_id.clone()) {
+                orphans.push(item_id);
+            }
+        }
+        for item_id in orphans {
+            t.core.queue_release_edit(session_id, &item_id);
+        }
+    }
+
+    /// Cancels any active in-place queue edit on `tab` and releases its lock.
+    fn cancel_queue_edit_on_tab(&mut self, tab: u64) {
+        if let Some(t) = self.tab_mut(tab) {
+            if let Some(editing) = t.queue_editing.take() {
+                t.queue_edit_seq = t.queue_edit_seq.wrapping_add(1);
+                t.core
+                    .queue_release_edit(&editing.session_id, &editing.queue_item_id);
+            }
+        }
+    }
+
+    /// Sends a normal prompt on `tab`, opening the held-queue choice dialog
+    /// whenever the server queue is paused with waiting items.
+    fn submit_normal_prompt_on_tab(
+        &mut self,
+        tab: u64,
+        now: u64,
+        text: String,
+        images: Vec<protocol::chat::AttachmentDraft>,
+    ) {
+        if let Some(t) = self.tab_mut(tab) {
+            let outcome = t.core.send_prompt(now, &text, images);
+            if outcome == SendOutcome::Held {
+                if let Some(sid) = t.core.active_session_id.clone() {
+                    if let Some(draft) = t.core.take_last_pending(&sid) {
+                        t.held_choice = Some(HeldQueueChoiceState {
+                            session_id: sid.clone(),
+                            draft,
+                            queue_item_ids: t.core.held_queue_item_ids(&sid),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs a server queue command (`_zcode/queue/*`). A command the core
+    /// refuses because upstream's `availability` says no raises the toast its
+    /// wire refusal would: a button that does nothing reads as dead. A closed
+    /// connection or a no-op edge check (e.g. reorder at edge) stays silent.
     fn run_queue_command(
         &mut self,
         now: u64,
-        action: &str,
+        action: Option<&str>,
         send: impl FnOnce(&mut SessionCore, &str) -> bool,
     ) {
         let mut refusal = None;
@@ -8867,20 +9424,26 @@ impl Driver {
             if let Some(sid) = t.core.active_session_id.clone() {
                 let sent = send(&mut t.core, &sid);
                 if !sent && t.core.conn_open {
-                    refusal = Some(
-                        t.core
-                            .server_queues
-                            .get(&sid)
-                            .and_then(|view| view.refused.get(action).map(String::as_str))
-                            .filter(|reason| !reason.is_empty())
-                            .unwrap_or(action)
-                            .to_owned(),
-                    );
+                    if let Some(action) = action {
+                        if !t.core.queue_allows(&sid, action) {
+                            refusal = Some(
+                                t.core
+                                    .server_queues
+                                    .get(&sid)
+                                    .and_then(|view| view.refused.get(action).map(String::as_str))
+                                    .filter(|reason| !reason.is_empty())
+                                    .unwrap_or(action)
+                                    .to_owned(),
+                            );
+                        }
+                    }
                 }
             }
         }
         if let Some(reason) = refusal {
-            self.toast.notify(now, &queue_refusal_text(&reason));
+            if let Some(text) = queue_refusal_text(&reason) {
+                self.toast.notify(now, &text);
+            }
         }
     }
 
@@ -9063,57 +9626,231 @@ impl Driver {
                 }
             }
             UiCommand::SendPrompt { text, images } => {
-                if let Some(t) = self.active_tab_mut() {
-                    // A paused server queue with items in it (upstream's held
-                    // state) wants a clear-or-keep choice before anything
-                    // joins it: the draft waits in the outbox and the standing
-                    // notice says why — a send that silently never left reads
-                    // as a dead composer.
-                    let outcome = t.core.send_prompt(now, &text, images);
-                    if outcome == SendOutcome::Held {
-                        if let Some(sid) = t.core.active_session_id.clone() {
-                            t.notice = Some(TabNotice {
-                                session_id: sid,
-                                reason: rust_i18n::t!("notice.queueHeldReason").into_owned(),
-                                text: None,
-                            });
+                if let Some(tab_id) = self.active_tab {
+                    let editor_id = self.queue_editor_id.clone();
+                    let editing_for_active = self.tab(tab_id).and_then(|t| {
+                        let sid = t.core.active_session_id.as_deref()?;
+                        let editing = t.queue_editing.as_ref()?;
+                        (editing.session_id == sid).then(|| editing.clone())
+                    });
+                    if let Some(editing) = editing_for_active {
+                        if editing.phase == QueueEditPhase::Saving
+                            || editing.phase == QueueEditPhase::Locking
+                        {
+                            // Keep the user's text while lock/save is in flight.
+                            let _ = self.ev_tx.send(RuntimeEvent::ComposerPrefill(PromptDraft {
+                                text,
+                                images,
+                            }));
+                        } else if !images.is_empty() {
+                            // Upstream in-place queue edit is text-only: keep
+                            // editing mode open and return the draft.
+                            self.toast.notify_level(
+                                now,
+                                &t!("chat.queueEditNoImages"),
+                                protocol::toast::ToastLevel::Warning,
+                            );
+                            let _ = self.ev_tx.send(RuntimeEvent::ComposerPrefill(PromptDraft {
+                                text,
+                                images,
+                            }));
+                        } else {
+                            let mut still_valid = false;
+                            let mut submitted = false;
+                            let mut refusal = None;
+                            if let Some(t) = self.tab_mut(tab_id) {
+                                let item = t
+                                    .core
+                                    .server_queues
+                                    .get(&editing.session_id)
+                                    .and_then(|v| {
+                                        v.items
+                                            .iter()
+                                            .find(|i| i.queue_item_id == editing.queue_item_id)
+                                    });
+                                let lock_theirs = item
+                                    .is_some_and(|i| i.edit_locked && !i.locked_by(&editor_id));
+                                let lock_lost =
+                                    editing.lock_seen && item.is_some_and(|i| !i.edit_locked);
+                                still_valid = item.is_some() && !lock_theirs && !lock_lost;
+                                if still_valid {
+                                    if t.core.queue_edit_in_place(
+                                        &editing.session_id,
+                                        &editing.queue_item_id,
+                                        &text,
+                                        &editor_id,
+                                    ) {
+                                        if let Some(e) = t.queue_editing.as_mut() {
+                                            e.phase = QueueEditPhase::Saving;
+                                        }
+                                        submitted = true;
+                                    } else if t.core.conn_open
+                                        && !t.core.queue_allows(&editing.session_id, "queueEdit")
+                                    {
+                                        refusal = Some(
+                                            t.core
+                                                .server_queues
+                                                .get(&editing.session_id)
+                                                .and_then(|v| v.refused.get("queueEdit").cloned())
+                                                .filter(|r| !r.is_empty())
+                                                .unwrap_or_else(|| "queueEdit".to_owned()),
+                                        );
+                                    }
+                                } else {
+                                    // Target disappeared or lock changed hands:
+                                    // leave edit mode and post as a new message.
+                                    t.queue_editing = None;
+                                }
+                            }
+                            if !still_valid {
+                                self.submit_normal_prompt_on_tab(tab_id, now, text, Vec::new());
+                            } else if !submitted {
+                                let _ = self.ev_tx.send(RuntimeEvent::ComposerPrefill(
+                                    PromptDraft {
+                                        text,
+                                        images: Vec::new(),
+                                    },
+                                ));
+                                if let Some(reason) = refusal {
+                                    if let Some(msg) = queue_refusal_text(&reason) {
+                                        self.toast.notify(now, &msg);
+                                    }
+                                }
+                            }
                         }
+                    } else {
+                        self.submit_normal_prompt_on_tab(tab_id, now, text, images);
                     }
                 }
             }
-            // The server queue's three affordances (tray rows below the
-            // outbox). A command the core refuses on the spot gets the toast
-            // its wire refusal would (run_queue_command).
+            // The server queue commands (tray controls + settings).
             UiCommand::QueueSendNow { queue_item_id } => {
-                self.run_queue_command(now, "sendQueuedNow", |core, sid| {
+                self.run_queue_command(now, Some("sendQueuedNow"), |core, sid| {
                     core.queue_send_now(sid, &queue_item_id)
                 });
             }
             UiCommand::QueueDiscard { queue_item_id } => {
-                self.run_queue_command(now, "queueEdit", |core, sid| {
+                self.run_queue_command(now, Some("queueEdit"), |core, sid| {
                     core.queue_delete(sid, &queue_item_id)
                 });
             }
-            UiCommand::QueueEdit { queue_item_id } => {
-                // "Edit" is delete + prefill: the item leaves the server
-                // queue and its text returns to the composer as a draft. A
-                // delete the core refuses hands nothing to the composer (the
-                // item is still upstream).
-                let mut draft = None;
-                self.run_queue_command(now, "queueEdit", |core, sid| {
-                    let Some(text) = core.queue_item_text(sid, &queue_item_id) else {
-                        return true;
-                    };
-                    if !core.queue_delete(sid, &queue_item_id) {
-                        return false;
-                    }
-                    draft = Some(PromptDraft {
-                        text,
-                        images: Vec::new(),
-                    });
-                    true
+            UiCommand::QueueReorder {
+                queue_item_id,
+                direction,
+            } => {
+                self.run_queue_command(now, Some("queueEdit"), |core, sid| {
+                    core.queue_reorder(sid, &queue_item_id, direction)
                 });
-                if let Some(draft) = draft {
+            }
+            UiCommand::QueueSetAutoDrain { auto_drain } => {
+                self.run_queue_command(now, None, |core, sid| {
+                    core.queue_set_auto_drain(sid, auto_drain)
+                });
+            }
+            UiCommand::QueueSetFollowupMode { guide } => {
+                self.run_queue_command(now, Some("setFollowupMode"), |core, sid| {
+                    core.queue_set_followup_mode(sid, guide)
+                });
+            }
+            UiCommand::QueueApplyConfig {
+                queue_item_ids,
+                model_selection,
+                mode,
+            } => {
+                self.run_queue_command(now, Some("queueEdit"), |core, sid| {
+                    core.queue_apply_config(
+                        sid,
+                        &queue_item_ids,
+                        model_selection,
+                        mode.as_deref(),
+                    )
+                });
+            }
+            UiCommand::QueueReleaseEdit { queue_item_id } => {
+                self.run_queue_command(now, None, |core, sid| {
+                    core.queue_release_edit(sid, &queue_item_id)
+                });
+            }
+            UiCommand::QueueCancelEdit => {
+                if let Some(tab_id) = self.active_tab {
+                    self.cancel_queue_edit_on_tab(tab_id);
+                }
+            }
+            UiCommand::QueueEdit { queue_item_id } => {
+                // In-place edit: acquire upstream's edit lock so auto-drain
+                // pauses before this item while the user rewrites it in the
+                // composer. Any previous edit on this tab releases its lock
+                // first.
+                if let Some(tab_id) = self.active_tab {
+                    let editor_id = self.queue_editor_id.clone();
+                    let target = self.tab(tab_id).and_then(|t| {
+                        let sid = t.core.active_session_id.clone()?;
+                        let item = t.core.server_queues.get(&sid)?.items.iter().find(|i| {
+                            i.queue_item_id == queue_item_id && i.is_editable()
+                        })?;
+                        Some((sid, item.text.clone().unwrap_or_default()))
+                    });
+                    if let Some((sid, original_text)) = target {
+                        self.cancel_queue_edit_on_tab(tab_id);
+                        let mut refusal = None;
+                        if let Some(t) = self.tab_mut(tab_id) {
+                            if t.core.queue_lock_edit(&sid, &queue_item_id, &editor_id) {
+                                t.queue_edit_seq = t.queue_edit_seq.wrapping_add(1);
+                                t.queue_editing = Some(QueueEditingState {
+                                    session_id: sid,
+                                    queue_item_id,
+                                    phase: QueueEditPhase::Locking,
+                                    lock_seen: false,
+                                    seq: t.queue_edit_seq,
+                                    original_text,
+                                });
+                            } else if t.core.conn_open && !t.core.queue_allows(&sid, "queueEdit") {
+                                refusal = Some(
+                                    t.core
+                                        .server_queues
+                                        .get(&sid)
+                                        .and_then(|v| v.refused.get("queueEdit").cloned())
+                                        .filter(|r| !r.is_empty())
+                                        .unwrap_or_else(|| "queueEdit".to_owned()),
+                                );
+                            }
+                        }
+                        if let Some(reason) = refusal {
+                            if let Some(msg) = queue_refusal_text(&reason) {
+                                self.toast.notify(now, &msg);
+                            }
+                        }
+                    }
+                }
+            }
+            UiCommand::AnswerHeldQueueChoice { disposition } => {
+                let mut prefill = None;
+                if let Some(t) = self.active_tab_mut() {
+                    if let Some(choice) = t.held_choice.take() {
+                        match disposition {
+                            None => {
+                                // Cancel: return the draft to the composer so
+                                // the user does not lose their typing.
+                                prefill = Some(choice.draft);
+                            }
+                            Some(disp) => {
+                                if t.core.active_session_id.as_deref()
+                                    == Some(choice.session_id.as_str())
+                                {
+                                    if !t.core.send_prompt_with_held_disposition(
+                                        now,
+                                        choice.draft.clone(),
+                                        disp,
+                                        choice.queue_item_ids,
+                                    ) {
+                                        prefill = Some(choice.draft);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(draft) = prefill {
                     let _ = self.ev_tx.send(RuntimeEvent::ComposerPrefill(draft));
                 }
             }
@@ -10711,11 +11448,22 @@ impl Driver {
                     .collect()
             })
             .unwrap_or_default();
-        let server_queue = tab
+        let server_queue_view = tab
             .core
             .server_queues
-            .get(tab.core.active_session_id.as_deref().unwrap_or(""))
+            .get(tab.core.active_session_id.as_deref().unwrap_or(""));
+        let server_queue = server_queue_view
             .map(|view| view.items.clone())
+            .unwrap_or_default();
+        let server_queue_meta = server_queue_view
+            .map(|view| ServerQueueMetaView {
+                auto_drain: view.auto_drain,
+                pause_reason: view.pause_reason.clone(),
+                followup_guide: view.followup_guide,
+                can_send_now: view.allows("sendQueuedNow"),
+                can_edit: view.allows("queueEdit"),
+                can_set_followup_mode: view.allows("setFollowupMode"),
+            })
             .unwrap_or_default();
         TabView {
             session_id: tab.core.active_session_id.clone(),
@@ -10725,6 +11473,10 @@ impl Driver {
             messages: tab.core.messages.clone(),
             pending,
             server_queue,
+            server_queue_meta,
+            queue_editing: tab.active_queue_editing(&tab.queue_editor_id),
+            queue_editor_id: tab.queue_editor_id.clone(),
+            held_queue_choice: tab.active_held_choice(),
             background: tab
                 .core
                 .active_session_id
@@ -10817,7 +11569,7 @@ impl Driver {
             {
                 mix(view.items.len() as u64, &mut sig);
                 for item in &view.items {
-                    mix(item.queue_item_id.len() as u64, &mut sig);
+                    mix(fold_str(&item.queue_item_id), &mut sig);
                     mix(item.text.as_ref().map(|t| t.len() as u64).unwrap_or(u64::MAX), &mut sig);
                     mix(
                         item.dispatch_state
@@ -10827,8 +11579,42 @@ impl Driver {
                         &mut sig,
                     );
                     mix(item.edit_locked as u64, &mut sig);
+                    mix(
+                        item.edit_lock_editor_id
+                            .as_deref()
+                            .map(fold_str)
+                            .unwrap_or(u64::MAX),
+                        &mut sig,
+                    );
+                    mix(item.attachments_count as u64, &mut sig);
                 }
+                mix(view.auto_drain as u64, &mut sig);
+                mix(
+                    view.pause_reason.as_deref().map(fold_str).unwrap_or(u64::MAX),
+                    &mut sig,
+                );
+                mix(view.followup_guide as u64, &mut sig);
+                mix(view.allows("sendQueuedNow") as u64, &mut sig);
+                mix(view.allows("queueEdit") as u64, &mut sig);
+                mix(view.allows("setFollowupMode") as u64, &mut sig);
                 mix(view.routing.map(|r| r as u64).unwrap_or(u64::MAX), &mut sig);
+            }
+            if let Some(editing) = tab.active_queue_editing(&tab.queue_editor_id) {
+                mix(fold_str(&editing.queue_item_id), &mut sig);
+                mix(editing.phase as u64, &mut sig);
+                mix(editing.target_gone as u64, &mut sig);
+            } else {
+                mix(u64::MAX, &mut sig);
+            }
+            if let Some(choice) = tab.active_held_choice() {
+                mix(choice.draft_text.len() as u64, &mut sig);
+                mix(choice.draft_images as u64, &mut sig);
+                mix(choice.queue_item_ids.len() as u64, &mut sig);
+                for id in &choice.queue_item_ids {
+                    mix(fold_str(id), &mut sig);
+                }
+            } else {
+                mix(u64::MAX, &mut sig);
             }
             // Background work (V2): the tab badge counts the live items and
             // the task bar shows each one's state and output growth.
@@ -11790,10 +12576,24 @@ fn pending_count(tab: &Tab) -> usize {
     outbox + server
 }
 
-/// The toast a refused queue command raises: the reason is upstream's code
-/// when it named one, else the error's own wording (or the action's name).
-fn queue_refusal_text(reason: &str) -> String {
-    crate::i18n::fill(&t!("notice.queueRefused"), &[("reason", reason)])
+/// The toast a refused queue command raises: known upstream reason codes map
+/// to dedicated messages, already-gone / lock-already-released codes stay
+/// quiet (the refreshed view shows it), and any other code falls back to the
+/// generic refusal template.
+fn queue_refusal_text(reason: &str) -> Option<String> {
+    match reason {
+        "queue.itemMissing" | "queue.editLockMissing" => None,
+        "guard.queueItemEditLocked" => Some(t!("notice.queueItemLocked").into_owned()),
+        "guard.queueEditLockLost" => Some(t!("notice.queueEditLockLost").into_owned()),
+        "guard.queuePromotionBusy" | "guard.queueItemReserved" => {
+            Some(t!("notice.queuePromotionBusy").into_owned())
+        }
+        "proto.staleRevision" => Some(t!("notice.queueStale").into_owned()),
+        _ => Some(crate::i18n::fill(
+            &t!("notice.queueRefused"),
+            &[("reason", reason)],
+        )),
+    }
 }
 
 /// A V2 `notice` update as one toast line — the title, then the description
@@ -14796,7 +15596,9 @@ mod tests {
             )
         );
 
-        // Edit = delete + prefill.
+        // Edit acquires the in-place lock; once the lock settles, the item's
+        // text prefills the composer and Send submits `_zcode/queue/edit`.
+        let editor_id = d.queue_editor_id.clone();
         d.handle_cmd(
             super::UiCommand::QueueEdit {
                 queue_item_id: "q_b".to_string(),
@@ -14806,17 +15608,156 @@ mod tests {
         assert_eq!(
             command(&mut d),
             (
-                "_zcode/queue/delete".to_string(),
-                serde_json::json!({ "queueItemId": "q_b" })
+                "_zcode/queue/lockEdit".to_string(),
+                serde_json::json!({ "queueItemId": "q_b", "editorId": editor_id })
             )
+        );
+        let edit_seq = d.tab(tab).unwrap().queue_edit_seq;
+        d.handle_loop_event(
+            LoopEvent::QueueLockEditResult {
+                tab,
+                seq: edit_seq,
+                session_id: "s1".to_string(),
+                queue_item_id: "q_b".to_string(),
+                result: Ok(serde_json::json!({
+                    "ack": { "status": "accepted" },
+                    "view": {
+                        "queue": {
+                            "items": [
+                                { "queueItemId": "q_a", "kind": "sendText", "text": "first" },
+                                {
+                                    "queueItemId": "q_b",
+                                    "kind": "sendText",
+                                    "text": "second",
+                                    "editLock": { "editorId": editor_id }
+                                }
+                            ],
+                            "autoDrain": true
+                        },
+                        "inputRouting": { "mode": "enqueue" }
+                    }
+                })),
+            },
+            1,
         );
         match ev_rx.try_recv() {
             Ok(super::RuntimeEvent::ComposerPrefill(draft)) => {
                 assert_eq!(draft.text, "second");
                 assert!(draft.images.is_empty());
             }
-            _ => panic!("the item's text returns to the composer as a prefill"),
+            _ => panic!("locking an item prefills the composer with its text"),
         }
+
+        // Submitting text while editing rewrites the locked item in place.
+        d.handle_cmd(
+            super::UiCommand::SendPrompt {
+                text: "second revised".to_string(),
+                images: vec![],
+            },
+            2,
+        );
+        assert_eq!(
+            command(&mut d),
+            (
+                "_zcode/queue/edit".to_string(),
+                serde_json::json!({
+                    "queueItemId": "q_b",
+                    "newText": "second revised",
+                    "editorId": editor_id,
+                })
+            )
+        );
+        d.handle_loop_event(
+            LoopEvent::QueueSaveEditResult {
+                tab,
+                seq: edit_seq,
+                session_id: "s1".to_string(),
+                queue_item_id: "q_b".to_string(),
+                text: "second revised".to_string(),
+                result: Ok(serde_json::json!({
+                    "ack": { "status": "accepted" },
+                    "view": queue_view("enqueue", &[("q_a", "first"), ("q_b", "second revised")], None),
+                })),
+            },
+            3,
+        );
+        assert!(d.tab(tab).unwrap().queue_editing.is_none());
+
+        // Extended session/item commands: reorder, setAutoDrain, setMode, releaseEdit.
+        d.handle_cmd(
+            super::UiCommand::QueueReorder {
+                queue_item_id: "q_b".to_string(),
+                direction: -1,
+            },
+            4,
+        );
+        assert_eq!(
+            command(&mut d),
+            (
+                "_zcode/queue/reorder".to_string(),
+                serde_json::json!({ "queueItemId": "q_b", "beforeQueueItemId": "q_a" })
+            )
+        );
+        d.handle_cmd(super::UiCommand::QueueSetAutoDrain { auto_drain: false }, 5);
+        assert_eq!(
+            command(&mut d),
+            (
+                "_zcode/queue/setAutoDrain".to_string(),
+                serde_json::json!({ "autoDrain": false })
+            )
+        );
+        d.handle_cmd(super::UiCommand::QueueSetFollowupMode { guide: true }, 6);
+        assert_eq!(
+            command(&mut d),
+            (
+                "_zcode/queue/setMode".to_string(),
+                serde_json::json!({ "mode": "guide" })
+            )
+        );
+        d.handle_cmd(
+            super::UiCommand::QueueReleaseEdit {
+                queue_item_id: "q_b".to_string(),
+            },
+            7,
+        );
+        assert_eq!(
+            command(&mut d),
+            (
+                "_zcode/queue/releaseEdit".to_string(),
+                serde_json::json!({ "queueItemId": "q_b" })
+            )
+        );
+
+        // Orphan edit locks held by our editor id with no active editing state
+        // are automatically released once a queue view announces them.
+        d.handle_loop_event(
+            LoopEvent::QueueChanged {
+                tab,
+                session_id: "s1".to_string(),
+                view: serde_json::json!({
+                    "queue": {
+                        "items": [
+                            {
+                                "queueItemId": "q_orphan",
+                                "kind": "sendText",
+                                "text": "leftover",
+                                "editLock": { "editorId": editor_id }
+                            }
+                        ],
+                        "autoDrain": true
+                    },
+                    "inputRouting": { "mode": "enqueue" }
+                }),
+            },
+            8,
+        );
+        assert_eq!(
+            command(&mut d),
+            (
+                "_zcode/queue/releaseEdit".to_string(),
+                serde_json::json!({ "queueItemId": "q_orphan" })
+            )
+        );
 
         // What the tray lists: the stored view's items, in queue order.
         let view = super::Driver::tab_view(d.tab(tab).unwrap());
@@ -14825,7 +15766,7 @@ mod tests {
                 .iter()
                 .map(|item| item.queue_item_id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["q_a", "q_b"]
+            vec!["q_orphan"]
         );
     }
 
@@ -14943,13 +15884,14 @@ mod tests {
         assert!(toast.contains("unknown session"), "{toast}");
     }
 
-    /// A send the server queue holds (paused with items in it — upstream
-    /// wants a clear-or-keep choice first) never leaves the tab: the draft
-    /// waits in the outbox behind a standing notice that says why, and the
-    /// notice leaves when the queue moves and the draft goes out.
+    /// A send into a paused server queue with waiting items (`InputRouting::Choice`)
+    /// opens the held-queue choice dialog; choosing a disposition sends the prompt
+    /// carrying `heldQueueDisposition` and `expectedHeldQueueItemIds`, a stale
+    /// confirmation re-opens the dialog with a toast, and Cancel returns the draft
+    /// to the composer.
     #[tokio::test]
-    async fn a_send_held_by_the_paused_server_queue_says_why_and_waits() {
-        let mut d = driver();
+    async fn a_send_held_by_the_paused_server_queue_opens_choice_dialog_and_handles_stale() {
+        let (mut d, mut ev_rx) = driver_with_events();
         let tab = connected_tab(&mut d, "i1", "s1");
         d.tab_mut(tab).unwrap().core.on_queue_view(
             0,
@@ -14966,48 +15908,78 @@ mod tests {
         );
         assert!(
             d.tab_mut(tab).unwrap().core.take_wire().is_empty(),
-            "nothing is sent into a paused queue"
+            "nothing is sent before the user answers the choice dialog"
         );
-        let queued: Vec<String> = d.tab(tab).unwrap().core.pending_prompts["s1"]
-            .iter()
-            .map(|p| p.text.clone())
-            .collect();
-        assert_eq!(queued, vec!["after this".to_string()], "the draft waits");
-        let notice = super::Driver::tab_view(d.tab(tab).unwrap())
-            .notice
-            .expect("the send is not silently dropped");
-        assert!(!notice.reason.is_empty());
-        assert_eq!(notice.session_id, "s1");
-        assert_eq!(d.toast.current(), None, "the banner is the surface");
+        let choice = super::Driver::tab_view(d.tab(tab).unwrap())
+            .held_queue_choice
+            .expect("held-queue choice dialog opens");
+        assert_eq!(choice.session_id, "s1");
+        assert_eq!(choice.draft_text, "after this");
+        assert_eq!(choice.queue_item_ids, vec!["q_a".to_string()]);
 
-        // The queue moves (back to a free session): the routing change frees
-        // the draft onto the wire as our prompt, and a prompt leaving the tab
-        // retires the notice.
-        d.handle_loop_event(
-            LoopEvent::QueueChanged {
-                tab,
-                session_id: "s1".to_string(),
-                view: queue_view("startNow", &[], None),
+        // Answering Keep sends the prompt with both `_meta.zcode` hints.
+        d.handle_cmd(
+            super::UiCommand::AnswerHeldQueueChoice {
+                disposition: Some(protocol::session::HeldQueueDisposition::KeepQueueAndSend),
             },
             1,
         );
-        let core = &d.tab(tab).unwrap().core;
-        assert!(
-            core.pending_prompts
-                .get("s1")
-                .map(|q| q.is_empty())
-                .unwrap_or(true),
-            "the routing change frees the held draft"
+        assert!(super::Driver::tab_view(d.tab(tab).unwrap()).held_queue_choice.is_none());
+        let req = match d.tab_mut(tab).unwrap().core.take_wire().pop() {
+            Some(super::WireRequest::Prompt(req)) => req,
+            other => panic!("expected prompt wire request, got {other:?}"),
+        };
+        assert_eq!(
+            req.params().pointer("/_meta/zcode/heldQueueDisposition"),
+            Some(&serde_json::json!("keepQueueAndSend"))
         );
-        assert!(
-            core.is_running && core.local_prompt_active,
-            "onto the wire as our own prompt"
+        assert_eq!(
+            req.params().pointer("/_meta/zcode/expectedHeldQueueItemIds"),
+            Some(&serde_json::json!(["q_a"]))
         );
-        d.pump_all();
-        assert!(
-            d.tab(tab).unwrap().notice.is_none(),
-            "the notice leaves with the prompt"
+
+        // If the queue moved before upstream processed our choice, upstream
+        // answers `guard.heldQueueConfirmationStale`: the dialog re-opens
+        // against the current queue with a toast.
+        d.tab_mut(tab).unwrap().core.on_queue_view(
+            2,
+            "s1",
+            &queue_view("choice", &[("q_a", "stuck"), ("q_b", "newer")], None),
         );
+        d.handle_loop_event(
+            LoopEvent::PromptResult {
+                tab,
+                req,
+                result: Err(protocol::acp_client::AcpRequestError(
+                    "stale confirmation".to_string(),
+                    Some(serde_json::json!({ "reasonCode": "guard.heldQueueConfirmationStale" })),
+                    None,
+                )),
+            },
+            3,
+        );
+        let reopened = super::Driver::tab_view(d.tab(tab).unwrap())
+            .held_queue_choice
+            .expect("stale confirmation reopens the dialog");
+        assert_eq!(
+            reopened.queue_item_ids,
+            vec!["q_a".to_string(), "q_b".to_string()]
+        );
+        assert!(d.toast.current().is_some(), "stale confirmation raises toast");
+
+        // Cancelling closes the dialog and prefills the composer so the user
+        // does not lose their draft.
+        d.handle_cmd(
+            super::UiCommand::AnswerHeldQueueChoice { disposition: None },
+            4,
+        );
+        assert!(super::Driver::tab_view(d.tab(tab).unwrap()).held_queue_choice.is_none());
+        match ev_rx.try_recv() {
+            Ok(super::RuntimeEvent::ComposerPrefill(draft)) => {
+                assert_eq!(draft.text, "after this");
+            }
+            _ => panic!("expected ComposerPrefill on cancel"),
+        }
     }
 
     /// A dead backend revives instead of retrying forever: once a tab has

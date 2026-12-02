@@ -2479,6 +2479,16 @@ impl Workbench {
             .snap
             .active
             .as_ref()
+            .and_then(|t| t.held_queue_choice.as_ref())
+            .is_some()
+        {
+            // Held-queue choice modal: Esc cancels and returns the draft.
+            self.runtime
+                .send(UiCommand::AnswerHeldQueueChoice { disposition: None });
+        } else if self
+            .snap
+            .active
+            .as_ref()
             .and_then(|t| t.change_detail.as_ref())
             .is_some()
         {
@@ -2542,6 +2552,15 @@ impl Workbench {
             // A pending approval card owns Esc before the turn cancel (req
             // 0.3): the reject-kind option, or a declined elicitation.
             self.runtime.send(cmd);
+        } else if self
+            .tab
+            .as_ref()
+            .and_then(|t| t.queue_editing.as_ref())
+            .is_some()
+        {
+            // In-place queue edit: Esc releases the edit lock before falling
+            // through to cancelling a running turn.
+            self.runtime.send(UiCommand::QueueCancelEdit);
         } else if self.tab.as_ref().is_some_and(|t| t.running) {
             self.runtime.send(UiCommand::CancelTurn);
         }
@@ -3233,8 +3252,14 @@ impl Workbench {
         if text.is_empty() && self.staged.is_empty() {
             // The agent-client convention (ChatView.tsx:679): an EMPTY
             // composer with queued follow-ups force-sends the queue head,
-            // interrupting the running turn.
-            if pending > 0 {
+            // interrupting the running turn. Never hijack an empty press while
+            // rewriting a queued item in place.
+            let editing_queue = self
+                .tab
+                .as_ref()
+                .and_then(|t| t.queue_editing.as_ref())
+                .is_some();
+            if pending > 0 && !editing_queue {
                 self.runtime.send(UiCommand::ForceSendPending);
             }
             return;
@@ -6875,33 +6900,83 @@ impl Workbench {
                 column = column.child(row);
             }
             // Upstream's prompt queue (ACP V2 `_zcode/queue_changed`), one row
-            // per item AFTER the outbox's — the same three affordances. An
-            // item on its way into a turn, or one another editor is
-            // rewriting, offers no controls (upstream would refuse them).
+            // per item AFTER the outbox's. When auto-drain is paused with items
+            // waiting, show the pause reason and a Resume control above them;
+            // when active, offer a compact Pause control in the footer hint.
+            let queue_meta = &t.server_queue_meta;
+            if !queue_meta.auto_drain && !t.server_queue.is_empty() {
+                let resume_runtime = self.runtime.clone();
+                let reason =
+                    crate::held_queue_dialog::paused_reason_label(queue_meta.pause_reason.as_deref());
+                column = column.child(
+                    div()
+                        .id("server-queue-paused-row")
+                        .test_support()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.secondary)
+                        .child(
+                            Icon::new(IconName::Square)
+                                .size_3()
+                                .text_color(crate::ui_tokens::warning_text()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(ui_text(10.))
+                                .text_color(theme.muted_foreground)
+                                .child(reason),
+                        )
+                        .child(
+                            Button::new("server-queue-resume-btn")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Play)
+                                .label(t!("chat.queueResume").into_owned())
+                                .disabled(!connected)
+                                .on_click(move |_, _, _| {
+                                    resume_runtime.send(UiCommand::QueueSetAutoDrain {
+                                        auto_drain: true,
+                                    });
+                                }),
+                        ),
+                );
+            }
+            let total_server = t.server_queue.len();
             for (index, item) in t.server_queue.iter().enumerate() {
                 let runtime = self.runtime.clone();
                 let queue_item_id = item.queue_item_id.clone();
                 let compact = item.kind.as_deref() == Some("compact");
                 let leaving = !item.at_rest();
-                let locked = item.edit_locked;
-                let tag = if leaving {
+                let editing_here = t
+                    .queue_editing
+                    .as_ref()
+                    .is_some_and(|e| e.queue_item_id == item.queue_item_id);
+                let locked_elsewhere = item.edit_locked && !editing_here;
+                let status = if !queue_meta.auto_drain {
+                    t!("chat.queuePausedShort").into_owned()
+                } else if leaving {
                     t!("chat.queueSending").into_owned()
-                } else if locked {
-                    t!("chat.queueLockedElsewhere").into_owned()
                 } else {
                     t!("chat.queueWaiting").into_owned()
                 };
-                let label = if compact {
-                    t!("chat.queueCompactItem").into_owned()
-                } else {
-                    item.text.clone().unwrap_or_default()
-                };
+                let tag = format!("#{} · {}", index + 1, status);
+                let label = crate::held_queue_dialog::queue_item_label(item);
                 let mut row = div()
                     .id(SharedString::from(format!("server-queue-row-{index}")))
                     .test_support()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1p5()
                     .min_w_0()
                     .px_2()
                     .py_1()
@@ -6925,25 +7000,68 @@ impl Workbench {
                             .text_color(theme.foreground)
                             .child(label),
                     );
-                if connected && !leaving && !locked {
-                    let send_runtime = runtime.clone();
-                    let id = queue_item_id.clone();
+                if item.attachments_count > 0 {
                     row = row.child(
-                        Button::new(("server-queue-send", index))
-                            .ghost()
-                            .xsmall()
-                            .label(t!("chat.sendNow").into_owned())
-                            .tooltip(t!("chat.sendNowHint"))
-                            .on_click(move |_, _, _| {
-                                send_runtime.send(UiCommand::QueueSendNow {
-                                    queue_item_id: id.clone(),
-                                })
-                            }),
+                        div()
+                            .flex_none()
+                            .text_size(ui_text(10.))
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{} img", item.attachments_count)),
                     );
-                    // "Edit" takes the item back out of the queue: its text
-                    // returns to the composer. A queued /compact shows a
-                    // label, not text — nothing to hand back.
-                    if !compact {
+                }
+                if editing_here {
+                    row = row.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_none()
+                            .text_size(ui_text(10.))
+                            .text_color(theme.muted_foreground)
+                            .child(Icon::new(KitIconName::Pencil).size_3())
+                            .child(t!("chat.queueEditingBelow").into_owned()),
+                    );
+                } else if locked_elsewhere {
+                    row = row.child(
+                        div()
+                            .flex_none()
+                            .text_size(ui_text(10.))
+                            .text_color(theme.muted_foreground)
+                            .child(t!("chat.queueLockedElsewhere").into_owned()),
+                    );
+                    if connected {
+                        let unlock_runtime = runtime.clone();
+                        let id = queue_item_id.clone();
+                        row = row.child(
+                            Button::new(("server-queue-unlock", index))
+                                .ghost()
+                                .xsmall()
+                                .label(t!("chat.queueUnlock").into_owned())
+                                .on_click(move |_, _, _| {
+                                    unlock_runtime.send(UiCommand::QueueReleaseEdit {
+                                        queue_item_id: id.clone(),
+                                    })
+                                }),
+                        );
+                    }
+                } else if connected && !leaving {
+                    if queue_meta.can_send_now {
+                        let send_runtime = runtime.clone();
+                        let id = queue_item_id.clone();
+                        row = row.child(
+                            Button::new(("server-queue-send", index))
+                                .ghost()
+                                .xsmall()
+                                .label(t!("chat.sendNow").into_owned())
+                                .tooltip(t!("chat.sendNowHint"))
+                                .on_click(move |_, _, _| {
+                                    send_runtime.send(UiCommand::QueueSendNow {
+                                        queue_item_id: id.clone(),
+                                    })
+                                }),
+                        );
+                    }
+                    if item.is_editable() && queue_meta.can_edit && !compact {
                         let edit_runtime = runtime.clone();
                         let id = queue_item_id.clone();
                         row = row.child(
@@ -6959,28 +7077,135 @@ impl Workbench {
                                 }),
                         );
                     }
-                    let id = queue_item_id;
-                    row = row.child(
-                        Button::new(("server-queue-discard", index))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::CircleX)
-                            .tooltip(t!("chat.discard"))
-                            .on_click(move |_, _, _| {
-                                runtime.send(UiCommand::QueueDiscard {
-                                    queue_item_id: id.clone(),
-                                })
-                            }),
-                    );
+                    if queue_meta.can_edit {
+                        let up_runtime = runtime.clone();
+                        let up_id = queue_item_id.clone();
+                        row = row.child(
+                            Button::new(("server-queue-up", index))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ArrowUp)
+                                .disabled(index == 0)
+                                .tooltip(t!("chat.queueMoveUp"))
+                                .on_click(move |_, _, _| {
+                                    up_runtime.send(UiCommand::QueueReorder {
+                                        queue_item_id: up_id.clone(),
+                                        direction: -1,
+                                    })
+                                }),
+                        );
+                        let down_runtime = runtime.clone();
+                        let down_id = queue_item_id.clone();
+                        row = row.child(
+                            Button::new(("server-queue-down", index))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ArrowDown)
+                                .disabled(index + 1 >= total_server)
+                                .tooltip(t!("chat.queueMoveDown"))
+                                .on_click(move |_, _, _| {
+                                    down_runtime.send(UiCommand::QueueReorder {
+                                        queue_item_id: down_id.clone(),
+                                        direction: 1,
+                                    })
+                                }),
+                        );
+                        let id = queue_item_id;
+                        row = row.child(
+                            Button::new(("server-queue-discard", index))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::CircleX)
+                                .tooltip(t!("chat.discard"))
+                                .on_click(move |_, _, _| {
+                                    runtime.send(UiCommand::QueueDiscard {
+                                        queue_item_id: id.clone(),
+                                    })
+                                }),
+                        );
+                    }
                 }
                 column = column.child(row);
             }
             if !t.pending.is_empty() || !t.server_queue.is_empty() {
+                let mut hint_row = div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(ui_text(10.))
+                            .text_color(theme.muted_foreground)
+                            .child(t!("chat.queuedHint").into_owned()),
+                    );
+                if connected && queue_meta.auto_drain && !t.server_queue.is_empty() {
+                    let pause_runtime = self.runtime.clone();
+                    hint_row = hint_row.child(
+                        Button::new("server-queue-pause-btn")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Square)
+                            .label(t!("chat.queuePausedShort").into_owned())
+                            .tooltip(t!("panel.queueAutoDrain"))
+                            .on_click(move |_, _, _| {
+                                pause_runtime
+                                    .send(UiCommand::QueueSetAutoDrain { auto_drain: false });
+                            }),
+                    );
+                }
+                column = column.child(hint_row);
+            }
+            if let Some(editing) = t
+                .queue_editing
+                .as_ref()
+                .filter(|e| e.phase != crate::runtime::QueueEditPhase::Locking)
+            {
+                let cancel_runtime = self.runtime.clone();
+                let banner_text = if editing.target_gone {
+                    t!("chat.queueEditTargetGone").into_owned()
+                } else {
+                    t!("chat.queueEditingQueued").into_owned()
+                };
                 column = column.child(
                     div()
-                        .text_size(ui_text(10.))
-                        .text_color(theme.muted_foreground)
-                        .child(t!("chat.queuedHint").into_owned()),
+                        .id("queue-edit-banner")
+                        .test_support()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.secondary)
+                        .child(
+                            Icon::new(KitIconName::Pencil)
+                                .size_3()
+                                .text_color(theme.accent),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(ui_text(12.))
+                                .text_color(theme.foreground)
+                                .child(banner_text),
+                        )
+                        .child(
+                            Button::new("queue-edit-cancel-btn")
+                                .ghost()
+                                .xsmall()
+                                .label(t!("common.cancel").into_owned())
+                                .on_click(move |_, _, _| {
+                                    cancel_runtime.send(UiCommand::QueueCancelEdit);
+                                }),
+                        ),
                 );
             }
         }
@@ -7211,12 +7436,13 @@ impl Workbench {
             let usage = tab.and_then(|t| t.usage).filter(|u| u.size > 0);
             let has_stats = usage.is_some()
                 || tab.is_some_and(|t| t.cache_hit.is_some() || t.turn_stats.is_some());
-            let chip_opts: &[protocol::acp::ConfigOption] = tab
-                .filter(|t| matches!(t.phase, TabPhase::Connected))
+            let connected_tab = tab.filter(|t| matches!(t.phase, TabPhase::Connected));
+            let chip_opts: &[protocol::acp::ConfigOption] = connected_tab
                 .map(|t| t.config_options.as_slice())
                 .filter(|opts| !opts.is_empty())
                 .unwrap_or(&[]);
-            if has_stats || !chip_opts.is_empty() {
+            let show_followup_chip = connected_tab.is_some();
+            if has_stats || !chip_opts.is_empty() || show_followup_chip {
                 // Left group first: the readouts clip (never wrap — the
                 // whole point of the shared line is saving the vertical
                 // space) when a narrow composer cannot hold everything.
@@ -7276,27 +7502,49 @@ impl Workbench {
                             .test_support(),
                     );
                 }
+                let mut chips = div()
+                    .id("composer-chips")
+                    .test_support()
+                    .ml_auto()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .children(
+                        chip_opts
+                            .iter()
+                            .map(|opt| self.render_config_chip(opt, cx))
+                            .collect::<Vec<_>>(),
+                    );
+                if let Some(t) = connected_tab {
+                    let meta = &t.server_queue_meta;
+                    let next_guide = !meta.followup_guide;
+                    let followup_label = if meta.followup_guide {
+                        t!("panel.followupGuide").into_owned()
+                    } else {
+                        t!("panel.followupQueue").into_owned()
+                    };
+                    let runtime = self.runtime.clone();
+                    chips = chips.child(
+                        Button::new("composer-chip-followup")
+                            .ghost()
+                            .xsmall()
+                            .label(followup_label)
+                            .disabled(!meta.can_set_followup_mode)
+                            .tooltip(t!("panel.followupHint"))
+                            .on_click(move |_, _, _| {
+                                runtime.send(UiCommand::QueueSetFollowupMode {
+                                    guide: next_guide,
+                                });
+                            }),
+                    );
+                }
                 let row = div()
                     .flex()
                     .items_center()
                     .gap_3()
                     .min_w_0()
                     .child(stats)
-                    .child(
-                        div()
-                            .id("composer-chips")
-                            .test_support()
-                            .ml_auto()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .children(
-                                chip_opts
-                                    .iter()
-                                    .map(|opt| self.render_config_chip(opt, cx))
-                                    .collect::<Vec<_>>(),
-                            ),
-                    );
+                    .child(chips);
                 column = column.child(row);
             }
         }
@@ -9166,6 +9414,23 @@ impl Render for Workbench {
                         &self.expanded_change_files,
                         &runtime,
                         &cx.entity().downgrade(),
+                        cx.theme(),
+                    ))
+                },
+            )
+            // The held-queue choice modal (V2 `InputRouting::Choice` /
+            // `heldQueueDispositionRequired`): asks clear-or-keep when a prompt
+            // lands on a paused queue with waiting items.
+            .when_some(
+                self.snap
+                    .active
+                    .as_ref()
+                    .and_then(|t| t.held_queue_choice.clone().map(|c| (c, t.server_queue.clone()))),
+                |this, (choice, items)| {
+                    this.child(crate::held_queue_dialog::render_held_queue_dialog(
+                        &choice,
+                        &items,
+                        &runtime,
                         cx.theme(),
                     ))
                 },
@@ -11241,6 +11506,10 @@ mod ui_tests {
                 messages: Vec::new(),
                 pending: Vec::new(),
                 server_queue: Vec::new(),
+                server_queue_meta: crate::runtime::ServerQueueMetaView::default(),
+                queue_editing: None,
+                queue_editor_id: String::new(),
+                held_queue_choice: None,
                 background: Vec::new(),
                 has_more: false,
                 total_messages: None,
@@ -11941,6 +12210,10 @@ mod ui_tests {
             ],
             pending: Vec::new(),
             server_queue: Vec::new(),
+            server_queue_meta: crate::runtime::ServerQueueMetaView::default(),
+            queue_editing: None,
+            queue_editor_id: String::new(),
+            held_queue_choice: None,
             background: Vec::new(),
             has_more: false,
             total_messages: None,
@@ -12595,6 +12868,10 @@ mod ui_tests {
             messages: Vec::new(),
             pending: Vec::new(),
             server_queue: Vec::new(),
+            server_queue_meta: crate::runtime::ServerQueueMetaView::default(),
+            queue_editing: None,
+            queue_editor_id: String::new(),
+            held_queue_choice: None,
             background: Vec::new(),
             has_more: false,
             total_messages: None,
@@ -12655,13 +12932,19 @@ mod ui_tests {
     fn the_queue_tray_lists_server_queue_items_with_their_commands(cx: &mut TestAppContext) {
         use protocol::session::ServerQueueItem;
 
-        let item = |id: &str, kind: Option<&str>, text: Option<&str>, dispatch: Option<&str>, locked| {
+        let item = |id: &str,
+                    kind: Option<&str>,
+                    text: Option<&str>,
+                    dispatch: Option<&str>,
+                    locked: bool| {
             ServerQueueItem {
                 queue_item_id: id.to_string(),
                 kind: kind.map(str::to_string),
                 text: text.map(str::to_string),
                 dispatch_state: dispatch.map(str::to_string),
                 edit_locked: locked,
+                edit_lock_editor_id: locked.then(|| "other-device".to_string()),
+                attachments_count: 0,
             }
         };
         let row = |index: usize| {
@@ -12675,6 +12958,8 @@ mod ui_tests {
         });
         let mut snap = connected_snapshot();
         let mut view = active_view(TabPhase::Connected);
+        view.server_queue_meta.auto_drain = false;
+        view.server_queue_meta.pause_reason = Some("stopped".to_string());
         view.server_queue = vec![
             item("q_a", Some("sendText"), Some("first"), None, false),
             item("q_locked", Some("sendText"), Some("theirs"), None, true),
@@ -12686,22 +12971,35 @@ mod ui_tests {
         cx.update_window(handle.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
             window.draw(cx).clear(cx);
+            assert!(
+                window.find("server-queue-paused-row").visible(),
+                "paused reason row is shown when auto_drain is false"
+            );
             for index in 0..4 {
                 assert!(window.find(row(index)).visible(), "row {index} is up");
             }
-            // An item at rest: all three affordances.
+            // Paused row resume button + follow-up mode chip.
+            window.click("server-queue-resume-btn", cx);
+            window.click("composer-chip-followup", cx);
+            // An item at rest: send, edit, reorder down (up is disabled on #0), discard.
             window.click(("server-queue-send", 0usize), cx);
             window.click(("server-queue-edit", 0usize), cx);
+            window.click(("server-queue-down", 0usize), cx);
             window.click(("server-queue-discard", 0usize), cx);
-            // Locked elsewhere / reserved into a turn: no controls at all.
-            for index in [1usize, 2] {
-                assert!(window.try_find(("server-queue-send", index)).is_none());
-                assert!(window.try_find(("server-queue-edit", index)).is_none());
-                assert!(window.try_find(("server-queue-discard", index)).is_none());
-            }
-            // A queued /compact can be sent or dropped, not edited.
+            // Locked elsewhere: offers Release, no send/edit/discard.
+            assert!(window.try_find(("server-queue-send", 1usize)).is_none());
+            assert!(window.try_find(("server-queue-edit", 1usize)).is_none());
+            assert!(window.try_find(("server-queue-discard", 1usize)).is_none());
+            window.click(("server-queue-unlock", 1usize), cx);
+            // Reserved into a turn: no controls at all.
+            assert!(window.try_find(("server-queue-send", 2usize)).is_none());
+            assert!(window.try_find(("server-queue-edit", 2usize)).is_none());
+            assert!(window.try_find(("server-queue-unlock", 2usize)).is_none());
+            assert!(window.try_find(("server-queue-discard", 2usize)).is_none());
+            // A queued /compact can be sent, reordered up, or dropped, not edited.
             assert!(window.try_find(("server-queue-send", 3usize)).is_some());
             assert!(window.try_find(("server-queue-edit", 3usize)).is_none());
+            window.click(("server-queue-up", 3usize), cx);
             window.click(("server-queue-discard", 3usize), cx);
         })
         .unwrap();
@@ -12709,13 +13007,111 @@ mod ui_tests {
             UiCommand::QueueSendNow { queue_item_id } => format!("send {queue_item_id}"),
             UiCommand::QueueEdit { queue_item_id } => format!("edit {queue_item_id}"),
             UiCommand::QueueDiscard { queue_item_id } => format!("discard {queue_item_id}"),
+            UiCommand::QueueReleaseEdit { queue_item_id } => format!("unlock {queue_item_id}"),
+            UiCommand::QueueReorder {
+                queue_item_id,
+                direction,
+            } => format!("reorder {queue_item_id} {direction}"),
+            UiCommand::QueueSetAutoDrain { auto_drain } => format!("autoDrain {auto_drain}"),
+            UiCommand::QueueSetFollowupMode { guide } => format!("guide {guide}"),
             other => format!("{other:?}"),
         };
         assert_eq!(
             rt.recorded_commands().iter().map(shape).collect::<Vec<_>>(),
-            vec!["send q_a", "edit q_a", "discard q_a", "discard q_compact"],
+            vec![
+                "autoDrain true",
+                "guide true",
+                "send q_a",
+                "edit q_a",
+                "reorder q_a 1",
+                "discard q_a",
+                "unlock q_locked",
+                "reorder q_compact -1",
+                "discard q_compact",
+            ],
             "each control sends its own command for its own item"
         );
+    }
+
+    /// The held-queue choice dialog lists waiting items and wires Keep, Clear,
+    /// and Cancel to `AnswerHeldQueueChoice`, while the in-place queue edit
+    /// banner wires Cancel to `QueueCancelEdit`.
+    #[gpui_kit::test]
+    fn held_queue_dialog_and_edit_banner_dispatch_commands(cx: &mut TestAppContext) {
+        use protocol::session::{HeldQueueDisposition, ServerQueueItem};
+
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut snap = connected_snapshot();
+        let mut view = active_view(TabPhase::Connected);
+        view.server_queue = vec![ServerQueueItem {
+            queue_item_id: "q_1".to_string(),
+            kind: Some("sendText".to_string()),
+            text: Some("waiting message".to_string()),
+            dispatch_state: None,
+            edit_locked: true,
+            edit_lock_editor_id: Some("gpui-self".to_string()),
+            attachments_count: 0,
+        }];
+        view.queue_editor_id = "gpui-self".to_string();
+        view.queue_editing = Some(crate::runtime::QueueEditingView {
+            session_id: "sess_1".to_string(),
+            queue_item_id: "q_1".to_string(),
+            phase: crate::runtime::QueueEditPhase::Editing,
+            target_gone: false,
+        });
+        view.held_queue_choice = Some(crate::runtime::HeldQueueChoiceView {
+            session_id: "sess_1".to_string(),
+            draft_text: "new prompt".to_string(),
+            draft_images: 0,
+            queue_item_ids: vec!["q_1".to_string()],
+        });
+        snap.active = Some(view);
+
+        let (handle, wb, rt) = cx.update(|cx| open(cx, snap, 900.));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert!(window.find("queue-edit-banner").visible());
+            assert!(window.find("held-queue-dialog").visible());
+            assert!(window.find("held-queue-item-0").visible());
+            window.click("held-queue-keep-btn", cx);
+            window.click("held-queue-clear-btn", cx);
+            window.click("held-queue-cancel-btn", cx);
+            // Dismiss the modal so the edit banner's cancel button is unobstructed.
+            wb.update(cx, |this, cx| {
+                if let Some(active) = this.snap.active.as_mut() {
+                    active.held_queue_choice = None;
+                }
+                if let Some(tab) = this.tab.as_mut() {
+                    tab.held_queue_choice = None;
+                }
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+            window.click("queue-edit-cancel-btn", cx);
+        })
+        .unwrap();
+
+        let cmds: Vec<String> = rt
+            .recorded_commands()
+            .into_iter()
+            .map(|c| match c {
+                UiCommand::AnswerHeldQueueChoice {
+                    disposition: Some(HeldQueueDisposition::KeepQueueAndSend),
+                } => "keep".to_string(),
+                UiCommand::AnswerHeldQueueChoice {
+                    disposition: Some(HeldQueueDisposition::ClearQueueAndSend),
+                } => "clear".to_string(),
+                UiCommand::AnswerHeldQueueChoice { disposition: None } => "cancel".to_string(),
+                UiCommand::QueueCancelEdit => "cancel-edit".to_string(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(cmds, vec!["keep", "clear", "cancel", "cancel-edit"]);
     }
 
     /// A compaction is a divider row in the transcript (V2

@@ -24,6 +24,7 @@ mod change_detail_dialog;
 mod config_notice;
 mod diff_view;
 mod file_browser;
+mod held_queue_dialog;
 mod http_transport;
 mod i18n;
 mod local_hub_form;

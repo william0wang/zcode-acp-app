@@ -106,12 +106,27 @@ pub struct ServerQueueItem {
     /// Another editor is rewriting this item in place: nothing but that
     /// editor may change or send it.
     pub edit_locked: bool,
+    /// The editor holding `editLock` (`editLock.editorId`), when present.
+    pub edit_lock_editor_id: Option<String>,
+    /// Number of attachments on the queued item, if any.
+    pub attachments_count: usize,
 }
 
 impl ServerQueueItem {
     /// At rest in the queue — not reserved, not on its way into a turn.
     pub fn at_rest(&self) -> bool {
         self.dispatch_state.as_deref().unwrap_or("queued") == "queued"
+    }
+
+    /// Upstream's editability rule: at rest, not a maintenance intent, and
+    /// not frozen by any editor.
+    pub fn is_editable(&self) -> bool {
+        self.at_rest() && self.kind.as_deref() != Some("compact") && !self.edit_locked
+    }
+
+    /// Whether this item's edit lock belongs to `editor_id`.
+    pub fn locked_by(&self, editor_id: &str) -> bool {
+        self.edit_lock_editor_id.as_deref() == Some(editor_id)
     }
 }
 
@@ -133,6 +148,48 @@ pub struct ServerQueueView {
     /// The actions upstream REFUSES for this session (`availability`), with
     /// the reason code it names. Absent = allowed.
     pub refused: HashMap<String, String>,
+}
+
+impl ServerQueueView {
+    /// Whether upstream allows `action` on this session (absent = allowed).
+    pub fn allows(&self, action: &str) -> bool {
+        !self.refused.contains_key(action)
+    }
+
+    /// Ids of all items currently in the queue, in queue order.
+    pub fn item_ids(&self) -> Vec<String> {
+        self.items
+            .iter()
+            .map(|item| item.queue_item_id.clone())
+            .collect()
+    }
+
+    /// The `beforeQueueItemId` target `_zcode/queue/reorder` needs to move
+    /// `queue_item_id` one slot (`direction < 0` earlier, `> 0` later).
+    /// `Some(None)` moves to the tail; `None` means the item cannot move that
+    /// way (not found or already at the edge).
+    pub fn reorder_target(&self, queue_item_id: &str, direction: i8) -> Option<Option<String>> {
+        if direction == 0 {
+            return None;
+        }
+        let i = self
+            .items
+            .iter()
+            .position(|item| item.queue_item_id == queue_item_id)?;
+        if direction < 0 {
+            if i > 0 {
+                Some(Some(self.items[i - 1].queue_item_id.clone()))
+            } else {
+                None
+            }
+        } else if i + 2 < self.items.len() {
+            Some(Some(self.items[i + 2].queue_item_id.clone()))
+        } else if i + 1 < self.items.len() {
+            Some(None)
+        } else {
+            None
+        }
+    }
 }
 
 impl Default for ServerQueueView {
@@ -166,6 +223,17 @@ pub fn parse_queue_view(raw: &Value) -> ServerQueueView {
                 rows.iter()
                     .filter_map(|row| {
                         let queue_item_id = row.get("queueItemId")?.as_str()?.to_owned();
+                        let edit_lock = row.get("editLock").filter(|l| l.is_object());
+                        let edit_lock_editor_id = edit_lock
+                            .and_then(|l| l.get("editorId"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned);
+                        let attachments_count = row
+                            .get("attachments")
+                            .and_then(Value::as_array)
+                            .map(Vec::len)
+                            .unwrap_or(0);
                         Some(ServerQueueItem {
                             queue_item_id,
                             kind: row.get("kind").and_then(Value::as_str).map(str::to_owned),
@@ -174,10 +242,9 @@ pub fn parse_queue_view(raw: &Value) -> ServerQueueView {
                                 .pointer("/dispatch/state")
                                 .and_then(Value::as_str)
                                 .map(str::to_owned),
-                            edit_locked: row
-                                .get("editLock")
-                                .map(|l| l.is_object())
-                                .unwrap_or(false),
+                            edit_locked: edit_lock.is_some(),
+                            edit_lock_editor_id,
+                            attachments_count,
                         })
                     })
                     .collect()
@@ -325,6 +392,23 @@ pub struct LoadEarlierRequest {
     pub limit: u32,
 }
 
+/// The user's choice when the server queue is paused with items waiting
+/// (`InputRouting::Choice` / `heldQueueDispositionRequired`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldQueueDisposition {
+    ClearQueueAndSend,
+    KeepQueueAndSend,
+}
+
+impl HeldQueueDisposition {
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::ClearQueueAndSend => "clearQueueAndSend",
+            Self::KeepQueueAndSend => "keepQueueAndSend",
+        }
+    }
+}
+
 /// The client's delivery hints on `session/prompt` (`_meta.zcode`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PromptMeta {
@@ -426,6 +510,10 @@ pub enum PromptFailure {
     /// the draft waits until the queue moves or the user sends it through
     /// the held-queue choice.
     Held,
+    /// The queue moved while the held-queue choice was open
+    /// (`guard.heldQueueConfirmationStale`): ask again against the current
+    /// queue.
+    HeldStale,
     /// Images cannot ride the queued path (`attachmentsNotQueued`): the draft
     /// waits for a session that starts a turn with it. Nothing to say.
     Attachments,
@@ -1334,6 +1422,60 @@ impl SessionCore {
         SendOutcome::Ran
     }
 
+    /// Sends a draft carrying the user's held-queue choice
+    /// (`clearQueueAndSend` / `keepQueueAndSend`) against the exact queue item
+    /// ids the dialog displayed. Returns `false` if disconnected, loading, or
+    /// no active session.
+    pub fn send_prompt_with_held_disposition(
+        &mut self,
+        now_ms: u64,
+        draft: PromptDraft,
+        disposition: HeldQueueDisposition,
+        expected_held_queue_item_ids: Vec<String>,
+    ) -> bool {
+        if self.active_session_id.is_none() || !self.conn_open || self.loading_session {
+            return false;
+        }
+        self.run_prompt(
+            now_ms,
+            draft,
+            PromptMeta {
+                requested_delivery: None,
+                held_queue_disposition: Some(disposition.as_wire()),
+                expected_held_queue_item_ids,
+            },
+        );
+        true
+    }
+
+    /// The current server queue item ids for `session_id` (what a held-queue
+    /// choice is asked against).
+    pub fn held_queue_item_ids(&self, session_id: &str) -> Vec<String> {
+        self.server_queues
+            .get(session_id)
+            .map(ServerQueueView::item_ids)
+            .unwrap_or_default()
+    }
+
+    /// Removes and returns the first draft in `session_id`'s outbox, if any.
+    pub fn take_first_pending(&mut self, session_id: &str) -> Option<PromptDraft> {
+        let mut queue = self.pending_prompts.remove(session_id)?;
+        if queue.is_empty() {
+            return None;
+        }
+        let first = queue.remove(0);
+        self.set_queue(session_id, queue);
+        Some(first)
+    }
+
+    /// Removes and returns the last draft in `session_id`'s outbox, if any.
+    pub fn take_last_pending(&mut self, session_id: &str) -> Option<PromptDraft> {
+        let mut queue = self.pending_prompts.remove(session_id)?;
+        let last = queue.pop()?;
+        self.set_queue(session_id, queue);
+        Some(last)
+    }
+
     /// Appends a draft to the session's outbox.
     fn park(&mut self, sid: &str, draft: PromptDraft) {
         let mut queue = self.pending_prompts.remove(sid).unwrap_or_default();
@@ -1682,6 +1824,7 @@ impl SessionCore {
         }
         Some(match error.reason_code() {
             Some("heldQueueDispositionRequired") => PromptFailure::Held,
+            Some("guard.heldQueueConfirmationStale") => PromptFailure::HeldStale,
             Some("attachmentsNotQueued") => PromptFailure::Attachments,
             _ => PromptFailure::Rejected(error.0.clone()),
         })
@@ -2037,6 +2180,119 @@ impl SessionCore {
             session_id,
             "_zcode/queue/delete",
             json!({ "queueItemId": queue_item_id }),
+            Some("queueEdit"),
+        )
+    }
+
+    /// Moves a server queue item one slot earlier (`direction < 0`) or later
+    /// (`direction > 0`) via `_zcode/queue/reorder`.
+    pub fn queue_reorder(&mut self, session_id: &str, queue_item_id: &str, direction: i8) -> bool {
+        let Some(target) = self
+            .server_queues
+            .get(session_id)
+            .and_then(|v| v.reorder_target(queue_item_id, direction))
+        else {
+            return false;
+        };
+        self.queue_command(
+            session_id,
+            "_zcode/queue/reorder",
+            json!({
+                "queueItemId": queue_item_id,
+                "beforeQueueItemId": target,
+            }),
+            Some("queueEdit"),
+        )
+    }
+
+    /// Turns automatic queue draining on or off (`_zcode/queue/setAutoDrain`).
+    pub fn queue_set_auto_drain(&mut self, session_id: &str, auto_drain: bool) -> bool {
+        self.queue_command(
+            session_id,
+            "_zcode/queue/setAutoDrain",
+            json!({ "autoDrain": auto_drain }),
+            None,
+        )
+    }
+
+    /// Switches how prompts sent during a turn are delivered: `"guide"` or
+    /// `"queue"` (`_zcode/queue/setMode`).
+    pub fn queue_set_followup_mode(&mut self, session_id: &str, guide: bool) -> bool {
+        self.queue_command(
+            session_id,
+            "_zcode/queue/setMode",
+            json!({ "mode": if guide { "guide" } else { "queue" } }),
+            Some("setFollowupMode"),
+        )
+    }
+
+    /// Applies model/mode configuration to queued items
+    /// (`_zcode/queue/applyConfig`).
+    pub fn queue_apply_config(
+        &mut self,
+        session_id: &str,
+        queue_item_ids: &[String],
+        model_selection: Option<Value>,
+        mode: Option<&str>,
+    ) -> bool {
+        let mut params = json!({ "queueItemIds": queue_item_ids });
+        if let Some(model) = model_selection {
+            params["modelSelection"] = model;
+        }
+        if let Some(mode) = mode {
+            params["mode"] = json!(mode);
+        }
+        self.queue_command(
+            session_id,
+            "_zcode/queue/applyConfig",
+            params,
+            Some("queueEdit"),
+        )
+    }
+
+    /// Acquires the in-place edit lock on a queued item
+    /// (`_zcode/queue/lockEdit`).
+    pub fn queue_lock_edit(
+        &mut self,
+        session_id: &str,
+        queue_item_id: &str,
+        editor_id: &str,
+    ) -> bool {
+        self.queue_command(
+            session_id,
+            "_zcode/queue/lockEdit",
+            json!({ "queueItemId": queue_item_id, "editorId": editor_id }),
+            Some("queueEdit"),
+        )
+    }
+
+    /// Releases an in-place edit lock (`_zcode/queue/releaseEdit`). Any client
+    /// may release a lock.
+    pub fn queue_release_edit(&mut self, session_id: &str, queue_item_id: &str) -> bool {
+        self.queue_command(
+            session_id,
+            "_zcode/queue/releaseEdit",
+            json!({ "queueItemId": queue_item_id }),
+            None,
+        )
+    }
+
+    /// Rewrites a locked queued item in place (`_zcode/queue/edit`).
+    pub fn queue_edit_in_place(
+        &mut self,
+        session_id: &str,
+        queue_item_id: &str,
+        new_text: &str,
+        editor_id: &str,
+    ) -> bool {
+        self.queue_command(
+            session_id,
+            "_zcode/queue/edit",
+            json!({
+                "queueItemId": queue_item_id,
+                "newText": new_text,
+                "editorId": editor_id,
+            }),
             Some("queueEdit"),
         )
     }
@@ -4902,6 +5158,172 @@ mod tests {
             QueueFailure::Transport
         );
         assert!(core.outbox.is_empty());
+    }
+
+    #[test]
+    fn extended_queue_commands_carry_upstream_params_and_respect_availability() {
+        let mut core = connected_core();
+        core.on_queue_view(
+            2000,
+            "sess_1",
+            &queue_view("sess_1", "startNow", &["q_1", "q_2", "q_3"]),
+        );
+        let commands = |core: &mut SessionCore| -> Vec<(String, Value)> {
+            core.take_wire()
+                .into_iter()
+                .filter_map(|w| match w {
+                    WireRequest::QueueCommand {
+                        session_id,
+                        method,
+                        params,
+                    } if session_id == "sess_1" => Some((method, params)),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Reorder: moving q_2 earlier targets q_1; moving q_1 later targets q_3;
+        // moving q_2 later targets the tail (null).
+        assert!(core.queue_reorder("sess_1", "q_2", -1));
+        assert!(core.queue_reorder("sess_1", "q_1", 1));
+        assert!(core.queue_reorder("sess_1", "q_2", 1));
+        assert_eq!(
+            commands(&mut core),
+            vec![
+                (
+                    "_zcode/queue/reorder".to_owned(),
+                    json!({ "queueItemId": "q_2", "beforeQueueItemId": "q_1" }),
+                ),
+                (
+                    "_zcode/queue/reorder".to_owned(),
+                    json!({ "queueItemId": "q_1", "beforeQueueItemId": "q_3" }),
+                ),
+                (
+                    "_zcode/queue/reorder".to_owned(),
+                    json!({ "queueItemId": "q_2", "beforeQueueItemId": Value::Null }),
+                ),
+            ]
+        );
+        // Edge or unknown items emit nothing.
+        assert!(!core.queue_reorder("sess_1", "q_1", -1));
+        assert!(!core.queue_reorder("sess_1", "q_3", 1));
+        assert!(!core.queue_reorder("sess_1", "q_404", -1));
+        assert!(core.outbox.is_empty());
+
+        // Session-wide settings + applyConfig + in-place edit lock lifecycle.
+        assert!(core.queue_set_auto_drain("sess_1", false));
+        assert!(core.queue_set_followup_mode("sess_1", true));
+        assert!(core.queue_apply_config(
+            "sess_1",
+            &["q_1".to_owned()],
+            Some(json!({ "providerId": "p", "modelId": "m" })),
+            Some("plan"),
+        ));
+        assert!(core.queue_lock_edit("sess_1", "q_1", "editor-a"));
+        assert!(core.queue_edit_in_place("sess_1", "q_1", "rewritten", "editor-a"));
+        assert!(core.queue_release_edit("sess_1", "q_1"));
+        assert_eq!(
+            commands(&mut core),
+            vec![
+                (
+                    "_zcode/queue/setAutoDrain".to_owned(),
+                    json!({ "autoDrain": false }),
+                ),
+                (
+                    "_zcode/queue/setMode".to_owned(),
+                    json!({ "mode": "guide" }),
+                ),
+                (
+                    "_zcode/queue/applyConfig".to_owned(),
+                    json!({
+                        "queueItemIds": ["q_1"],
+                        "modelSelection": { "providerId": "p", "modelId": "m" },
+                        "mode": "plan",
+                    }),
+                ),
+                (
+                    "_zcode/queue/lockEdit".to_owned(),
+                    json!({ "queueItemId": "q_1", "editorId": "editor-a" }),
+                ),
+                (
+                    "_zcode/queue/edit".to_owned(),
+                    json!({
+                        "queueItemId": "q_1",
+                        "newText": "rewritten",
+                        "editorId": "editor-a",
+                    }),
+                ),
+                (
+                    "_zcode/queue/releaseEdit".to_owned(),
+                    json!({ "queueItemId": "q_1" }),
+                ),
+            ]
+        );
+
+        // Availability refuses setFollowupMode and queueEdit while still
+        // letting setAutoDrain / releaseEdit through.
+        let mut view = queue_view("sess_1", "startNow", &["q_1"]);
+        view["availability"] = json!({
+            "setFollowupMode": { "allowed": false, "reasonCode": "guard.modeLocked" },
+            "queueEdit": { "allowed": false, "reasonCode": "guard.locked" },
+        });
+        core.on_queue_view(2010, "sess_1", &view);
+        assert!(!core.queue_set_followup_mode("sess_1", false));
+        assert!(!core.queue_lock_edit("sess_1", "q_1", "editor-a"));
+        assert!(!core.queue_edit_in_place("sess_1", "q_1", "x", "editor-a"));
+        assert!(core.queue_set_auto_drain("sess_1", true));
+        assert!(core.queue_release_edit("sess_1", "q_1"));
+        assert_eq!(commands(&mut core).len(), 2);
+    }
+
+    #[test]
+    fn held_queue_disposition_and_stale_confirmation_round_trip() {
+        let mut core = connected_core();
+        core.on_queue_view(
+            2000,
+            "sess_1",
+            &queue_view("sess_1", "choice", &["q_a", "q_b"]),
+        );
+        assert_eq!(
+            core.held_queue_item_ids("sess_1"),
+            vec!["q_a".to_owned(), "q_b".to_owned()]
+        );
+
+        // Sending with a disposition puts both `_meta.zcode` hints on the wire.
+        let draft = PromptDraft {
+            text: "send now".to_owned(),
+            images: vec![],
+        };
+        assert!(core.send_prompt_with_held_disposition(
+            2010,
+            draft,
+            HeldQueueDisposition::ClearQueueAndSend,
+            vec!["q_a".to_owned(), "q_b".to_owned()],
+        ));
+        let req = find_prompt(&mut core);
+        assert_eq!(
+            req.params().pointer("/_meta/zcode/heldQueueDisposition"),
+            Some(&json!("clearQueueAndSend"))
+        );
+        assert_eq!(
+            req.params()
+                .pointer("/_meta/zcode/expectedHeldQueueItemIds"),
+            Some(&json!(["q_a", "q_b"]))
+        );
+
+        // A stale confirmation maps to PromptFailure::HeldStale.
+        assert_eq!(
+            core.on_prompt_failed(
+                Some(&req),
+                &err_with(
+                    "held queue moved",
+                    json!({ "reasonCode": "guard.heldQueueConfirmationStale" }),
+                ),
+            ),
+            Some(PromptFailure::HeldStale)
+        );
+        let recovered = core.take_first_pending("sess_1").expect("draft recovered");
+        assert_eq!(recovered.text, "send now");
     }
 
     #[test]
