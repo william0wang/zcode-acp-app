@@ -100,6 +100,30 @@ pub enum ChatRole {
     Assistant,
 }
 
+/// A finished turn's file-change counts (`_zcode_turn_summary`, V2), attached
+/// to the user message that started the turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnFileChanges {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub additions: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletions: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+}
+
+/// Handle addressing a turn's file-change detail and rewind queries
+/// (`_zcode/rewind/*`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnRef {
+    pub row_id: i64,
+    pub entity_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatMessage {
@@ -119,6 +143,13 @@ pub struct ChatMessage {
     /// connection-level `rewind_capable`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mid: Option<String>,
+    /// File-change summary for the turn this user message started (V2
+    /// `_zcode_turn_summary`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_changes: Option<TurnFileChanges>,
+    /// Handle for `_zcode/rewind/file_changes|preview|apply` on this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_ref: Option<TurnRef>,
 }
 
 /// Last completed turn's speed readout (title bar): output tokens, wall

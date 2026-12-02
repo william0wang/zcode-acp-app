@@ -410,6 +410,12 @@ pub struct Workbench {
     /// The rename sheet's single-line draft.
     rename_input: Entity<InputState>,
     _rename_sub: Subscription,
+    /// Open change-detail modal's turn handle (for resetting per-file folds
+    /// when a different turn is opened), one-shot auto-expand guard, plus the
+    /// expanded file paths.
+    change_detail_turn: Option<protocol::chat::TurnRef>,
+    change_detail_auto_expanded: bool,
+    expanded_change_files: std::collections::HashSet<String>,
     /// The composer's "/" completion menu (batch K, ChatView.tsx `Composer`):
     /// view-local highlight + Escape memory. The token and matches derive
     /// from the LIVE composer text at paint time; these fields only carry
@@ -597,6 +603,10 @@ struct RowModel {
     /// Replay-only rewind handle (bridge spec §4.3); None on live echoes and
     /// local optimistic bubbles — presence is the addressable gate.
     mid: Option<String>,
+    /// V2 `_zcode_turn_summary` file-change counts on a user bubble.
+    file_changes: Option<protocol::chat::TurnFileChanges>,
+    /// V2 `_zcode/rewind/*` target handle for this turn's file changes.
+    turn_ref: Option<protocol::chat::TurnRef>,
 }
 
 /// Per-render message-action context (requirements 0.1): the rewind gates
@@ -605,6 +615,7 @@ struct RowModel {
 /// action the bridge would refuse.
 #[derive(Clone, Default)]
 struct RowActions {
+    session_id: Option<String>,
     rewind_capable: bool,
     last_user_id: Option<String>,
     last_user_mid: Option<String>,
@@ -1863,6 +1874,9 @@ impl Workbench {
             rename_prefill: None,
             rename_input,
             _rename_sub: rename_sub,
+            change_detail_turn: None,
+            change_detail_auto_expanded: false,
+            expanded_change_files: std::collections::HashSet::new(),
             slash_highlight: 0,
             slash_token: None,
             slash_dismissed: None,
@@ -2461,6 +2475,16 @@ impl Workbench {
             // View-local — closing it is purely ours.
         } else if self.rename_target.take().is_some() {
             // The rename sheet is view-local — closing it is purely ours.
+        } else if self
+            .snap
+            .active
+            .as_ref()
+            .and_then(|t| t.change_detail.as_ref())
+            .is_some()
+        {
+            // The change-detail modal (V2 `_zcode/rewind/*`): Esc dismisses
+            // unless a restore is currently applying.
+            self.runtime.send(UiCommand::CloseChangeDetail);
         } else if self.snap.new_session.is_some() {
             self.runtime.send(UiCommand::NewSessionToggle);
         } else if self.snap.history.open {
@@ -3019,6 +3043,29 @@ impl Workbench {
             .as_mut()
             .map(|t| std::mem::take(&mut t.messages))
             .unwrap_or_default();
+        // Reset expanded file rows when the change-detail modal opens on a
+        // different turn or closes; auto-expand a single-file turn once ready.
+        let open_turn = self
+            .tab
+            .as_ref()
+            .and_then(|t| t.change_detail.as_ref())
+            .map(|d| d.turn_ref.clone());
+        if self.change_detail_turn != open_turn {
+            self.change_detail_turn = open_turn;
+            self.change_detail_auto_expanded = false;
+            self.expanded_change_files.clear();
+        }
+        if !self.change_detail_auto_expanded {
+            if let Some(detail) = self.tab.as_ref().and_then(|t| t.change_detail.as_ref()) {
+                if detail.status == crate::runtime::ChangeDetailStatus::Ready {
+                    self.change_detail_auto_expanded = true;
+                    if detail.files.len() == 1 {
+                        self.expanded_change_files
+                            .insert(detail.files[0].path.clone());
+                    }
+                }
+            }
+        }
         let session_id = self.tab.as_ref().and_then(|t| t.session_id.clone());
         let session_changed = self.rows_session != session_id;
         if session_changed {
@@ -3095,6 +3142,18 @@ impl Workbench {
         let mut changed_rows: Vec<usize> = Vec::new();
         for (index, (row, msg)) in self.rows.iter_mut().zip(messages.iter()).enumerate() {
             let mut changed = false;
+            if row.mid != msg.mid {
+                row.mid = msg.mid.clone();
+                changed = true;
+            }
+            if row.file_changes != msg.file_changes {
+                row.file_changes = msg.file_changes.clone();
+                changed = true;
+            }
+            if row.turn_ref != msg.turn_ref {
+                row.turn_ref = msg.turn_ref.clone();
+                changed = true;
+            }
             for (view, part) in row.parts.iter_mut().zip(msg.parts.iter()) {
                 changed |= sync_part_view(view, part, cx);
             }
@@ -6606,6 +6665,7 @@ impl Workbench {
         // the rewind gates. The loop leaves the LAST user/assistant row in
         // each slot — the wire's latest-only contract.
         let mut actions = RowActions {
+            session_id: self.tab.as_ref().and_then(|t| t.session_id.clone()),
             rewind_capable: self.tab.as_ref().is_some_and(|t| t.rewind_capable),
             editing: self.edit_row.as_ref().map(|(id, _, _)| id.clone()),
             ..RowActions::default()
@@ -6650,6 +6710,7 @@ impl Workbench {
                                 running,
                                 copied.as_deref(),
                                 &actions,
+                                &runtime,
                                 &weak_rows,
                                 chat_font,
                                 &thought_full,
@@ -7292,6 +7353,8 @@ fn new_row(msg: &ChatMessage, cx: &mut Context<Workbench>) -> RowModel {
         collapsed: msg.collapsed.unwrap_or(false),
         parts,
         mid: msg.mid.clone(),
+        file_changes: msg.file_changes.clone(),
+        turn_ref: msg.turn_ref.clone(),
     }
 }
 
@@ -7748,6 +7811,7 @@ fn render_row(
     running: bool,
     copied: Option<&str>,
     actions: &RowActions,
+    runtime: &ProtocolRuntime,
     wb: &WeakEntity<Workbench>,
     chat_font: (f32, f32),
     thought_full: &std::collections::HashSet<(String, usize)>,
@@ -7758,7 +7822,7 @@ fn render_row(
     let theme = cx.theme();
     match row.role {
         ChatRole::User => {
-            render_user_row(row, copied, actions, wb, chat_font, theme).into_any_element()
+            render_user_row(row, copied, actions, runtime, wb, chat_font, theme).into_any_element()
         }
         ChatRole::Assistant => render_assistant_row(
             row,
@@ -7872,6 +7936,7 @@ fn render_user_row(
     row: &RowModel,
     copied: Option<&str>,
     actions: &RowActions,
+    runtime: &ProtocolRuntime,
     wb: &WeakEntity<Workbench>,
     chat_font: (f32, f32),
     theme: &component::Theme,
@@ -8023,6 +8088,22 @@ fn render_user_row(
             if let Some(mid) = row.mid.as_deref() {
                 side = side.child(edit_button(row, mid, text.clone(), wb));
             }
+        }
+    }
+    if let (Some(session_id), Some(fc), Some(turn_ref)) = (
+        actions.session_id.as_ref(),
+        row.file_changes.as_ref(),
+        row.turn_ref.as_ref(),
+    ) {
+        if crate::change_detail_dialog::has_visible_turn_changes(fc) {
+            side = side.child(crate::change_detail_dialog::render_turn_changes_chip(
+                &row.id,
+                session_id.clone(),
+                fc,
+                turn_ref.clone(),
+                runtime,
+                theme,
+            ));
         }
     }
     div()
@@ -9074,6 +9155,21 @@ impl Render for Workbench {
             .when(self.snap.history.open, |this| {
                 this.child(self.render_history_dialog(cx))
             })
+            // The per-turn file-change detail and rewind dialog (V2
+            // `_zcode/rewind/*`): rides above the history dialog, below the
+            // file viewer and lightbox.
+            .when_some(
+                self.snap.active.as_ref().and_then(|t| t.change_detail.clone()),
+                |this, detail| {
+                    this.child(crate::change_detail_dialog::render_change_detail_dialog(
+                        &detail,
+                        &self.expanded_change_files,
+                        &runtime,
+                        &cx.entity().downgrade(),
+                        cx.theme(),
+                    ))
+                },
+            )
             // The file viewer (F3) is the topmost layer — the TS FileViewer
             // full-screen reader; later siblings paint above, so this goes
             // last.
@@ -9119,6 +9215,13 @@ impl Render for Workbench {
 }
 
 impl Workbench {
+    pub(crate) fn toggle_change_file(&mut self, path: String, cx: &mut Context<Self>) {
+        if !self.expanded_change_files.remove(&path) {
+            self.expanded_change_files.insert(path);
+        }
+        cx.notify();
+    }
+
     /// The overlay drawer: slides out from the LEFT, flush against the rail
     /// (its toggle stays clickable), floating over whatever surface is
     /// current WITHOUT reflowing or replacing it — the rail buttons sit
@@ -10085,6 +10188,8 @@ mod display_unit_tests {
                 text: text.to_string(),
             }],
             mid: None,
+            file_changes: None,
+            turn_ref: None,
         }
     }
 
@@ -11156,6 +11261,7 @@ mod ui_tests {
                     reason: reason.to_string(),
                     text: None,
                 }),
+                change_detail: None,
             });
             snap
         };
@@ -11817,6 +11923,8 @@ mod ui_tests {
                     created_at: 1,
                     collapsed: None,
                     mid: None,
+                    file_changes: None,
+                    turn_ref: None,
                 },
                 protocol::chat::ChatMessage {
                     id: "m_agent".to_string(),
@@ -11827,6 +11935,8 @@ mod ui_tests {
                     created_at: 2,
                     collapsed: None,
                     mid: None,
+                    file_changes: None,
+                    turn_ref: None,
                 },
             ],
             pending: Vec::new(),
@@ -11847,6 +11957,7 @@ mod ui_tests {
             approval_queue: 0,
             available_commands: Vec::new(),
             notice: None,
+            change_detail: None,
         };
         active.session_id = Some("sess_1".to_string());
         snap.active = Some(active);
@@ -12500,6 +12611,7 @@ mod ui_tests {
             approval_queue: 0,
             available_commands: Vec::new(),
             notice: None,
+            change_detail: None,
         }
     }
 
@@ -12631,6 +12743,8 @@ mod ui_tests {
             created_at: 0,
             collapsed: None,
             mid: None,
+            file_changes: None,
+            turn_ref: None,
         };
 
         let _windows = super::window_test_lock();
@@ -12782,5 +12896,119 @@ mod ui_tests {
             vec!["stop terminal:call_b", "dismiss tool_call:call_wf"],
             "each control names its own item"
         );
+    }
+
+    #[gpui_kit::test]
+    fn turn_changes_chip_opens_and_renders_change_detail_dialog(cx: &mut TestAppContext) {
+        use crate::runtime::{ChangeDetailStatus, ChangeDetailView, RewindPreviewState};
+        use protocol::chat::{ChatMessage, ChatPart, TurnFileChanges, TurnRef};
+        use protocol::rewind::{
+            ChangeFile, ChangePatchHunk, ChangeSummary, RewindPreview, RewindSafeAction,
+            RewindSafeFile, RewindUnsafeFile,
+        };
+
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let turn_ref = TurnRef {
+            row_id: 5,
+            entity_id: "m_user".to_string(),
+        };
+        let mut snap = connected_snapshot();
+        let mut view = active_view(TabPhase::Connected);
+        view.messages = vec![ChatMessage {
+            id: "m_user".to_string(),
+            role: ChatRole::User,
+            parts: vec![ChatPart::Text {
+                text: "refactor it".to_string(),
+            }],
+            created_at: 1,
+            collapsed: None,
+            mid: Some("m_user".to_string()),
+            file_changes: Some(TurnFileChanges {
+                files: Some(2),
+                additions: Some(11),
+                deletions: Some(3),
+                state: None,
+            }),
+            turn_ref: Some(turn_ref.clone()),
+        }];
+        snap.active = Some(view);
+
+        let (handle, wb, rt) = cx.update(|cx| open(cx, snap.clone(), 960.));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert!(
+                window.find("turn-changes-m_user").visible(),
+                "file-changes chip renders under the user bubble"
+            );
+            window.click("turn-changes-m_user", cx);
+            window.draw(cx).clear(cx);
+            assert!(rt.recorded_commands().iter().any(|cmd| matches!(
+                cmd,
+                UiCommand::OpenChangeDetail { session_id, turn_ref: tr }
+                    if session_id == "sess_1" && tr == &turn_ref
+            )));
+
+            // Push a Ready + Previewed change detail dialog and verify controls.
+            let mut next = snap.clone();
+            next.active.as_mut().unwrap().change_detail = Some(ChangeDetailView {
+                session_id: "sess_1".to_string(),
+                turn_ref: turn_ref.clone(),
+                status: ChangeDetailStatus::Ready,
+                summary: Some(ChangeSummary {
+                    files: 2,
+                    additions: 11,
+                    deletions: 3,
+                    state: None,
+                }),
+                files: vec![ChangeFile {
+                    path: "src/lib.rs".to_string(),
+                    additions: 11,
+                    deletions: 3,
+                    write_count: 2,
+                    tool_names: vec!["Edit".to_string()],
+                    patches: vec![ChangePatchHunk {
+                        lines: vec!["-old".to_string(), "+new".to_string()],
+                    }],
+                }],
+                preview: RewindPreviewState::Ready(RewindPreview {
+                    can_apply: true,
+                    safe_files: vec![RewindSafeFile {
+                        path: "src/lib.rs".to_string(),
+                        action: RewindSafeAction::Restore,
+                        operation_count: 2,
+                    }],
+                    unsafe_files: vec![RewindUnsafeFile {
+                        path: "src/other.rs".to_string(),
+                        reason: "external_modified".to_string(),
+                        operation_count: 1,
+                        message: None,
+                    }],
+                    ignored_files: Vec::new(),
+                }),
+                applying: false,
+            });
+            wb.update(cx, |wb, cx| {
+                wb.tab = next.active.clone();
+                wb.snap = next;
+                wb.apply_snapshot_inner(cx);
+            });
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert!(window.find("change-detail-dialog").visible());
+            assert!(window.find("change-file-toggle-0").visible());
+            assert!(window.find("change-detail-preview").visible());
+            window.click("change-detail-apply-btn", cx);
+            window.draw(cx).clear(cx);
+            assert!(rt
+                .recorded_commands()
+                .iter()
+                .any(|cmd| matches!(cmd, UiCommand::ApplyFileRewind)));
+        })
+        .unwrap();
     }
 }

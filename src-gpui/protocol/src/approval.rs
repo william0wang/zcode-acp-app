@@ -872,6 +872,8 @@ mod tests {
             created_at: 1,
             collapsed: None,
             mid: None,
+            file_changes: None,
+            turn_ref: None,
         }
     }
 

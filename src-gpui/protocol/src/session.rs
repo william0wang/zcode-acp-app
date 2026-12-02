@@ -260,6 +260,11 @@ pub enum WireRequest {
     QueueGet {
         session_id: String,
     },
+    /// `_zcode/turn_summaries` — reads back the row window's finished-turn
+    /// file-change summaries after an attach settles.
+    TurnSummaries {
+        session_id: String,
+    },
     /// One `_zcode/queue/*` command (`sendNow`, `delete`, …) carrying
     /// `sessionId` plus `params`; the answer's `{view}` replaces the stored
     /// one.
@@ -1931,6 +1936,50 @@ impl SessionCore {
         }
     }
 
+    /// Reads back the session's finished-turn file-change summaries
+    /// (`_zcode/turn_summaries`): live `_zcode_turn_summary` updates reach only
+    /// holders of the moment, so a re-entering client catches up here.
+    pub fn refresh_turn_summaries(&mut self, session_id: &str) {
+        if self.conn_open && self.active_session_id.as_deref() == Some(session_id) {
+            self.outbox.push(WireRequest::TurnSummaries {
+                session_id: session_id.to_owned(),
+            });
+        }
+    }
+
+    /// Applies a `_zcode/turn_summaries` response onto the active session's
+    /// messages and updates its cached snapshot when anything changed.
+    pub fn on_turn_summaries_result(
+        &mut self,
+        now_ms: u64,
+        session_id: &str,
+        result: &Value,
+    ) -> bool {
+        if self.active_session_id.as_deref() != Some(session_id) {
+            return false;
+        }
+        let Some(summaries) = result.get("summaries").and_then(Value::as_array) else {
+            return false;
+        };
+        let mut changed = false;
+        for summary in summaries {
+            let Some(obj) = summary.as_object() else {
+                continue;
+            };
+            let update = SessionUpdate::with_rest("_zcode_turn_summary", obj.clone());
+            if matches!(
+                apply_one(&mut self.messages, &update, None, &mut self.factory, now_ms),
+                ApplyPatch::Messages
+            ) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.cache_active_snapshot();
+        }
+        changed
+    }
+
     /// A queue view landed — the `_zcode/queue_changed` push or a `{view}`
     /// answer. Stored wholesale unless it says what the stored one already
     /// says (every upstream control patch re-sends the whole view while a
@@ -2326,6 +2375,7 @@ impl SessionCore {
                 updated.current_mode_id = self.current_mode_id.clone();
                 self.cache.write(req.session_id.as_str(), updated);
                 self.refresh_server_queue(req.session_id.as_str());
+                self.refresh_turn_summaries(req.session_id.as_str());
                 self.flush_pending(now_ms);
                 // AFTER the flush: the chip anchors at the final message
                 // count, batched replay chunks included.
@@ -2393,6 +2443,7 @@ impl SessionCore {
         // the replay streamed (flush_pending no-ops while a restored turn is
         // running — its idle snapshot does the flushing then).
         self.refresh_server_queue(req.session_id.as_str());
+        self.refresh_turn_summaries(req.session_id.as_str());
         self.flush_pending(now_ms);
         // AFTER the flush: the chip anchors at the final message count,
         // batched replay chunks included.
@@ -2826,8 +2877,12 @@ mod tests {
     /// outbox here so a test sees only what it drives.
     fn land(core: &mut SessionCore, now_ms: u64, req: &LoadRequest, result: Value) {
         core.on_load_result(now_ms, req, &result);
-        core.outbox
-            .retain(|w| !matches!(w, WireRequest::QueueGet { .. }));
+        core.outbox.retain(|w| {
+            !matches!(
+                w,
+                WireRequest::QueueGet { .. } | WireRequest::TurnSummaries { .. }
+            )
+        });
     }
 
     /// A running `state_update` (`running`, `requires_action` alike).
@@ -2947,12 +3002,19 @@ mod tests {
         }
     }
 
-    /// The `_zcode/queue/get` a settled attach queues; returns its session.
+    /// The `_zcode/queue/get` a settled attach (or a queue-failure recovery)
+    /// queues; returns its session. Settled attaches also queue
+    /// `_zcode/turn_summaries` right after it.
     fn expect_queue_get(core: &mut SessionCore) -> String {
         let wire = core.take_wire();
         match wire.as_slice() {
             [WireRequest::QueueGet { session_id }] => session_id.clone(),
-            other => panic!("expected QueueGet, got {other:?}"),
+            [WireRequest::QueueGet { session_id }, WireRequest::TurnSummaries { session_id: ts }]
+                if session_id == ts =>
+            {
+                session_id.clone()
+            }
+            other => panic!("expected QueueGet (+ optional TurnSummaries), got {other:?}"),
         }
     }
 
@@ -6122,5 +6184,114 @@ mod tests {
             core.take_wire().is_empty(),
             "a failed rewind triggers no reload"
         );
+    }
+
+    #[test]
+    fn settled_attach_requests_and_folds_turn_summaries() {
+        let mut core = SessionCore::new();
+        core.conn_open = true;
+        core.load_session("sess_1");
+        let req = expect_load(&mut core);
+        core.on_update(
+            101,
+            "sess_1",
+            SessionUpdate::with_rest(
+                "user_message",
+                serde_json::Map::from_iter([
+                    ("messageId".to_owned(), json!("u_1")),
+                    (
+                        "content".to_owned(),
+                        json!([{ "type": "text", "text": "fix it" }]),
+                    ),
+                ]),
+            ),
+            None,
+        );
+        core.on_update(
+            102,
+            "sess_1",
+            SessionUpdate::with_rest(
+                "agent_message",
+                serde_json::Map::from_iter([
+                    ("messageId".to_owned(), json!("a_1")),
+                    (
+                        "content".to_owned(),
+                        json!([{ "type": "text", "text": "done" }]),
+                    ),
+                ]),
+            ),
+            None,
+        );
+        core.on_load_result(
+            103,
+            &req,
+            &resume_result(json!({ "hasMore": false, "totalMessages": 2, "lastMessageId": "a_1" })),
+        );
+        let wire = core.take_wire();
+        assert!(matches!(
+            wire.as_slice(),
+            [
+                WireRequest::QueueGet { session_id: q },
+                WireRequest::TurnSummaries { session_id: t }
+            ] if q == "sess_1" && t == "sess_1"
+        ));
+
+        // Stale session answer is ignored.
+        assert!(!core.on_turn_summaries_result(
+            104,
+            "sess_other",
+            &json!({
+                "summaries": [{
+                    "rowId": 1,
+                    "entityId": "u_1",
+                    "fileChanges": { "files": 1, "additions": 3, "deletions": 1 }
+                }]
+            }),
+        ));
+        assert!(core.messages[0].file_changes.is_none());
+
+        // Active session answer attaches onto the matching user message and
+        // updates the cached snapshot.
+        assert!(core.on_turn_summaries_result(
+            105,
+            "sess_1",
+            &json!({
+                "summaries": [{
+                    "rowId": 4,
+                    "entityId": "u_1",
+                    "fileChanges": { "files": 2, "additions": 9, "deletions": 2 }
+                }]
+            }),
+        ));
+        assert_eq!(
+            core.messages[0].file_changes.as_ref().and_then(|f| f.files),
+            Some(2)
+        );
+        assert_eq!(
+            core.messages[0].turn_ref,
+            Some(crate::chat::TurnRef {
+                row_id: 4,
+                entity_id: "u_1".to_owned(),
+            })
+        );
+
+        // Re-entering on a cache hit still issues TurnSummaries to catch up on
+        // reverts or turns that settled while away.
+        core.load_session("sess_1");
+        let req2 = expect_load(&mut core);
+        assert_eq!(req2.limit, 0);
+        core.on_load_result(
+            201,
+            &req2,
+            &resume_result(json!({ "totalMessages": 2, "lastMessageId": "a_1" })),
+        );
+        let wire2 = core.take_wire();
+        assert!(matches!(
+            wire2.as_slice(),
+            [
+                WireRequest::QueueGet { session_id: q },
+                WireRequest::TurnSummaries { session_id: t }
+            ] if q == "sess_1" && t == "sess_1"
+        ));
     }
 }

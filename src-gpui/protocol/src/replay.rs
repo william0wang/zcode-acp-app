@@ -22,7 +22,10 @@ use serde_json::Value;
 use crate::acp::{
     content_diff_blocks, content_text, ConfigOption, ContextUsage, SessionUpdate, SlashCommand,
 };
-use crate::chat::{ChatMessage, ChatPart, ChatRole, CompactionPart, ToolCallPart, TurnStats};
+use crate::chat::{
+    ChatMessage, ChatPart, ChatRole, CompactionPart, ToolCallPart, TurnFileChanges, TurnRef,
+    TurnStats,
+};
 
 /// Server-side tail replay (REMOTE-CLIENTS.md "Tail replay and history
 /// pagination"): attach ships only the last [`REPLAY_TAIL_LIMIT`] messages;
@@ -276,6 +279,8 @@ impl MessageFactory {
             created_at: now_ms,
             collapsed: None,
             mid: None,
+            file_changes: None,
+            turn_ref: None,
         }
     }
 }
@@ -373,6 +378,8 @@ pub fn append_chunk_message(
             created_at: now_ms,
             collapsed: None,
             mid: None,
+            file_changes: None,
+            turn_ref: None,
         });
         return;
     }
@@ -654,6 +661,8 @@ pub fn apply_one(
                         created_at: now_ms,
                         collapsed: None,
                         mid: zcode_mid(u, meta),
+                        file_changes: None,
+                        turn_ref: None,
                     });
                 }
                 return ApplyPatch::Messages;
@@ -852,6 +861,70 @@ pub fn apply_one(
             Some(list) => ApplyPatch::AvailableCommands(parse_slash_commands(Some(list))),
         };
     }
+    if kind == "_zcode_turn_summary" {
+        // The turn header's file-change summary, on the user message that
+        // started the turn; `rowId` + `entityId` address the detail and rewind
+        // queries. The entity is the message's backend id — replayed messages
+        // carry it as `mid` too, so both spellings match.
+        let Some(entity_id) = rest
+            .get("entityId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return ApplyPatch::Nothing;
+        };
+        let turn_ref = rest
+            .get("rowId")
+            .and_then(Value::as_i64)
+            .map(|row_id| TurnRef {
+                row_id,
+                entity_id: entity_id.to_owned(),
+            });
+        let file_changes = rest
+            .get("fileChanges")
+            .and_then(Value::as_object)
+            .map(|fc| {
+                let num = |k: &str| {
+                    fc.get(k).and_then(|v| {
+                        v.as_u64().or_else(|| {
+                            v.as_f64()
+                                .filter(|f| f.is_finite() && *f >= 0.0)
+                                .map(|f| f as u64)
+                        })
+                    })
+                };
+                TurnFileChanges {
+                    files: num("files"),
+                    additions: num("additions"),
+                    deletions: num("deletions"),
+                    state: fc
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                }
+            });
+        let mut changed = false;
+        for m in msgs.iter_mut() {
+            if m.id != entity_id && m.mid.as_deref() != Some(entity_id) {
+                continue;
+            }
+            let next_ref = turn_ref.as_ref().or(m.turn_ref.as_ref()).cloned();
+            if m.file_changes == file_changes && m.turn_ref == next_ref {
+                continue;
+            }
+            m.file_changes = file_changes.clone();
+            if turn_ref.is_some() {
+                m.turn_ref = turn_ref.clone();
+            }
+            changed = true;
+        }
+        return if changed {
+            ApplyPatch::Messages
+        } else {
+            ApplyPatch::Nothing
+        };
+    }
     if kind == "compaction_update" {
         // A compaction's lifecycle row: created when it starts, patched in
         // place when it ends. A completion that arrives without a start (the
@@ -1048,6 +1121,8 @@ mod tests {
             created_at: 0,
             collapsed: None,
             mid: None,
+            file_changes: None,
+            turn_ref: None,
         };
         assert_eq!(snapshot_tail_id(&[thought]).as_deref(), Some("thought_m9"));
     }
@@ -2041,5 +2116,88 @@ mod tests {
         let part = find_tool_call_part(&msgs, "tc_name").expect("card");
         assert_eq!(part.tool_name, "Grep");
         assert_eq!(part.raw_name.as_deref(), Some("Grep"));
+    }
+
+    #[test]
+    fn turn_summary_attaches_file_changes_by_id_or_mid_idempotently() {
+        let mut msgs = Vec::new();
+        let mut ids = factory();
+        // One message addressed by id, one addressed by mid.
+        let mut u1 = ids.new_message(ChatRole::User, 1);
+        u1.id = "u_entity_1".to_owned();
+        msgs.push(u1);
+        let mut u2 = ids.new_message(ChatRole::User, 2);
+        u2.mid = Some("u_entity_2".to_owned());
+        msgs.push(u2);
+
+        let summary_update = |row_id: i64, entity_id: &str, files: u64, state: Option<&str>| {
+            let mut fc = json!({ "files": files, "additions": 12, "deletions": 4 });
+            if let Some(s) = state {
+                fc["state"] = json!(s);
+            }
+            SessionUpdate::with_rest(
+                "_zcode_turn_summary",
+                serde_json::Map::from_iter([
+                    ("rowId".to_owned(), json!(row_id)),
+                    ("entityId".to_owned(), json!(entity_id)),
+                    ("fileChanges".to_owned(), fc),
+                ]),
+            )
+        };
+
+        let s1 = summary_update(7, "u_entity_1", 2, None);
+        assert_eq!(
+            apply_one(&mut msgs, &s1, None, &mut ids, 3),
+            ApplyPatch::Messages
+        );
+        assert_eq!(
+            msgs[0].file_changes,
+            Some(TurnFileChanges {
+                files: Some(2),
+                additions: Some(12),
+                deletions: Some(4),
+                state: None,
+            })
+        );
+        assert_eq!(
+            msgs[0].turn_ref,
+            Some(TurnRef {
+                row_id: 7,
+                entity_id: "u_entity_1".to_owned(),
+            })
+        );
+        // Re-applying an identical summary is a no-op.
+        assert_eq!(
+            apply_one(&mut msgs, &s1, None, &mut ids, 4),
+            ApplyPatch::Nothing
+        );
+
+        // Matches by `mid` as well, and updates state when reverted.
+        let s2 = summary_update(9, "u_entity_2", 1, Some("reverted"));
+        assert_eq!(
+            apply_one(&mut msgs, &s2, None, &mut ids, 5),
+            ApplyPatch::Messages
+        );
+        assert_eq!(
+            msgs[1]
+                .file_changes
+                .as_ref()
+                .and_then(|f| f.state.as_deref()),
+            Some("reverted")
+        );
+        assert_eq!(
+            msgs[1].turn_ref,
+            Some(TurnRef {
+                row_id: 9,
+                entity_id: "u_entity_2".to_owned(),
+            })
+        );
+
+        // Missing entityId is ignored.
+        let bad = SessionUpdate::new("_zcode_turn_summary");
+        assert_eq!(
+            apply_one(&mut msgs, &bad, None, &mut ids, 6),
+            ApplyPatch::Nothing
+        );
     }
 }

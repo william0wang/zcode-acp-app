@@ -84,6 +84,7 @@ pub mod profiles;
 pub mod quota;
 pub mod reconnect;
 pub mod replay;
+pub mod rewind;
 pub mod session;
 pub mod settings;
 pub mod settings_client;

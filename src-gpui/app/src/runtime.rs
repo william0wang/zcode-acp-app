@@ -85,6 +85,10 @@ use protocol::hub::{
 };
 use protocol::hub_client::{HubApiError, HubClient};
 use protocol::replay::NoticeInfo;
+use protocol::rewind::{
+    parse_change_detail, parse_rewind_apply_ack, parse_rewind_preview, ChangeFile, ChangeSummary,
+    RewindPreview,
+};
 use protocol::session::{
     ForceSendOutcome, ForceSendRefusal, LoadEarlierRequest, LoadIntent, PromptFailure,
     PromptRequest, QueueFailure, RewindKind, SendOutcome, SessionCore, WireRequest,
@@ -299,6 +303,18 @@ pub enum UiCommand {
     /// Rewind (bridge spec §4.2): regenerate. `message_id` omitted = the
     /// bridge resolves the latest retryable turn.
     RetryTurn { message_id: Option<String> },
+    /// Open the per-turn file-change detail dialog (`_zcode/rewind/file_changes`).
+    OpenChangeDetail {
+        session_id: String,
+        turn_ref: protocol::chat::TurnRef,
+    },
+    /// Close the change-detail dialog (ignored while a restore is applying).
+    CloseChangeDetail,
+    /// Preview restoring the files of the open change-detail turn
+    /// (`_zcode/rewind/preview`).
+    PreviewFileRewind,
+    /// Apply the previewed file restore (`_zcode/rewind/apply`).
+    ApplyFileRewind,
     /// Pin/unpin a session row (req 0.4): local display order, persisted.
     ToggleSessionPin { session_id: String },
     /// Reopen the last closed tab (req 2.5 — ⌘⇧T / the File menu).
@@ -1194,6 +1210,38 @@ pub struct TabView {
     /// The tab's standing notice (a rejected prompt's reason) while its
     /// session is the active one — see [`TabNotice`].
     pub notice: Option<TabNotice>,
+    /// The open per-turn file-change detail & file-rewind dialog (V2
+    /// `_zcode/rewind/*`) for the active session, if any.
+    pub change_detail: Option<ChangeDetailView>,
+}
+
+/// Lifecycle state of `_zcode/rewind/file_changes` inside [`ChangeDetailView`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangeDetailStatus {
+    Loading,
+    Ready,
+    Error(String),
+}
+
+/// Lifecycle state of `_zcode/rewind/preview` inside [`ChangeDetailView`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RewindPreviewState {
+    Idle,
+    Loading,
+    Ready(RewindPreview),
+    Failed(String),
+}
+
+/// Snapshot of the open per-turn file-change detail and restore flow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeDetailView {
+    pub session_id: String,
+    pub turn_ref: protocol::chat::TurnRef,
+    pub status: ChangeDetailStatus,
+    pub summary: Option<ChangeSummary>,
+    pub files: Vec<ChangeFile>,
+    pub preview: RewindPreviewState,
+    pub applying: bool,
 }
 
 /// One project row of the history chooser (`GET /api/projects`).
@@ -1841,6 +1889,37 @@ enum LoopEvent {
         kind: RewindKind,
         result: Result<Value, String>,
     },
+    /// `_zcode/turn_summaries` settled on a tab: attaches finished-turn file
+    /// change summaries onto the active transcript.
+    TurnSummariesResult {
+        tab: u64,
+        session_id: String,
+        result: Result<Value, String>,
+    },
+    /// `_zcode/rewind/file_changes` settled on a tab.
+    ChangeDetailResult {
+        tab: u64,
+        seq: u64,
+        session_id: String,
+        turn_ref: protocol::chat::TurnRef,
+        result: Result<Value, String>,
+    },
+    /// `_zcode/rewind/preview` settled on a tab.
+    RewindPreviewResult {
+        tab: u64,
+        seq: u64,
+        session_id: String,
+        turn_ref: protocol::chat::TurnRef,
+        result: Result<Value, String>,
+    },
+    /// `_zcode/rewind/apply` settled on a tab.
+    RewindApplyResult {
+        tab: u64,
+        seq: u64,
+        session_id: String,
+        turn_ref: protocol::chat::TurnRef,
+        result: Result<Value, String>,
+    },
     /// `session/set_config_option` settled on a tab.
     SetConfigResult {
         tab: u64,
@@ -2197,6 +2276,10 @@ fn loop_event_tab(ev: &LoopEvent) -> Option<u64> {
         | LoopEvent::BackgroundCancelResult { tab, .. }
         | LoopEvent::PromptResult { tab, .. }
         | LoopEvent::RewindResult { tab, .. }
+        | LoopEvent::TurnSummariesResult { tab, .. }
+        | LoopEvent::ChangeDetailResult { tab, .. }
+        | LoopEvent::RewindPreviewResult { tab, .. }
+        | LoopEvent::RewindApplyResult { tab, .. }
         | LoopEvent::SetConfigResult { tab, .. }
         | LoopEvent::ServerRequest { tab, .. }
         | LoopEvent::CancelRequest { tab, .. }
@@ -2377,9 +2460,22 @@ struct Tab {
     /// The tab's standing notice — a rejected prompt's reason. Unlike the
     /// driver-level toast it never expires (see [`TabNotice`]).
     notice: Option<TabNotice>,
+    /// The open per-turn file-change detail / rewind modal for this tab.
+    change_detail: Option<ChangeDetailView>,
+    /// Generation counter bumped on every open/close/disconnect so stale
+    /// in-flight `_zcode/rewind/*` answers for the same turn cannot clobber a
+    /// newer open or retry.
+    change_detail_seq: u64,
 }
 
 impl Tab {
+    /// The open change-detail view, if it belongs to the tab's active session.
+    fn active_change_detail(&self) -> Option<&ChangeDetailView> {
+        self.change_detail
+            .as_ref()
+            .filter(|d| Some(d.session_id.as_str()) == self.core.active_session_id.as_deref())
+    }
+
     /// The notice the chat column paints, if any: only while the rejected
     /// prompt's session is the tab's active one.
     fn standing_notice(&self) -> Option<&TabNotice> {
@@ -3366,6 +3462,8 @@ impl Driver {
             load_retry: None,
             load_retries: 0,
             notice: None,
+            change_detail: None,
+            change_detail_seq: 0,
         });
         self.active_tab = Some(id);
         traceln!("[driver] tab {id} opened (instance {})", self.tabs.last().unwrap().instance_id);
@@ -7394,6 +7492,20 @@ impl Driver {
                         });
                     });
                 }
+                WireRequest::TurnSummaries { session_id } => {
+                    let conn = conn.clone();
+                    tokio::spawn(async move {
+                        let res = conn
+                            .request("_zcode/turn_summaries", json!({ "sessionId": session_id }))
+                            .await
+                            .map_err(|e| e.0);
+                        let _ = tx.send(LoopEvent::TurnSummariesResult {
+                            tab: tab_id,
+                            session_id,
+                            result: res,
+                        });
+                    });
+                }
                 WireRequest::QueueCommand {
                     session_id,
                     method,
@@ -7503,6 +7615,10 @@ impl Driver {
         // retry here would double it (the retry budget itself persists —
         // it resets on the next successful connect).
         t.load_retry = None;
+        // Drop any open change-detail modal: its in-flight RPC died with the
+        // socket, and keeping `applying: true` would trap the user.
+        t.change_detail = None;
+        t.change_detail_seq = t.change_detail_seq.wrapping_add(1);
     }
 
     fn handle_loop_event(&mut self, ev: LoopEvent, now: u64) {
@@ -7873,6 +7989,115 @@ impl Driver {
                             t.core.on_rewind_failed(&e);
                         }
                     }
+                }
+            }
+            LoopEvent::TurnSummariesResult {
+                tab,
+                session_id,
+                result,
+            } => {
+                if let (Ok(value), Some(t)) = (&result, self.tab_mut(tab)) {
+                    t.core.on_turn_summaries_result(now, &session_id, value);
+                }
+            }
+            LoopEvent::ChangeDetailResult {
+                tab,
+                seq,
+                session_id,
+                turn_ref,
+                result,
+            } => {
+                if let Some(t) = self.tab_mut(tab) {
+                    if t.change_detail_seq == seq {
+                        if let Some(detail) = t.change_detail.as_mut() {
+                            if detail.session_id == session_id && detail.turn_ref == turn_ref {
+                                match result {
+                                    Ok(value) => {
+                                        let parsed = parse_change_detail(&value);
+                                        detail.status = ChangeDetailStatus::Ready;
+                                        detail.summary = Some(parsed.summary);
+                                        detail.files = parsed.files;
+                                    }
+                                    Err(err) => {
+                                        detail.status = ChangeDetailStatus::Error(err);
+                                        detail.summary = None;
+                                        detail.files.clear();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            LoopEvent::RewindPreviewResult {
+                tab,
+                seq,
+                session_id,
+                turn_ref,
+                result,
+            } => {
+                if let Some(t) = self.tab_mut(tab) {
+                    if t.change_detail_seq == seq {
+                        if let Some(detail) = t.change_detail.as_mut() {
+                            if detail.session_id == session_id && detail.turn_ref == turn_ref {
+                                detail.preview = match result {
+                                    Ok(value) => match parse_rewind_preview(&value) {
+                                        Some(preview) => RewindPreviewState::Ready(preview),
+                                        None => RewindPreviewState::Failed(
+                                            t!("changes.previewFailed").into_owned(),
+                                        ),
+                                    },
+                                    Err(err) => RewindPreviewState::Failed(err),
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            LoopEvent::RewindApplyResult {
+                tab,
+                seq,
+                session_id,
+                turn_ref,
+                result,
+            } => {
+                let outcome = match result {
+                    Ok(value) => parse_rewind_apply_ack(&value),
+                    Err(err) => Err(err),
+                };
+                let mut toast: Option<(String, protocol::toast::ToastLevel)> = None;
+                if let Some(t) = self.tab_mut(tab) {
+                    let matches = t.change_detail_seq == seq
+                        && t.change_detail
+                            .as_ref()
+                            .is_some_and(|d| d.session_id == session_id && d.turn_ref == turn_ref);
+                    match outcome {
+                        Ok(()) => {
+                            if matches {
+                                t.change_detail = None;
+                                t.change_detail_seq = t.change_detail_seq.wrapping_add(1);
+                            }
+                            t.core.refresh_turn_summaries(&session_id);
+                            toast = Some((
+                                t!("notice.filesRestored").into_owned(),
+                                protocol::toast::ToastLevel::Info,
+                            ));
+                        }
+                        Err(err) => {
+                            if matches {
+                                if let Some(d) = t.change_detail.as_mut() {
+                                    d.applying = false;
+                                }
+                            }
+                            toast = Some((
+                                format!("restore files failed: {err}"),
+                                protocol::toast::ToastLevel::Error,
+                            ));
+                        }
+                    }
+                }
+                if let Some((msg, level)) = toast {
+                    self.toast.notify_level(now, &msg, level);
                 }
             }
             // A failed set surfaces nowhere but the log — the chips keep the
@@ -8959,6 +9184,131 @@ impl Driver {
             UiCommand::RetryTurn { message_id } => {
                 if let Some(t) = self.active_tab_mut() {
                     t.core.retry_turn(message_id.as_deref());
+                }
+            }
+            UiCommand::OpenChangeDetail {
+                session_id,
+                turn_ref,
+            } => {
+                let tx = self.loop_tx.clone();
+                if let Some(t) = self.active_tab_mut() {
+                    if !t.change_detail.as_ref().is_some_and(|d| d.applying) {
+                        if let Some(conn) = t.conn.clone() {
+                            let tab_id = t.id;
+                            t.change_detail_seq = t.change_detail_seq.wrapping_add(1);
+                            let seq = t.change_detail_seq;
+                            t.change_detail = Some(ChangeDetailView {
+                                session_id: session_id.clone(),
+                                turn_ref: turn_ref.clone(),
+                                status: ChangeDetailStatus::Loading,
+                                summary: None,
+                                files: Vec::new(),
+                                preview: RewindPreviewState::Idle,
+                                applying: false,
+                            });
+                            tokio::spawn(async move {
+                                let params = json!({
+                                    "sessionId": session_id,
+                                    "rowId": turn_ref.row_id,
+                                    "entityId": turn_ref.entity_id,
+                                });
+                                let res = conn
+                                    .request("_zcode/rewind/file_changes", params)
+                                    .await
+                                    .map_err(|e| e.0);
+                                let _ = tx.send(LoopEvent::ChangeDetailResult {
+                                    tab: tab_id,
+                                    seq,
+                                    session_id,
+                                    turn_ref,
+                                    result: res,
+                                });
+                            });
+                        }
+                    }
+                }
+            }
+            UiCommand::CloseChangeDetail => {
+                if let Some(t) = self.active_tab_mut() {
+                    if t.change_detail.as_ref().is_some_and(|d| !d.applying) {
+                        t.change_detail = None;
+                        t.change_detail_seq = t.change_detail_seq.wrapping_add(1);
+                    }
+                }
+            }
+            UiCommand::PreviewFileRewind => {
+                let tx = self.loop_tx.clone();
+                if let Some(t) = self.active_tab_mut() {
+                    if let Some(conn) = t.conn.clone() {
+                        let tab_id = t.id;
+                        let seq = t.change_detail_seq;
+                        if let Some(detail) = t.change_detail.as_mut() {
+                            if !detail.applying
+                                && !matches!(detail.preview, RewindPreviewState::Loading)
+                            {
+                                detail.preview = RewindPreviewState::Loading;
+                                let session_id = detail.session_id.clone();
+                                let turn_ref = detail.turn_ref.clone();
+                                tokio::spawn(async move {
+                                    let params = json!({
+                                        "sessionId": session_id,
+                                        "rowId": turn_ref.row_id,
+                                        "entityId": turn_ref.entity_id,
+                                    });
+                                    let res = conn
+                                        .request("_zcode/rewind/preview", params)
+                                        .await
+                                        .map_err(|e| e.0);
+                                    let _ = tx.send(LoopEvent::RewindPreviewResult {
+                                        tab: tab_id,
+                                        seq,
+                                        session_id,
+                                        turn_ref,
+                                        result: res,
+                                    });
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            UiCommand::ApplyFileRewind => {
+                let tx = self.loop_tx.clone();
+                if let Some(t) = self.active_tab_mut() {
+                    if let Some(conn) = t.conn.clone() {
+                        let tab_id = t.id;
+                        let seq = t.change_detail_seq;
+                        if let Some(detail) = t.change_detail.as_mut() {
+                            let can_apply = matches!(
+                                &detail.preview,
+                                RewindPreviewState::Ready(p)
+                                    if p.can_apply && !p.safe_files.is_empty()
+                            );
+                            if !detail.applying && can_apply {
+                                detail.applying = true;
+                                let session_id = detail.session_id.clone();
+                                let turn_ref = detail.turn_ref.clone();
+                                tokio::spawn(async move {
+                                    let params = json!({
+                                        "sessionId": session_id,
+                                        "rowId": turn_ref.row_id,
+                                        "entityId": turn_ref.entity_id,
+                                    });
+                                    let res = conn
+                                        .request("_zcode/rewind/apply", params)
+                                        .await
+                                        .map_err(|e| e.0);
+                                    let _ = tx.send(LoopEvent::RewindApplyResult {
+                                        tab: tab_id,
+                                        seq,
+                                        session_id,
+                                        turn_ref,
+                                        result: res,
+                                    });
+                                });
+                            }
+                        }
+                    }
                 }
             }
             UiCommand::ToggleSessionPin { session_id } => {
@@ -10401,6 +10751,7 @@ impl Driver {
             approval_queue: 0,
             available_commands: tab.core.available_commands.clone(),
             notice: tab.standing_notice().cloned(),
+            change_detail: tab.active_change_detail().cloned(),
         }
     }
 
@@ -10618,6 +10969,35 @@ impl Driver {
                 tab.standing_notice().map(|n| fold_str(&n.reason)).unwrap_or(u64::MAX),
                 &mut sig,
             );
+            // The open per-turn change-detail / file-rewind modal.
+            if let Some(d) = tab.active_change_detail() {
+                mix(d.turn_ref.row_id as u64, &mut sig);
+                mix(fold_str(&d.turn_ref.entity_id), &mut sig);
+                mix(
+                    match &d.status {
+                        ChangeDetailStatus::Loading => 1,
+                        ChangeDetailStatus::Ready => 2,
+                        ChangeDetailStatus::Error(e) => 3u64.wrapping_add(e.len() as u64),
+                    },
+                    &mut sig,
+                );
+                mix(d.files.len() as u64, &mut sig);
+                mix(
+                    match &d.preview {
+                        RewindPreviewState::Idle => 10,
+                        RewindPreviewState::Loading => 11,
+                        RewindPreviewState::Ready(p) => 12u64
+                            .wrapping_add((p.can_apply as u64) << 16)
+                            .wrapping_add(p.safe_files.len() as u64)
+                            .wrapping_add((p.unsafe_files.len() as u64) << 8),
+                        RewindPreviewState::Failed(e) => 13u64.wrapping_add(e.len() as u64),
+                    },
+                    &mut sig,
+                );
+                mix(d.applying as u64, &mut sig);
+            } else {
+                mix(u64::MAX, &mut sig);
+            }
         }
         mix(self.toast.current().map(|t| t.id).unwrap_or(u64::MAX), &mut sig);
         mix(self.active_tab.unwrap_or(0), &mut sig);
@@ -11453,15 +11833,35 @@ fn messages_signature(messages: &[ChatMessage]) -> u64 {
     let mut sig: u64 = messages.len() as u64;
     for msg in messages {
         sig = sig.wrapping_mul(31).wrapping_add(msg.id.len() as u64);
+        if let Some(mid) = msg.mid.as_deref() {
+            sig = sig.wrapping_mul(31).wrapping_add(mid.len() as u64);
+        }
+        if let Some(fc) = msg.file_changes.as_ref() {
+            sig = sig
+                .wrapping_mul(31)
+                .wrapping_add(fc.files.unwrap_or(0))
+                .wrapping_mul(31)
+                .wrapping_add(fc.additions.unwrap_or(0))
+                .wrapping_mul(31)
+                .wrapping_add(fc.deletions.unwrap_or(0))
+                .wrapping_mul(31)
+                .wrapping_add(fc.state.as_deref().map(fold_str).unwrap_or(0));
+        }
+        if let Some(tr) = msg.turn_ref.as_ref() {
+            sig = sig
+                .wrapping_mul(31)
+                .wrapping_add(tr.row_id as u64)
+                .wrapping_mul(31)
+                .wrapping_add(tr.entity_id.len() as u64);
+        }
         for part in &msg.parts {
             let part_sig = match part {
                 ChatPart::Text { text } | ChatPart::Thought { text } => text.len() as u64,
                 ChatPart::Image { image } => image.len() as u64,
-                ChatPart::ToolCall(tc) => {
-                    (tc.status.len() as u64)
-                        .wrapping_mul(7)
-                        .wrapping_add(tc.detail.len() as u64)
-                }
+                ChatPart::ToolCall(tc) => (tc.status.len() as u64)
+                    .wrapping_mul(7)
+                    .wrapping_add(tc.detail.len() as u64)
+                    .wrapping_add(tc.partial_input.as_deref().map(str::len).unwrap_or(0) as u64),
                 ChatPart::Compaction(c) => fold_str(&c.status)
                     .wrapping_add(c.summary.as_deref().map(str::len).unwrap_or(0) as u64),
             };
@@ -14813,6 +15213,165 @@ mod tests {
             Some("0.79.0"),
             "the System Status poll refreshes the chip too"
         );
+    }
+
+    #[tokio::test]
+    async fn change_detail_lifecycle_guards_stale_answers_and_refreshes_on_apply() {
+        use super::{
+            ChangeDetailStatus, ChangeDetailView, RewindPreviewState, UiCommand, WireRequest,
+        };
+        use serde_json::json;
+
+        let mut d = driver();
+        let tab = d.open_tab("inst-a".to_string(), Some("sess_1".to_string()), "/w".to_string());
+        {
+            let t = d.tab_mut(tab).unwrap();
+            t.core.conn_open = true;
+            t.core.active_session_id = Some("sess_1".to_string());
+        }
+        let target = protocol::chat::TurnRef {
+            row_id: 12,
+            entity_id: "u_1".to_string(),
+        };
+        let stale = protocol::chat::TurnRef {
+            row_id: 99,
+            entity_id: "u_old".to_string(),
+        };
+
+        // Seed the modal in Loading state as OpenChangeDetail does.
+        d.tab_mut(tab).unwrap().change_detail_seq = 2;
+        d.tab_mut(tab).unwrap().change_detail = Some(ChangeDetailView {
+            session_id: "sess_1".to_string(),
+            turn_ref: target.clone(),
+            status: ChangeDetailStatus::Loading,
+            summary: None,
+            files: Vec::new(),
+            preview: RewindPreviewState::Idle,
+            applying: false,
+        });
+        let fp_loading = d.fingerprint();
+
+        // A stale answer for another turn OR an older generation of the same
+        // turn is ignored.
+        d.handle_loop_event(
+            LoopEvent::ChangeDetailResult {
+                tab,
+                seq: 2,
+                session_id: "sess_1".to_string(),
+                turn_ref: stale,
+                result: Ok(json!({ "files": 9, "items": [] })),
+            },
+            100,
+        );
+        d.handle_loop_event(
+            LoopEvent::ChangeDetailResult {
+                tab,
+                seq: 1,
+                session_id: "sess_1".to_string(),
+                turn_ref: target.clone(),
+                result: Err("old generation error".to_string()),
+            },
+            105,
+        );
+        assert_eq!(
+            d.tab(tab).unwrap().change_detail.as_ref().unwrap().status,
+            ChangeDetailStatus::Loading
+        );
+
+        // The matching file_changes answer moves the modal to Ready.
+        d.handle_loop_event(
+            LoopEvent::ChangeDetailResult {
+                tab,
+                seq: 2,
+                session_id: "sess_1".to_string(),
+                turn_ref: target.clone(),
+                result: Ok(json!({
+                    "files": 1,
+                    "additions": 5,
+                    "deletions": 2,
+                    "items": [{
+                        "path": "src/app.rs",
+                        "additions": 5,
+                        "deletions": 2,
+                        "writeCount": 1,
+                        "toolNames": ["Edit"],
+                        "patches": [{ "lines": ["-old", "+new"] }]
+                    }]
+                })),
+            },
+            110,
+        );
+        let detail = d.tab(tab).unwrap().change_detail.as_ref().unwrap();
+        assert_eq!(detail.status, ChangeDetailStatus::Ready);
+        assert_eq!(detail.files.len(), 1);
+        assert_ne!(d.fingerprint(), fp_loading);
+
+        // Preview lands with one safe file.
+        d.handle_loop_event(
+            LoopEvent::RewindPreviewResult {
+                tab,
+                seq: 2,
+                session_id: "sess_1".to_string(),
+                turn_ref: target.clone(),
+                result: Ok(json!({
+                    "canApply": true,
+                    "safeFiles": [{ "path": "src/app.rs", "action": "restore", "operationCount": 1 }],
+                    "unsafeFiles": [],
+                    "ignoredFiles": []
+                })),
+            },
+            120,
+        );
+        assert!(matches!(
+            d.tab(tab).unwrap().change_detail.as_ref().unwrap().preview,
+            RewindPreviewState::Ready(ref p) if p.can_apply && p.safe_files.len() == 1
+        ));
+
+        // While applying, CloseChangeDetail is ignored.
+        d.tab_mut(tab).unwrap().change_detail.as_mut().unwrap().applying = true;
+        d.handle_cmd(UiCommand::CloseChangeDetail, 125);
+        assert!(d.tab(tab).unwrap().change_detail.is_some());
+
+        // A rejected apply unlocks applying and raises an error toast.
+        d.handle_loop_event(
+            LoopEvent::RewindApplyResult {
+                tab,
+                seq: 2,
+                session_id: "sess_1".to_string(),
+                turn_ref: target.clone(),
+                result: Ok(json!({ "ack": { "status": "rejected", "message": "busy" } })),
+            },
+            130,
+        );
+        assert!(!d.tab(tab).unwrap().change_detail.as_ref().unwrap().applying);
+        assert_eq!(
+            d.toast.current().map(|t| t.level),
+            Some(protocol::toast::ToastLevel::Error)
+        );
+
+        // An accepted apply closes the modal, raises an info toast, and queues
+        // a TurnSummaries refresh.
+        d.tab_mut(tab).unwrap().change_detail.as_mut().unwrap().applying = true;
+        d.handle_loop_event(
+            LoopEvent::RewindApplyResult {
+                tab,
+                seq: 2,
+                session_id: "sess_1".to_string(),
+                turn_ref: target,
+                result: Ok(json!({ "ack": { "status": "accepted" } })),
+            },
+            140,
+        );
+        assert!(d.tab(tab).unwrap().change_detail.is_none());
+        assert_eq!(
+            d.toast.current().map(|t| t.level),
+            Some(protocol::toast::ToastLevel::Info)
+        );
+        let wire = d.tab_mut(tab).unwrap().core.take_wire();
+        assert!(wire.iter().any(|w| matches!(
+            w,
+            WireRequest::TurnSummaries { session_id } if session_id == "sess_1"
+        )));
     }
 
     /// Discovery never opens a tab on its own (2026-10-22 decision, dropping

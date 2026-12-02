@@ -20,6 +20,7 @@
 #![recursion_limit = "256"]
 
 mod approval_card;
+mod change_detail_dialog;
 mod config_notice;
 mod diff_view;
 mod file_browser;
