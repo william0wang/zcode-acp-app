@@ -72,6 +72,8 @@ pub struct StateInfo {
     /// older bridges, where the readout falls back to `turn_ms`.
     pub llm_ms: Option<f64>,
     pub stop_reason: Option<String>,
+    /// Why the last work failed — present beside `stopReason: "error"`.
+    pub error: Option<String>,
     pub loading: Option<Value>,
 }
 
@@ -546,6 +548,10 @@ fn dispatch_state(core: &Arc<ConnCore>, session_id: &str, update: &SessionUpdate
                     .get("stopReason")
                     .and_then(Value::as_str)
                     .map(str::to_string),
+                error: rest
+                    .get("error")
+                    .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
+                    .map(str::to_string),
                 loading: None,
             }),
         );
@@ -749,32 +755,34 @@ pub struct SessionAttachInfo {
     pub config_options: Vec<ConfigOption>,
     pub current_mode_id: Option<String>,
     pub replay: Option<crate::replay::ReplayMeta>,
+    /// The session's slash commands. A V2 attach learns them ONLY here: the
+    /// face sends no `available_commands_update`, so a client that drops this
+    /// field shows an empty "/" menu until the process restarts.
+    pub available_commands: Vec<crate::acp::SlashCommand>,
+}
+
+fn parse_session_result(result: &Value) -> SessionAttachInfo {
+    let config_options = parse_config_options(result);
+    SessionAttachInfo {
+        session_id: result
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        current_mode_id: current_mode_of(&config_options),
+        config_options,
+        replay: None,
+        available_commands: crate::replay::parse_slash_commands(result.get("availableCommands")),
+    }
 }
 
 pub fn parse_session_new_result(result: &Value) -> SessionAttachInfo {
-    let config_options = parse_config_options(result);
-    SessionAttachInfo {
-        session_id: result
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        current_mode_id: current_mode_of(&config_options),
-        config_options,
-        replay: None, // session/new has no replay
-    }
+    parse_session_result(result)
 }
 
 pub fn parse_session_resume_result(result: &Value) -> SessionAttachInfo {
-    let config_options = parse_config_options(result);
-    SessionAttachInfo {
-        session_id: result
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        current_mode_id: current_mode_of(&config_options),
-        config_options,
-        replay: read_replay_meta(result),
-    }
+    let mut info = parse_session_result(result);
+    info.replay = read_replay_meta(result);
+    info
 }
 
 #[cfg(test)]

@@ -560,7 +560,7 @@ impl Workbench {
                     self.snap.config_notice.as_ref(),
                     self.snap.pending_restart,
                     self.snap.active_tab.is_some(),
-                    self.snap.toast.as_ref().map(|t| t.text.as_str()),
+                    self.snap.toast.as_ref(),
                     &self.runtime,
                     cx,
                 ),

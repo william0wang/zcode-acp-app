@@ -39,10 +39,12 @@ use crate::background::{
     apply_background_update, BackgroundState, BackgroundTask, BACKGROUND_KINDS,
 };
 use crate::chat::{AttachmentDraft, ChatMessage, ChatPart, ChatRole, PromptDraft, TurnStats};
+use crate::replay::parse_slash_commands;
 use crate::replay::{
-    apply_one, bridge_supports_page_marker, is_earlier_page_meta, is_local_message_id,
-    read_replay_meta, snapshot_tail_id, ApplyPatch, MessageFactory, NoticeInfo, PlanEntry,
-    ReplayMeta, SessionCache, SessionSnapshot, TextPartKind, EARLIER_PAGE_LIMIT, REPLAY_TAIL_LIMIT,
+    apply_one, bridge_supports_page_marker, find_tool_call_part_index, is_earlier_page_meta,
+    is_local_message_id, read_replay_meta, snapshot_tail_id, ApplyPatch, MessageFactory,
+    NoticeInfo, PlanEntry, ReplayMeta, SessionCache, SessionSnapshot, TextPartKind,
+    EARLIER_PAGE_LIMIT, REPLAY_TAIL_LIMIT,
 };
 
 /// Legacy earlier-window timing (pre-0.44.1 bridges send unmarked pages, and
@@ -81,6 +83,14 @@ impl InputRouting {
             _ => return None,
         })
     }
+}
+
+/// One session's last failed turn, as its idle snapshot reported it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnError {
+    pub message: String,
+    /// Already handed to the runtime (the banner or toast is out).
+    raised: bool,
 }
 
 /// One item of upstream's prompt queue (`queue.items[]`). `kind` is
@@ -512,6 +522,10 @@ struct PendingLoad {
     /// The snapshot painted for this load (present iff the reconcile attach,
     /// limit 0, was issued from a cache hit).
     snapshot: Option<SessionSnapshot>,
+    /// `SessionCore::state_update_seq` when this load was issued: any
+    /// non-loading `state_update` arriving after this outranks
+    /// `replayMeta.turnActive`.
+    state_seq_at_start: u64,
 }
 
 /// The session-scoped half of the app store. Field-for-field port of the
@@ -598,6 +612,17 @@ pub struct SessionCore {
     /// Session-level notices (`notice` updates) drained by the runtime after
     /// each batch — the transcript is not their surface.
     notices: Vec<NoticeInfo>,
+    /// The last turn's failure per session, read off an idle snapshot
+    /// (`stopReason: "error"`). Raised once per distinct message: a re-attach
+    /// replays the same failed snapshot and must not re-raise a banner the
+    /// user dismissed.
+    turn_errors: HashMap<String, TurnError>,
+    /// Latest non-loading V2 `state_update` phase observed per session:
+    /// `(monotonic_seq, running)`. V2 `session/resume` emits the authoritative
+    /// `state_update` snapshot AFTER computing `replayMeta.turnActive`, so a
+    /// non-loading snapshot arriving during a load outranks `turnActive`.
+    state_update_seq: u64,
+    last_non_loading_state: HashMap<String, (u64, bool)>,
     factory: MessageFactory,
     cache: SessionCache,
     /// The 120ms update-coalescing batch (drained by flush_update_batch).
@@ -656,6 +681,17 @@ impl SessionCore {
     /// runtime routes them to its transient or standing notice).
     pub fn take_notices(&mut self) -> Vec<NoticeInfo> {
         std::mem::take(&mut self.notices)
+    }
+
+    /// The failure an idle snapshot reported for this session, once per
+    /// distinct message — None afterwards, until a new turn fails.
+    pub fn take_turn_error(&mut self, session_id: &str) -> Option<String> {
+        let error = self.turn_errors.get_mut(session_id)?;
+        if error.raised {
+            return None;
+        }
+        error.raised = true;
+        Some(error.message.clone())
     }
 
     /// Drains the requests the core needs on the wire.
@@ -791,6 +827,55 @@ impl SessionCore {
             ApplyPatch::Notice(notice) => self.notices.push(notice),
             ApplyPatch::Nothing => {}
         }
+    }
+
+    /// A permission request may name a tool call whose `tool_call_update`
+    /// never reached this transcript — the ask was re-delivered after a
+    /// reconnect, or the card's update is held behind a page load. Fold the
+    /// request's own view of the call in as a pending card, so the approval
+    /// card and the transcript agree on what is being approved (the TS
+    /// `foldPermissionToolCall`). A card that already exists is the live
+    /// path's to update: nothing is done then, nor for another session, nor
+    /// while a replay rebuilds the transcript (its held updates build the
+    /// card after). Returns whether a card was created.
+    pub fn fold_permission_tool_call(
+        &mut self,
+        now_ms: u64,
+        session_id: &str,
+        tool_call: &Value,
+    ) -> bool {
+        let (Some(tool_call_id), Value::Object(fields)) = (
+            tool_call.get("toolCallId").and_then(Value::as_str),
+            tool_call,
+        ) else {
+            return false;
+        };
+        if self.active_session_id.as_deref() != Some(session_id)
+            || self.loading_session
+            || self.collecting_earlier
+            || find_tool_call_part_index(&self.messages, tool_call_id).is_some()
+        {
+            return false;
+        }
+        // `{ sessionUpdate, status: "pending", ...toolCall }`: the subject's
+        // own status, when it carries one, wins like the spread does.
+        let mut rest = fields.clone();
+        rest.insert(
+            "sessionUpdate".to_owned(),
+            Value::String("tool_call_update".to_owned()),
+        );
+        rest.entry("status".to_owned())
+            .or_insert_with(|| Value::String("pending".to_owned()));
+        let update = SessionUpdate {
+            session_update: "tool_call_update".to_owned(),
+            rest,
+        };
+        let patch = apply_one(&mut self.messages, &update, None, &mut self.factory, now_ms);
+        let created = matches!(patch, ApplyPatch::Messages);
+        if created {
+            self.cache_active_snapshot();
+        }
+        created
     }
 
     /// The option list is the whole set (overwrite). On V2 it carries the
@@ -1013,6 +1098,45 @@ impl SessionCore {
             return;
         }
         let loading = turn.is_some_and(|info| info.loading.is_some());
+        if !loading {
+            self.state_update_seq += 1;
+            self.last_non_loading_state
+                .insert(session_id.to_owned(), (self.state_update_seq, running));
+            if running {
+                // A real new turn (not `_zcode_loading` on attach): whatever
+                // failed before it is history.
+                self.turn_errors.remove(session_id);
+            } else if let Some(error) = turn.and_then(|info| {
+                let msg = info
+                    .error
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|e| !e.is_empty());
+                if let Some(msg) = msg {
+                    Some(msg.to_owned())
+                } else if info.stop_reason.as_deref() == Some("error") {
+                    Some("turn failed".to_owned())
+                } else {
+                    None
+                }
+            }) {
+                // The idle snapshot names why the last work failed. The same
+                // message again (a re-attach replaying the snapshot) keeps its
+                // raised flag; a new failure re-arms it.
+                match self.turn_errors.get_mut(session_id) {
+                    Some(prev) if prev.message == error => {}
+                    _ => {
+                        self.turn_errors.insert(
+                            session_id.to_owned(),
+                            TurnError {
+                                message: error,
+                                raised: false,
+                            },
+                        );
+                    }
+                }
+            }
+        }
         // Session-list activity (awaiting > running > just finished > idle).
         if !running {
             // The session's turn is over, so none of ours runs on it.
@@ -1994,7 +2118,8 @@ impl SessionCore {
         self.replay_cursor = None;
         self.has_more = false;
         self.total_messages = None;
-        self.available_commands.clear();
+        // The answer is the only V2 source of the slash commands — adopt it.
+        self.available_commands = info.available_commands.clone();
         self.loading_earlier = false;
         self.loading_session = false;
         self.is_running = false;
@@ -2022,7 +2147,8 @@ impl SessionCore {
         // background view survives a reload of the SAME session (a reconnect
         // re-attach; the resume then replays the live items over it) and goes
         // with a switch to another one.
-        if self.active_session_id.as_deref() != Some(session_id) {
+        let switched_session = self.active_session_id.as_deref() != Some(session_id);
+        if switched_session {
             self.forget_background();
         }
         self.drop_queued_updates();
@@ -2056,7 +2182,12 @@ impl SessionCore {
         self.active_session_id = Some(session_id.to_owned());
         // Entering the session reads it (req 0.4).
         self.unread.remove(session_id);
-        self.available_commands.clear();
+        // A re-attach of the session already showing keeps its slash menu
+        // until the answer replaces the list; another session's commands
+        // never leak across the switch.
+        if switched_session {
+            self.available_commands.clear();
+        }
         self.loading_earlier = false;
         self.loading_session = true;
         self.is_running = false;
@@ -2084,6 +2215,7 @@ impl SessionCore {
             seq: self.load_seq,
             session_id: session_id.to_owned(),
             snapshot: cached,
+            state_seq_at_start: self.non_loading_state_seq(session_id),
         });
         self.outbox.push(WireRequest::Load(LoadRequest {
             session_id: session_id.to_owned(),
@@ -2093,13 +2225,36 @@ impl SessionCore {
         }));
     }
 
+    fn non_loading_state_seq(&self, session_id: &str) -> u64 {
+        self.last_non_loading_state
+            .get(session_id)
+            .map(|&(seq, _)| seq)
+            .unwrap_or(0)
+    }
+
+    /// Running state for a settling `session/resume`: a non-loading V2
+    /// `state_update` received during this load outranks `replayMeta.turnActive`
+    /// (covering compaction windows and turns that started mid-resume);
+    /// otherwise fall back to `replayMeta.turnActive`.
+    fn resolved_turn_active(
+        &self,
+        session_id: &str,
+        meta_turn_active: Option<bool>,
+        since_seq: u64,
+    ) -> bool {
+        if let Some(&(seq, running)) = self.last_non_loading_state.get(session_id) {
+            if seq > since_seq {
+                return running;
+            }
+        }
+        meta_turn_active == Some(true)
+    }
+
     /// A `session/resume` answer landed. For the metadata-only reconcile
     /// attach (no `replayFrom`) this either keeps the painted snapshot
     /// (history unchanged) or clears it and issues the full tail replay; for
-    /// the tail replay it applies the pagination metadata. The running state
-    /// is NOT read here: the resume sends its `state_update` snapshot before
-    /// the answer, and that snapshot owns it. What the answer adds is the
-    /// re-read of the server queue and the outbox flush.
+    /// the tail replay it applies the pagination metadata. A live non-loading
+    /// `state_update` received during the resume outranks `replayMeta.turnActive`.
     pub fn on_load_result(&mut self, now_ms: u64, req: &LoadRequest, result: &Value) {
         let pending = match self.pending_load.take() {
             Some(p) if p.seq == req.seq && p.session_id == req.session_id => p,
@@ -2107,6 +2262,15 @@ impl SessionCore {
         };
         let meta: ReplayMeta = read_replay_meta(result).unwrap_or_default();
         let still_active = self.active_session_id.as_deref() == Some(req.session_id.as_str());
+        let turn_active = self.resolved_turn_active(
+            &req.session_id,
+            meta.turn_active,
+            pending.state_seq_at_start,
+        );
+        // Every attach answer carries the session's slash commands (the V2
+        // face's only source — there is no available_commands_update to
+        // wait for), so each branch that settles this session adopts them.
+        let commands = parse_slash_commands(result.get("availableCommands"));
 
         if req.limit == 0 {
             // Reconcile the painted snapshot: "did anything happen while we
@@ -2116,7 +2280,10 @@ impl SessionCore {
             // force a full replay of an unchanged tail on every re-entry.
             // Ids compare verbatim: a thought-tailed turn has `thought_x` on
             // both sides. Bridges without the field, an id-less tail, or a
-            // LOCAL optimistic tail fall back to the count check.
+            // LOCAL optimistic tail fall back to the count check. An active
+            // turn or an incomplete assistant tail (empty shell, in-progress
+            // tool call or compaction) never takes the unchanged shortcut: the
+            // last message can still grow under the same id.
             let cached = pending
                 .snapshot
                 .expect("limit-0 loads issue from a cache hit");
@@ -2126,10 +2293,16 @@ impl SessionCore {
             } else {
                 cached.last_message_id.as_ref()
             };
-            let unchanged = match (server_tail, cached_tail) {
-                (Some(s), Some(c)) => s == c,
-                _ => meta.total_messages.is_some() && meta.total_messages == cached.total_messages,
-            };
+            let tail_incomplete = is_tail_incomplete(&cached.messages);
+            let unchanged = !turn_active
+                && !tail_incomplete
+                && match (server_tail, cached_tail) {
+                    (Some(s), Some(c)) => s == c,
+                    _ => {
+                        meta.total_messages.is_some()
+                            && meta.total_messages == cached.total_messages
+                    }
+                };
             let config_options = parse_config_options(result);
             if unchanged {
                 if still_active {
@@ -2139,6 +2312,8 @@ impl SessionCore {
                     // convention than the tail slice's START), so it must
                     // not be stored.
                     self.set_config_options(config_options.clone());
+                    self.available_commands = commands;
+                    self.is_running = false;
                     self.loading_session = false;
                 }
                 let mut updated = cached;
@@ -2172,10 +2347,12 @@ impl SessionCore {
             // re-attach stays auto — its answer carries the disclosure too).
             self.load_seq += 1;
             let session_id = req.session_id.clone();
+            let state_seq_at_start = self.non_loading_state_seq(&session_id);
             self.pending_load = Some(PendingLoad {
                 seq: self.load_seq,
                 session_id: session_id.clone(),
                 snapshot: None,
+                state_seq_at_start,
             });
             self.outbox.push(WireRequest::Load(LoadRequest {
                 session_id,
@@ -2186,14 +2363,30 @@ impl SessionCore {
             return;
         }
 
-        // Tail replay applied: pagination metadata. A turn that survived the
-        // reconnect already set the running UI — the resume's state snapshot
-        // lands before this answer — so the idle composer never collides
-        // with it.
+        // Tail replay applied: pagination metadata.
         self.replay_cursor = meta.cursor;
         self.has_more = meta.has_more.unwrap_or(false);
         self.total_messages = meta.total_messages;
         self.set_config_options(parse_config_options(result));
+        self.available_commands = commands;
+        if still_active {
+            self.is_running = turn_active;
+        }
+        if turn_active
+            && self
+                .session_states
+                .get(&req.session_id)
+                .is_none_or(|a| !a.running)
+        {
+            self.session_states.insert(
+                req.session_id.clone(),
+                SessionActivity {
+                    running: true,
+                    awaiting_permission: false,
+                    finished_at: None,
+                },
+            );
+        }
         self.loading_session = false;
         self.cache_active_snapshot();
         // History is live: re-read the queue and send whatever queued while
@@ -2462,6 +2655,29 @@ fn append_text(msg: &mut crate::chat::ChatMessage, text: &str) {
     crate::replay::append_text_part(msg, text, TextPartKind::Text);
 }
 
+/// True when the painted view ends on an assistant message that is still
+/// unfinished (an empty shell or an in-progress tool card / compaction): even
+/// if `lastMessageId` matches on reconcile, the row may have completed in
+/// place and must be replayed rather than treated as unchanged.
+fn is_tail_incomplete(messages: &[ChatMessage]) -> bool {
+    let Some(tail) = messages.last() else {
+        return false;
+    };
+    if tail.role != ChatRole::Assistant {
+        return false;
+    }
+    let has_visible = tail.parts.iter().any(|p| match p {
+        ChatPart::Text { text } | ChatPart::Thought { text } => !text.trim().is_empty(),
+        _ => true,
+    });
+    let has_in_flight = tail.parts.iter().any(|p| match p {
+        ChatPart::ToolCall(tc) => tc.status == "pending" || tc.status == "in_progress",
+        ChatPart::Compaction(c) => c.status == "in_progress",
+        _ => false,
+    });
+    !has_visible || has_in_flight
+}
+
 /// Transport-level prompt failures: the request never got a server answer,
 /// so the turn may or may not have run — replay decides, never a re-send.
 /// The strings are AcpRequestError's two non-server shapes (acp_client.rs).
@@ -2642,6 +2858,7 @@ mod tests {
                 turn_ms: Some(turn_ms),
                 llm_ms,
                 stop_reason: Some("end_turn".to_owned()),
+                error: None,
                 loading: None,
             }),
         );
@@ -4667,6 +4884,350 @@ mod tests {
         assert!(!core.loading_session);
     }
 
+    /// A V2 attach learns the slash commands ONLY from the answer (the face
+    /// sends no `available_commands_update`): every branch that settles a
+    /// session adopts them, a re-attach keeps the menu while reconciling, and
+    /// another session's list never leaks across a switch.
+    #[test]
+    fn every_attach_answer_restores_the_slash_commands() {
+        let mut core = SessionCore::new();
+        core.conn_open = true;
+        core.on_initialize(Some("0.100.1"));
+        core.load_session("sess_1");
+        let req = expect_load(&mut core);
+        assert!(
+            core.available_commands.is_empty(),
+            "nothing before the answer"
+        );
+        core.on_update(
+            1000,
+            "sess_1",
+            text_update("agent_message_chunk", Some("m_1"), "hello"),
+            None,
+        );
+        let mut tail =
+            resume_result(json!({ "cursor": "c0", "hasMore": false, "totalMessages": 1 }));
+        tail["availableCommands"] = json!([
+            { "name": "compact", "description": "Compress conversation context" },
+            { "description": "no name — dropped" },
+        ]);
+        core.on_load_result(1001, &req, &tail);
+        let names: Vec<&str> = core
+            .available_commands
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, ["compact"]);
+        let _ = expect_queue_get(&mut core);
+
+        // A same-session re-attach keeps the menu while the reconcile flies…
+        core.load_session("sess_1");
+        let req0 = expect_load(&mut core);
+        assert_eq!(req0.limit, 0);
+        assert_eq!(
+            core.available_commands.len(),
+            1,
+            "the menu survives a re-attach"
+        );
+
+        // …and the unchanged reconcile adopts the answer's list.
+        let mut meta_only = resume_result(json!({ "lastMessageId": "m_1", "totalMessages": 1 }));
+        meta_only["availableCommands"] = json!([{ "name": "mcp" }]);
+        core.on_load_result(1100, &req0, &meta_only);
+        assert_eq!(core.available_commands[0].name, "mcp");
+        let _ = expect_queue_get(&mut core);
+
+        // A history-moved reconcile chains the full tail replay, whose answer
+        // owns the list from there.
+        core.load_session("sess_1");
+        let req0b = expect_load(&mut core);
+        let mut moved = resume_result(json!({ "lastMessageId": "m_2", "totalMessages": 3 }));
+        moved["availableCommands"] = json!([{ "name": "goal" }]);
+        core.on_load_result(1200, &req0b, &moved);
+        let req1 = expect_load(&mut core);
+        assert_eq!(req1.limit, REPLAY_TAIL_LIMIT);
+        assert_eq!(
+            core.available_commands[0].name, "mcp",
+            "the painted list stays until the tail lands"
+        );
+        let mut tail2 =
+            resume_result(json!({ "cursor": "c1", "hasMore": false, "totalMessages": 3 }));
+        tail2["availableCommands"] = json!([{ "name": "quota" }]);
+        core.on_load_result(1300, &req1, &tail2);
+        assert_eq!(core.available_commands[0].name, "quota");
+        let _ = expect_queue_get(&mut core);
+
+        // Another session's commands never carry across the switch.
+        core.load_session("sess_2");
+        assert!(core.available_commands.is_empty());
+        let _ = expect_load(&mut core);
+    }
+
+    /// An idle snapshot that reports a failure (`stopReason: "error"` +
+    /// `error.message`) hands the runtime its reason exactly once per
+    /// distinct message: a re-attach replays the same snapshot, and a banner
+    /// the user dismissed must not come back with it. A new turn retires it.
+    #[test]
+    fn a_failed_turn_snapshot_raises_its_reason_once() {
+        let mut core = connected_core();
+        running(&mut core, 1000, "sess_1");
+        let failed = StateInfo {
+            stop_reason: Some("error".to_owned()),
+            error: Some("provider refused".to_owned()),
+            ..StateInfo::default()
+        };
+        core.on_state_update(1500, "sess_1", false, Some(&failed));
+        assert_eq!(
+            core.take_turn_error("sess_1").as_deref(),
+            Some("provider refused")
+        );
+        assert_eq!(core.take_turn_error("sess_1"), None, "raised once");
+
+        // The reconnect opens with `_zcode_loading` (running=true, loading=Some)
+        // followed by the same failed idle snapshot: loading must NOT clear
+        // `turn_errors` or re-raise the already dismissed failure.
+        let loading = StateInfo {
+            loading: Some(json!({ "stage": "resume" })),
+            ..StateInfo::default()
+        };
+        core.on_state_update(1550, "sess_1", true, Some(&loading));
+        core.on_state_update(1600, "sess_1", false, Some(&failed));
+        assert_eq!(
+            core.take_turn_error("sess_1"),
+            None,
+            "not re-raised after loading"
+        );
+
+        // A new turn, then a different failure: raised again.
+        running(&mut core, 2000, "sess_1");
+        let other = StateInfo {
+            stop_reason: Some("error".to_owned()),
+            error: Some("context exceeded".to_owned()),
+            ..StateInfo::default()
+        };
+        core.on_state_update(2500, "sess_1", false, Some(&other));
+        assert_eq!(
+            core.take_turn_error("sess_1").as_deref(),
+            Some("context exceeded")
+        );
+
+        // `stopReason: "error"` with an empty/missing error falls back to
+        // `"turn failed"` instead of dropping the failure silently.
+        running(&mut core, 2700, "sess_1");
+        let bare = StateInfo {
+            stop_reason: Some("error".to_owned()),
+            error: None,
+            ..StateInfo::default()
+        };
+        core.on_state_update(2800, "sess_1", false, Some(&bare));
+        assert_eq!(
+            core.take_turn_error("sess_1").as_deref(),
+            Some("turn failed")
+        );
+
+        // A plain idle end raises nothing.
+        running(&mut core, 3000, "sess_1");
+        idle_with(&mut core, 3500, "sess_1", json!({}), 1.0, None);
+        assert_eq!(core.take_turn_error("sess_1"), None);
+    }
+
+    /// A live V2 `state_update { state: "running" }` arriving during a resume
+    /// outranks stale `replayMeta.turnActive: false` — forcing a tail replay
+    /// instead of taking the `unchanged` shortcut and keeping `is_running`.
+    #[test]
+    fn v2_running_state_update_outranks_stale_turn_active_and_forces_replay() {
+        let mut core = SessionCore::new();
+        core.conn_open = true;
+        core.on_initialize(Some("0.100.3"));
+        core.load_session("sess_1");
+        let req = expect_load(&mut core);
+        core.on_update(
+            1000,
+            "sess_1",
+            text_update("agent_message_chunk", Some("m_1"), "done"),
+            None,
+        );
+        idle(&mut core, 1001, "sess_1");
+        land(
+            &mut core,
+            1001,
+            &req,
+            resume_result(
+                json!({ "lastMessageId": "m_1", "totalMessages": 1, "turnActive": false }),
+            ),
+        );
+        assert!(!core.is_running);
+
+        // Re-attach while a compaction/turn is active: bridge sends
+        // `_zcode_loading` then `state: "running"` before the limit-0 answer
+        // with stale `turnActive: false`.
+        core.load_session("sess_1");
+        let req0 = expect_load(&mut core);
+        assert_eq!(req0.limit, 0);
+        let loading = StateInfo {
+            loading: Some(json!({ "stage": "resume" })),
+            ..StateInfo::default()
+        };
+        core.on_state_update(2000, "sess_1", true, Some(&loading));
+        running(&mut core, 2001, "sess_1");
+        land(
+            &mut core,
+            2002,
+            &req0,
+            resume_result(
+                json!({ "lastMessageId": "m_1", "totalMessages": 1, "turnActive": false }),
+            ),
+        );
+        // Must NOT take the unchanged shortcut: a tail replay is chained.
+        let req_tail = expect_load(&mut core);
+        assert_eq!(req_tail.limit, REPLAY_TAIL_LIMIT);
+        core.on_update(
+            2003,
+            "sess_1",
+            text_update("agent_message_chunk", Some("m_2"), "working"),
+            None,
+        );
+        running(&mut core, 2004, "sess_1");
+        land(
+            &mut core,
+            2005,
+            &req_tail,
+            resume_result(
+                json!({ "lastMessageId": "m_2", "totalMessages": 2, "turnActive": false }),
+            ),
+        );
+        assert!(!core.loading_session);
+        assert!(
+            core.is_running,
+            "live state_update running beats turnActive:false"
+        );
+        assert!(core.session_states["sess_1"].running);
+    }
+
+    /// An incomplete cached assistant tail (in-progress tool card) must not
+    /// take the `unchanged` shortcut even when `lastMessageId` matches.
+    #[test]
+    fn incomplete_assistant_tail_forces_replay_on_reconcile() {
+        let mut core = SessionCore::new();
+        core.conn_open = true;
+        core.on_initialize(Some("0.100.3"));
+        core.load_session("sess_1");
+        let req = expect_load(&mut core);
+        core.on_update(
+            1000,
+            "sess_1",
+            text_update("agent_message_chunk", Some("m_1"), "running tool"),
+            None,
+        );
+        core.on_update(
+            1001,
+            "sess_1",
+            SessionUpdate::with_rest(
+                "tool_call_update",
+                serde_json::Map::from_iter([
+                    ("toolCallId".to_owned(), json!("tc_1")),
+                    ("title".to_owned(), json!("Bash")),
+                    ("status".to_owned(), json!("in_progress")),
+                ]),
+            ),
+            None,
+        );
+        idle(&mut core, 1002, "sess_1");
+        land(
+            &mut core,
+            1002,
+            &req,
+            resume_result(
+                json!({ "lastMessageId": "m_1", "totalMessages": 1, "turnActive": false }),
+            ),
+        );
+
+        // Re-entry with identical lastMessageId and idle state: must chain a
+        // tail replay so the completed tool card replaces the in_progress one.
+        core.load_session("sess_1");
+        let req0 = expect_load(&mut core);
+        assert_eq!(req0.limit, 0);
+        idle(&mut core, 1100, "sess_1");
+        land(
+            &mut core,
+            1101,
+            &req0,
+            resume_result(
+                json!({ "lastMessageId": "m_1", "totalMessages": 1, "turnActive": false }),
+            ),
+        );
+        let req_tail = expect_load(&mut core);
+        assert_eq!(req_tail.limit, REPLAY_TAIL_LIMIT);
+    }
+
+    /// A permission request whose subject card never reached the transcript
+    /// (the ask was re-delivered after a reconnect) folds the request's own
+    /// view of the call in as a pending card — once; a card the stream
+    /// already built, another session, and a transcript under replay are
+    /// left alone (ports of tests/permission-fold.test.ts).
+    #[test]
+    fn a_permission_subject_without_its_card_is_folded_in() {
+        let mut core = SessionCore::new();
+        core.conn_open = true;
+        core.on_initialize(Some("0.100.1"));
+        core.load_session("sess_1");
+        let req = expect_load(&mut core);
+        assert_eq!(req.limit, REPLAY_TAIL_LIMIT);
+        // Still replaying: the held updates build the card after.
+        assert!(!core.fold_permission_tool_call(
+            1000,
+            "sess_1",
+            &json!({ "toolCallId": "tc_1", "title": "Bash", "kind": "execute" })
+        ));
+        core.on_load_result(
+            1001,
+            &req,
+            &resume_result(json!({ "cursor": "c0", "hasMore": false, "totalMessages": 0 })),
+        );
+        let _ = expect_queue_get(&mut core);
+
+        // Another session's ask never touches this transcript.
+        assert!(!core.fold_permission_tool_call(
+            1002,
+            "sess_other",
+            &json!({ "toolCallId": "tc_x", "title": "Bash" })
+        ));
+
+        // The missing card: folded in as pending, with its raw input.
+        assert!(core.fold_permission_tool_call(
+            1003,
+            "sess_1",
+            &json!({
+                "toolCallId": "tc_1",
+                "title": "Bash: npm install",
+                "kind": "execute",
+                "rawInput": { "command": "npm install" },
+            })
+        ));
+        let (mi, pi) = find_tool_call_part_index(&core.messages, "tc_1").expect("the folded card");
+        let ChatPart::ToolCall(card) = &core.messages[mi].parts[pi] else {
+            panic!("a tool card");
+        };
+        assert_eq!(card.status, "pending");
+        assert_eq!(card.tool_name, "Bash: npm install");
+        assert!(card
+            .raw_input
+            .as_deref()
+            .is_some_and(|r| r.contains("npm install")));
+
+        // The live card exists now: a second ask for it is the live path's.
+        assert!(!core.fold_permission_tool_call(
+            1004,
+            "sess_1",
+            &json!({ "toolCallId": "tc_1", "title": "Bash: npm install" })
+        ));
+        assert_eq!(core.messages.len(), 1, "no duplicate card");
+
+        // No id, or a non-object subject: nothing to fold.
+        assert!(!core.fold_permission_tool_call(1005, "sess_1", &json!({ "title": "Bash" })));
+        assert!(!core.fold_permission_tool_call(1005, "sess_1", &json!("tc_9")));
+    }
+
     #[test]
     fn a_new_session_resets_the_view_and_rereads_its_queue() {
         let mut core = connected_core();
@@ -4690,9 +5251,16 @@ mod tests {
             .unwrap()],
             current_mode_id: Some("build".to_owned()),
             replay: None,
+            available_commands: vec![SlashCommand {
+                name: "fork".to_owned(),
+                description: None,
+                input: None,
+            }],
         });
         assert_eq!(core.active_session_id.as_deref(), Some("sess_2"));
         assert!(core.messages.is_empty());
+        // The fresh session's slash menu comes from its own answer.
+        assert_eq!(core.available_commands[0].name, "fork");
         assert!(!core.is_running && !core.loading_session && !core.local_prompt_active);
         assert!(core.rewind_mark.is_none());
         assert!(core.pending_rewind_mark.is_none());

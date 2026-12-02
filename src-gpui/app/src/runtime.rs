@@ -1113,20 +1113,23 @@ pub struct FsBrowseView {
     pub error: Option<String>,
 }
 
-/// A tab's standing notice: why a server-rejected prompt never ran (the TS
-/// store's `notice` on that path — a banner, not a toast). It has NO timer:
-/// the user may not be looking when the rejection lands, so it stays until
-/// dismissed, replaced by a newer rejection, or retired by a later prompt
-/// going out for the same session.
+/// A tab's standing notice: why a server-rejected prompt never ran, or why
+/// the last turn failed (the TS store's `notice` on those paths — a banner,
+/// not a toast). It has NO timer: the user may not be looking when it lands,
+/// so it stays until dismissed, replaced by a newer one, or retired by a
+/// later prompt going out for the same session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabNotice {
-    /// The session whose prompt was rejected. The banner paints only while
-    /// that session is the tab's active one, and comes back with it.
+    /// The session the notice is about. The banner paints only while that
+    /// session is the tab's active one, and comes back with it.
     pub session_id: String,
     /// The server's verbatim reason — the `{{reason}}` of
     /// `notice.promptRejected`, resolved at paint so a locale switch
     /// re-renders it.
     pub reason: String,
+    /// A ready line that needs no template (a V2 error notice, a failed
+    /// turn's reason): `None` paints the prompt-rejection wording.
+    pub text: Option<String>,
 }
 
 /// The active tab's session state (the old M1 `SessionSnapshot`).
@@ -6970,13 +6973,20 @@ impl Driver {
         let mut probes: Vec<(u64, AcpConnection)> = Vec::new();
         // Session-level notices (`notice` updates) batched with the turn's
         // updates: they are not transcript content, so each goes up as a
-        // toast once its batch applied.
-        let mut notices: Vec<String> = Vec::new();
+        // toast once its batch applies — at its severity. An error in the
+        // ACTIVE tab also becomes that tab's standing banner: a 10s window
+        // is still gone before a user who looked away comes back.
+        let mut notices: Vec<(String, protocol::toast::ToastLevel, u64)> = Vec::new();
         for tab in &mut self.tabs {
             tab.core.flush_update_batch(now);
             tab.core.flush_late_page(now);
             tab.core.poll_earlier_window(now);
-            notices.extend(tab.core.take_notices().iter().map(notice_text));
+            notices.extend(
+                tab.core
+                    .take_notices()
+                    .iter()
+                    .map(|n| (notice_text(n), toast_level_of(&n.severity), tab.id)),
+            );
             // A force-send's cancelled turn that never settled: release the
             // queue here rather than leaving the button permanently inert.
             tab.core.poll_force_send_stall(now);
@@ -7036,8 +7046,18 @@ impl Driver {
                 let _ = tx.send(LoopEvent::ProbeResult { tab: tab_id, alive });
             });
         }
-        for text in notices {
-            self.toast.notify(now, &text);
+        for (text, level, tab_id) in notices {
+            if level == protocol::toast::ToastLevel::Error && self.active_tab == Some(tab_id) {
+                if let Some(t) = self.tab_mut(tab_id) {
+                    let session_id = t.core.active_session_id.clone().unwrap_or_default();
+                    t.notice = Some(TabNotice {
+                        session_id,
+                        reason: text.clone(),
+                        text: Some(text.clone()),
+                    });
+                }
+            }
+            self.toast.notify_level(now, &text, level);
         }
         // Remote Terminal (ADR-0011): dial the control link when dark, and
         // settle running turns whose OSC 641 marker fired.
@@ -7607,6 +7627,43 @@ impl Driver {
             } => {
                 if let Some(t) = self.tab_mut(tab) {
                     t.core.on_state_update(now, &session_id, running, turn.as_ref());
+                    // A real new turn (started from here or another client)
+                    // retires the previous failure banner for this session.
+                    if running && turn.as_ref().is_none_or(|info| info.loading.is_none()) {
+                        if t.notice
+                            .as_ref()
+                            .is_some_and(|n| n.session_id == session_id)
+                        {
+                            t.notice = None;
+                        }
+                    }
+                }
+                // A failed turn's idle snapshot names why. The core hands the
+                // reason out once per failure (a re-attach replays the same
+                // snapshot): the ACTIVE tab gets the standing banner a
+                // rejected prompt gets, plus the toast; a tab the user is
+                // not looking at gets the toast alone.
+                if !running {
+                    let failed = self
+                        .tab_mut(tab)
+                        .and_then(|t| t.core.take_turn_error(&session_id));
+                    if let Some(reason) = failed {
+                        let text = crate::i18n::fill(
+                            &rust_i18n::t!("notice.turnFailed"),
+                            &[("reason", reason.as_str())],
+                        );
+                        if self.active_tab == Some(tab) {
+                            if let Some(t) = self.tab_mut(tab) {
+                                t.notice = Some(TabNotice {
+                                    session_id: session_id.clone(),
+                                    reason,
+                                    text: Some(text.clone()),
+                                });
+                            }
+                        }
+                        self.toast
+                            .notify_level(now, &text, protocol::toast::ToastLevel::Error);
+                    }
                 }
                 // A subagent child's own snapshot is its phase, not a turn
                 // of the tab's session: no refresh, no readout record.
@@ -7782,6 +7839,7 @@ impl Driver {
                                 t.notice = Some(TabNotice {
                                     session_id: req.session_id.clone(),
                                     reason: reason.clone(),
+                                    text: None,
                                 });
                                 // The banner paints only in its own tab: a
                                 // rejection landing in a BACKGROUND tab would
@@ -7834,6 +7892,23 @@ impl Driver {
                     // batch (CONTEXT.md: context comes from the tool_call
                     // matched by toolCallId).
                     t.core.flush_update_batch(now);
+                    // The subject's card may never have reached this
+                    // transcript at all (a re-delivered ask after a
+                    // reconnect): fold the request's own view of the call in
+                    // first, so the card and the approval agree.
+                    if let Some(subject) = request
+                        .params
+                        .pointer("/subject/toolCall")
+                        .filter(|v| v.is_object())
+                    {
+                        if let Some(sid) = request
+                            .params
+                            .get("sessionId")
+                            .and_then(serde_json::Value::as_str)
+                        {
+                            t.core.fold_permission_tool_call(now, sid, subject);
+                        }
+                    }
                     let active_session = if is_active_tab {
                         t.core.active_session_id.clone()
                     } else {
@@ -8014,7 +8089,30 @@ impl Driver {
                 session_id,
                 result,
             } => match result {
-                Ok(()) => self.retire_closed_session(&instance_id, &session_id, now),
+                Ok(()) => {
+                    // V2 `session/close` ends THIS connection's holder. The
+                    // hub call above is what retired the conversation and
+                    // tombstoned it; this releases our own view on the bridge
+                    // (the TS client's follow-up request). Sent EAGERLY — the
+                    // frame leaves before the tab retires and closes its
+                    // socket — and best-effort: the conversation may already
+                    // be gone from the bridge.
+                    for conn in self
+                        .tabs
+                        .iter()
+                        .filter(|t| {
+                            t.core.active_session_id.as_deref() == Some(session_id.as_str())
+                                || t.target.as_deref() == Some(session_id.as_str())
+                        })
+                        .filter_map(|t| t.conn.as_ref().filter(|c| c.is_open()))
+                    {
+                        let _ = conn.request(
+                            "session/close",
+                            serde_json::json!({ "sessionId": session_id }),
+                        );
+                    }
+                    self.retire_closed_session(&instance_id, &session_id, now);
+                }
                 Err(e) => {
                     let msg = if e.status == Some(409) {
                         // A turn is in flight — stop it first (ADR-0006).
@@ -8752,6 +8850,7 @@ impl Driver {
                             t.notice = Some(TabNotice {
                                 session_id: sid,
                                 reason: rust_i18n::t!("notice.queueHeldReason").into_owned(),
+                                text: None,
                             });
                         }
                     }
@@ -11328,6 +11427,15 @@ fn notice_text(notice: &NoticeInfo) -> String {
     }
 }
 
+/// The V2 `notice` severities as toast levels (an unknown spelling is info).
+fn toast_level_of(severity: &str) -> protocol::toast::ToastLevel {
+    match severity {
+        "error" => protocol::toast::ToastLevel::Error,
+        "warning" => protocol::toast::ToastLevel::Warning,
+        _ => protocol::toast::ToastLevel::Info,
+    }
+}
+
 /// The toast a refused force-send raises. Every branch names what the user
 /// can do about it — a silent refusal is what reads as "the button is dead".
 fn force_send_refusal_text(reason: ForceSendRefusal) -> String {
@@ -13564,6 +13672,73 @@ mod tests {
         };
         assert_eq!(snap.own_running_session_count, 0, "the ended turn is no longer ours");
         assert_eq!(snap.running_session_count, 1, "the other client's turn still runs");
+    }
+
+    /// A failed turn must not read as a turn that merely stopped. The idle
+    /// snapshot's `stopReason: "error"` names why: the active tab gets the
+    /// standing banner (it outlasts any toast window) and an error toast, and
+    /// the same snapshot again — a reconnect replays it — raises nothing new.
+    #[tokio::test]
+    async fn a_failed_turn_snapshot_raises_a_standing_notice_once() {
+        let (mut d, _ev_rx) = driver_with_events();
+        let tab = d.open_tab("i1".to_string(), Some("s1".to_string()), "/w".to_string());
+        let t = d.tabs.iter_mut().find(|t| t.id == tab).unwrap();
+        t.core.conn_open = true;
+        t.core.active_session_id = Some("s1".to_string());
+        let notice = |d: &super::Driver| -> Option<super::TabNotice> {
+            super::Driver::tab_view(d.tab(tab).unwrap()).notice
+        };
+        let snapshot = |d: &mut super::Driver, error: Option<&str>| {
+            let turn = error.map(|error| protocol::acp_client::StateInfo {
+                stop_reason: Some("error".to_owned()),
+                error: Some(error.to_owned()),
+                ..protocol::acp_client::StateInfo::default()
+            });
+            d.handle_loop_event(
+                LoopEvent::StateUpdate {
+                    tab,
+                    session_id: "s1".to_string(),
+                    running: error.is_none(),
+                    turn,
+                },
+                0,
+            );
+        };
+
+        snapshot(&mut d, Some("provider refused the request"));
+        let banner = notice(&d).expect("the failure becomes the standing notice");
+        assert_eq!(banner.session_id, "s1");
+        assert_eq!(banner.reason, "provider refused the request");
+        let text = banner.text.expect("a ready line, no template");
+        assert!(text.ends_with("provider refused the request"), "{text}");
+        let toast = d.toast.current().expect("an error toast").clone();
+        assert_eq!(toast.level, protocol::toast::ToastLevel::Error);
+        assert!(toast.text.ends_with("provider refused the request"), "{}", toast.text);
+
+        // Dismissed, then the reconnect replays the very same failed
+        // snapshot: no banner, no second toast.
+        d.handle_cmd(super::UiCommand::DismissNotice, 0);
+        assert_eq!(notice(&d), None, "dismiss clears the notice");
+        snapshot(&mut d, Some("provider refused the request"));
+        assert_eq!(notice(&d), None, "the same failure is not re-raised");
+        assert_eq!(
+            d.toast.current().map(|t| t.id),
+            Some(toast.id),
+            "nor re-toasted"
+        );
+
+        // A new turn retires the failure banner; a different one raises again.
+        snapshot(&mut d, None);
+        assert!(d.tab(tab).unwrap().core.is_running, "the new turn runs");
+        assert_eq!(notice(&d), None, "starting a new turn clears the standing notice");
+        snapshot(&mut d, Some("context exceeded"));
+        assert_eq!(
+            notice(&d).map(|n| n.reason),
+            Some("context exceeded".to_owned())
+        );
+        // Starting another turn from any client also clears the active banner.
+        snapshot(&mut d, None);
+        assert_eq!(notice(&d), None);
     }
 
     /// A server-rejected prompt must not vanish silently — nor vanish at all

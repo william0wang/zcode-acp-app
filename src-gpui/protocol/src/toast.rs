@@ -7,12 +7,35 @@
 /// The auto-clear window (`TOAST_MS` in appStore.ts).
 pub const TOAST_MS: u64 = 4_000;
 
-/// One showing toast: an id (monotonic, also the stale-clear guard) and its
-/// text.
+/// One showing toast: an id (monotonic, also the stale-clear guard), its
+/// text, and how much attention it asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Toast {
     pub id: u64,
     pub text: String,
+    pub level: ToastLevel,
+}
+
+/// How much attention a toast asks for — the V2 `notice` severities
+/// (`info` / `warning` / `error`), and the driver's own calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastLevel {
+    Info,
+    Warning,
+    Error,
+}
+
+impl ToastLevel {
+    /// The auto-clear window. An error outlives an info line: a provider
+    /// refusal names its way out at the end, and four seconds is gone before
+    /// a user who looked away comes back.
+    fn window_ms(self) -> u64 {
+        match self {
+            ToastLevel::Info => TOAST_MS,
+            ToastLevel::Warning => 6_000,
+            ToastLevel::Error => 10_000,
+        }
+    }
 }
 
 /// notify()/dismissToast() with the timer factored into a deadline the
@@ -33,12 +56,19 @@ impl ToastState {
     /// notify(text): shows immediately, replacing any current toast; the new
     /// toast's own deadline replaces the old one's.
     pub fn notify(&mut self, now_ms: u64, text: &str) -> Toast {
+        self.notify_level(now_ms, text, ToastLevel::Info)
+    }
+
+    /// notify(text) at a severity: the level tints the strip and sets the
+    /// clear window.
+    pub fn notify_level(&mut self, now_ms: u64, text: &str, level: ToastLevel) -> Toast {
         self.next_id += 1;
         let toast = Toast {
             id: self.next_id,
             text: text.to_string(),
+            level,
         };
-        self.deadline_ms = now_ms.saturating_add(TOAST_MS);
+        self.deadline_ms = now_ms.saturating_add(level.window_ms());
         self.toast = Some(toast.clone());
         toast
     }
@@ -115,5 +145,24 @@ mod tests {
         let a = state.notify(0, "a");
         let b = state.notify(1, "b");
         assert!(b.id > a.id);
+    }
+
+    #[test]
+    fn an_error_toast_outlives_the_info_window() {
+        let mut state = ToastState::new();
+        let t = state.notify_level(0, "turn failed", ToastLevel::Error);
+        assert_eq!(t.level, ToastLevel::Error);
+        // The info window (4s) must not clear it…
+        assert!(!state.expire(TOAST_MS));
+        assert_eq!(state.current().unwrap().text, "turn failed");
+        // …its own 10s window does.
+        assert!(!state.expire(9_999));
+        assert!(state.expire(10_000));
+        assert_eq!(state.current(), None);
+
+        // A plain notify stays an info toast on the 4s window.
+        let t = state.notify(20_000, "info");
+        assert_eq!(t.level, ToastLevel::Info);
+        assert!(state.expire(24_000));
     }
 }

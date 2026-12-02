@@ -124,8 +124,9 @@ pub fn is_local_message_id(id: Option<&str>) -> bool {
 /// `_meta.zcode.replayMeta`) or an `_zcode/session/load_earlier` answer
 /// (top-level `replayMeta`). Field-level Optionals mirror the TS typeof
 /// guards at use sites; a missing or wrongly-typed field reads as absent.
-/// There is no running-state flag here: on V2 the `state_update` snapshot
-/// that precedes the resume answer owns it.
+/// The running state is owned by the `state_update` snapshot that precedes
+/// the resume answer; `turnActive` is the answer's own (fresher) word on it,
+/// read when a snapshot went missing.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ReplayMeta {
     pub cursor: Option<String>,
@@ -135,6 +136,8 @@ pub struct ReplayMeta {
     /// Preferred reconcile key over `totalMessages` (which drifts stale after
     /// turns watched live).
     pub last_message_id: Option<String>,
+    /// Bridge additive: whether a turn was running when the answer was built.
+    pub turn_active: Option<bool>,
 }
 
 fn opt_str(v: Option<&Value>) -> Option<String> {
@@ -154,6 +157,22 @@ fn raw_input_text(v: Option<&Value>) -> Option<String> {
 
 fn opt_bool(v: Option<&Value>) -> Option<bool> {
     v.and_then(Value::as_bool)
+}
+
+/// The `availableCommands` array as the bridge sends it — top-level on the
+/// `session/new` / `session/resume` answers (the only place a V2 attach gets
+/// it: the face sends no `available_commands_update`) and inside that V1-shaped
+/// notification alike. Entries without a string `name` are dropped; a
+/// non-array reads as the empty list.
+pub fn parse_slash_commands(v: Option<&Value>) -> Vec<SlashCommand> {
+    let arr = match v.and_then(Value::as_array) {
+        Some(arr) => arr,
+        None => return Vec::new(),
+    };
+    arr.iter()
+        .filter(|c| c.get("name").map(|n| n.is_string()).unwrap_or(false))
+        .filter_map(|c| serde_json::from_value::<SlashCommand>(c.clone()).ok())
+        .collect()
 }
 
 fn opt_u64(v: Option<&Value>) -> Option<u64> {
@@ -176,6 +195,7 @@ pub fn read_replay_meta(result: &Value) -> Option<ReplayMeta> {
         has_more: opt_bool(meta.get("hasMore")),
         total_messages: opt_u64(meta.get("totalMessages")),
         last_message_id: opt_str(meta.get("lastMessageId")),
+        turn_active: opt_bool(meta.get("turnActive")),
     })
 }
 
@@ -615,6 +635,7 @@ pub fn apply_one(
                 raw_name: opt_str(claude_meta.and_then(|c| c.get("toolName")))
                     .or_else(|| opt_str(rest.get("name"))),
                 raw_input: raw_input_text(rest.get("rawInput")),
+                partial_input: opt_str(zcode_meta.and_then(|z| z.get("partialInput"))),
                 fold_kind: fold,
                 diffs: if diffs.is_empty() { None } else { Some(diffs) },
             };
@@ -751,6 +772,11 @@ pub fn apply_one(
                             t.raw_input = Some(raw_input.clone());
                         }
                     }
+                    // The streaming arguments follow the model's own output:
+                    // the key present means set (to the string, or to none).
+                    if let Some(partial) = zcode_meta.and_then(|z| z.get("partialInput")) {
+                        t.partial_input = partial.as_str().map(str::to_owned);
+                    }
                     if has_content {
                         t.diffs = if diff_blocks.is_empty() {
                             None
@@ -821,17 +847,9 @@ pub fn apply_one(
         };
     }
     if kind == "available_commands_update" {
-        let list = rest.get("availableCommands").and_then(Value::as_array);
-        return match list {
+        return match rest.get("availableCommands") {
             None => ApplyPatch::Nothing,
-            Some(arr) => {
-                let commands: Vec<SlashCommand> = arr
-                    .iter()
-                    .filter(|c| c.get("name").map(|n| n.is_string()).unwrap_or(false))
-                    .filter_map(|c| serde_json::from_value::<SlashCommand>(c.clone()).ok())
-                    .collect();
-                ApplyPatch::AvailableCommands(commands)
-            }
+            Some(list) => ApplyPatch::AvailableCommands(parse_slash_commands(Some(list))),
         };
     }
     if kind == "compaction_update" {
@@ -1275,6 +1293,99 @@ mod tests {
         };
         assert_eq!(tc.detail, "result");
         assert!(tc.raw_input.is_some());
+    }
+
+    /// Streaming arguments (V2 `_meta.zcode.partialInput`): the card takes
+    /// the JSON received so far at creation and on every later update that
+    /// carries the key; the real `rawInput` fills in independently when it
+    /// lands (ports of the r7 `partialInput` cases).
+    #[test]
+    fn a_live_tool_card_follows_its_streaming_arguments() {
+        let mut msgs = Vec::new();
+        let mut ids = factory();
+        let update = |tool_call_id: &str, rest: &[(&str, Value)]| {
+            let mut map = serde_json::Map::new();
+            map.insert("toolCallId".to_owned(), json!(tool_call_id));
+            for (k, v) in rest {
+                map.insert((*k).to_owned(), v.clone());
+            }
+            SessionUpdate::with_rest("tool_call_update", map)
+        };
+        let zcode = |v: Value| json!({ "zcode": v });
+
+        // Created by the first streaming frame: only an id and a prefix.
+        apply_one(
+            &mut msgs,
+            &update(
+                "tc_stream",
+                &[
+                    ("title", json!("Bash")),
+                    ("status", json!("in_progress")),
+                    ("_meta", zcode(json!({ "partialInput": "{\"com" }))),
+                ],
+            ),
+            None,
+            &mut ids,
+            1,
+        );
+        let ChatPart::ToolCall(tc) = &msgs[0].parts[0] else {
+            panic!("tool card");
+        };
+        assert_eq!(tc.partial_input.as_deref(), Some("{\"com"));
+        assert!(tc.raw_input.is_none());
+
+        // A later frame grows it…
+        apply_one(
+            &mut msgs,
+            &update(
+                "tc_stream",
+                &[(
+                    "_meta",
+                    zcode(json!({ "partialInput": "{\"command\": \"ls\"}" })),
+                )],
+            ),
+            None,
+            &mut ids,
+            2,
+        );
+        let ChatPart::ToolCall(tc) = &msgs[0].parts[0] else {
+            panic!("tool card");
+        };
+        assert_eq!(tc.partial_input.as_deref(), Some("{\"command\": \"ls\"}"));
+
+        // …and the complete input fills `rawInput` beside it.
+        apply_one(
+            &mut msgs,
+            &update(
+                "tc_stream",
+                &[
+                    ("status", json!("completed")),
+                    ("rawInput", json!({ "command": "ls" })),
+                ],
+            ),
+            None,
+            &mut ids,
+            3,
+        );
+        let ChatPart::ToolCall(tc) = &msgs[0].parts[0] else {
+            panic!("tool card");
+        };
+        assert!(tc.raw_input.is_some());
+        // The key present but not a string clears the streaming copy.
+        apply_one(
+            &mut msgs,
+            &update(
+                "tc_stream",
+                &[("_meta", zcode(json!({ "partialInput": null })))],
+            ),
+            None,
+            &mut ids,
+            4,
+        );
+        let ChatPart::ToolCall(tc) = &msgs[0].parts[0] else {
+            panic!("tool card");
+        };
+        assert_eq!(tc.partial_input, None);
     }
 
     #[test]

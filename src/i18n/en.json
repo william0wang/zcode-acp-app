@@ -768,6 +768,7 @@
     "sendWhileLoading": "Still loading this session — the queued message sends when it finishes",
     "sendWhileDisconnected": "Not connected — the queued message sends after the reconnect",
     "promptRejected": "Message not sent — the server rejected it; the draft is back in the queue: {{reason}}",
+    "turnFailed": "The last turn failed: {{reason}}",
     "queueHeldReason": "the queue is paused with messages waiting — send or clear them first; this message waits in the queue",
     "queueRefused": "The server refused that queue action: {{reason}}",
     "backgroundStopFailed": "Couldn't stop the background work: {{reason}}",

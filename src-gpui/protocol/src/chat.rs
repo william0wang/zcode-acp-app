@@ -28,6 +28,11 @@ pub struct ToolCallPart {
     /// of an empty fold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_input: Option<String>,
+    /// Streaming arguments (V2 `_meta.zcode.partialInput`): the call's input
+    /// as the model is still writing it. Stands in for `raw_input` on a live
+    /// card; a completed card shows only the real `raw_input`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_input: Option<String>,
     /// Replay-only harness fold (`_meta.zcode.kind` on `histfold_`
     /// tool_calls, server 0.6.0): "context-handoff" | "tool-transcript".
     #[serde(default, skip_serializing_if = "Option::is_none")]

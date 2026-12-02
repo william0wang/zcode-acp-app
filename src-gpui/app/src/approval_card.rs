@@ -640,7 +640,11 @@ pub fn render_approval_card(
         .into_any_element()
 }
 
-/// The option list styled by kind (PermissionDialog.tsx `optionClass`).
+/// The option list styled by kind (PermissionDialog.tsx `optionClass`,
+/// `permissionOptions.ts`): "allow once" is the action, "allow always" the
+/// close second. A plain rejection is NEUTRAL — refusing is the safe turn,
+/// not a destructive one; "always reject", the one pick the agent remembers
+/// beyond this call, is the only option drawn in the danger colour.
 fn permission_option_buttons(
     p: &protocol::approval::PendingPermission,
     runtime: &ProtocolRuntime,
@@ -650,21 +654,13 @@ fn permission_option_buttons(
     let mut list = div().flex().flex_col().gap_2();
     for option in &p.options {
         let kind = option.kind.as_deref().unwrap_or("");
+        let id = || SharedString::from(format!("perm-{}-{}", p.request_id, slug(&option.option_id)));
         let mut button = match kind {
-            "allow_once" => Button::new(SharedString::from(format!("perm-{}-{}", p.request_id, slug(&option.option_id))))
-                .primary(),
-            "allow_always" | "allow_project" | "allow_session" => {
-                Button::new(SharedString::from(format!("perm-{}-{}", p.request_id, slug(&option.option_id))))
-                    .secondary()
-                    .outline()
-            }
-            k if k.starts_with("reject") => {
-                Button::new(SharedString::from(format!("perm-{}-{}", p.request_id, slug(&option.option_id))))
-                    .danger()
-                    .outline()
-            }
-            _ => Button::new(SharedString::from(format!("perm-{}-{}", p.request_id, slug(&option.option_id))))
-                .secondary(),
+            "allow_once" => Button::new(id()).primary(),
+            "allow_always" | "allow_project" | "allow_session" => Button::new(id()).secondary().outline(),
+            "reject_always" => Button::new(id()).danger().outline(),
+            // `reject_once`, an agent's own kind, an option without one.
+            _ => Button::new(id()).secondary(),
         };
         let label = option
             .name
@@ -710,12 +706,19 @@ const TOAST_MAX_LINES: usize = 4;
 
 /// The ephemeral toast strip (notify-toast semantics live in the driver):
 /// text (wrapped, up to [`TOAST_MAX_LINES`]) plus a dismiss control,
-/// rendered above the composer.
+/// rendered above the composer. The level tints the strip and leads with a
+/// glyph — a V2 error notice must not read like "downloaded x".
 pub fn render_toast_strip(
     runtime: &ProtocolRuntime,
-    text: &str,
+    toast: &protocol::toast::Toast,
     theme: &component::Theme,
 ) -> AnyElement {
+    use protocol::toast::ToastLevel;
+    let (background, glyph, glyph_color) = match toast.level {
+        ToastLevel::Info => (theme.title_bar, None, theme.foreground),
+        ToastLevel::Warning => (theme.warning.opacity(0.10), Some("⚠"), theme.warning_foreground),
+        ToastLevel::Error => (theme.danger.opacity(0.10), Some("✖"), theme.danger),
+    };
     div()
         .flex_none()
         .flex()
@@ -725,7 +728,18 @@ pub fn render_toast_strip(
         .py_1()
         .border_t_1()
         .border_color(theme.border)
-        .bg(theme.title_bar)
+        .bg(background)
+        .when_some(glyph, |this, glyph| {
+            this.child(
+                div()
+                    .id("toast-level")
+                    .test_support()
+                    .flex_none()
+                    .text_size(ui_text(12.))
+                    .text_color(glyph_color)
+                    .child(glyph.to_string()),
+            )
+        })
         .child(
             div()
                 .id("toast-text")
@@ -736,7 +750,7 @@ pub fn render_toast_strip(
                 .text_ellipsis()
                 .text_size(ui_text(12.))
                 .text_color(theme.foreground)
-                .child(text.to_string()),
+                .child(toast.text.clone()),
         )
         .child(
             Button::new("toast-dismiss")

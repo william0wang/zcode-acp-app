@@ -739,7 +739,7 @@ pub fn render_system_status_page(
     notice: Option<&crate::config_notice::ConfigNotice>,
     pending_restart: bool,
     restart_available: bool,
-    toast: Option<&str>,
+    toast: Option<&protocol::toast::Toast>,
     runtime: &ProtocolRuntime,
     cx: &App,
 ) -> AnyElement {
@@ -795,8 +795,8 @@ pub fn render_system_status_page(
         .when(pending_restart, |this| {
             this.child(render_restart_note(&theme, restart_available, runtime))
         })
-        .when_some(toast, |this, text| {
-            this.child(render_toast_strip(runtime, text, &theme))
+        .when_some(toast, |this, toast| {
+            this.child(render_toast_strip(runtime, toast, &theme))
         })
         .child(body)
         .into_any_element()

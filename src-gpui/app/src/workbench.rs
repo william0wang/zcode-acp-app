@@ -562,6 +562,9 @@ enum PartView {
         /// flight with no output yet (a sub-agent dispatch carries only its
         /// prompt until completion).
         raw_input: String,
+        /// The arguments as they stream (V2 `partialInput`): the body while
+        /// the call is live and has neither output nor `rawInput` yet.
+        partial_input: String,
         expanded: bool,
         /// The ACP source blocks — the sync point's cheap change key for
         /// recomputing `diffs`.
@@ -710,6 +713,7 @@ fn new_part_view(part: &ChatPart, role: ChatRole, cx: &mut Context<Workbench>) -
             fold_kind: tc.fold_kind.clone(),
             kind: tc.kind.clone(),
             raw_input: tc.raw_input.clone().unwrap_or_default(),
+            partial_input: tc.partial_input.clone().unwrap_or_default(),
             expanded: false,
             diff_src: tc.diffs.clone().unwrap_or_default(),
             diffs: blocks_of(tc.diffs.as_deref().unwrap_or(&[])),
@@ -1534,6 +1538,7 @@ fn sync_part_view(view: &mut PartView, part: &ChatPart, cx: &mut Context<Workben
                 detail,
                 fold_kind,
                 raw_input,
+                partial_input,
                 diff_src,
                 diffs,
                 ..
@@ -1548,6 +1553,7 @@ fn sync_part_view(view: &mut PartView, part: &ChatPart, cx: &mut Context<Workben
                 && *detail == tc.detail
                 && *fold_kind == tc.fold_kind
                 && *raw_input == tc.raw_input.as_deref().unwrap_or("")
+                && *partial_input == tc.partial_input.as_deref().unwrap_or("")
                 && diff_src.as_slice() == new_diffs
             {
                 return false;
@@ -1558,6 +1564,7 @@ fn sync_part_view(view: &mut PartView, part: &ChatPart, cx: &mut Context<Workben
             *detail = tc.detail.clone();
             *fold_kind = tc.fold_kind.clone();
             *raw_input = tc.raw_input.clone().unwrap_or_default();
+            *partial_input = tc.partial_input.clone().unwrap_or_default();
             // The LCS only re-runs when the source blocks changed (plain
             // Vec compare — no diffing to decide whether to diff).
             *diff_src = new_diffs.to_vec();
@@ -3906,19 +3913,18 @@ impl Workbench {
         {
             return self.render_token_guide(path, preview, error.as_deref(), cx);
         }
-        let toast = self.snap.toast.as_ref().map(|t| t.text.clone());
-        // The tab's standing notice (a rejected prompt's reason; TS `notice`
-        // on that path). Resolved at paint, so a locale switch repaints it.
-        let notice = self
-            .tab
-            .as_ref()
-            .and_then(|t| t.notice.as_ref())
-            .map(|n| {
+        let toast = self.snap.toast.clone();
+        // The tab's standing notice (a rejected prompt's reason, a failed
+        // turn's; TS `notice` on those paths). Resolved at paint, so a locale
+        // switch repaints it.
+        let notice = self.tab.as_ref().and_then(|t| t.notice.as_ref()).map(|n| {
+            n.text.clone().unwrap_or_else(|| {
                 crate::i18n::fill(
                     &t!("notice.promptRejected"),
                     &[("reason", n.reason.as_str())],
                 )
-            });
+            })
+        });
         // The chat stack (everything above the terminal dock): tab strip,
         // plan bar, scroller, notice, toast, composer — the v_resizable
         // split's top panel while the terminal is open.
@@ -3950,9 +3956,10 @@ impl Workbench {
                 this.child(render_notice_banner(&runtime, &text, &theme))
             })
             // The ephemeral toast strip (notify-toast semantics: approval
-            // requested in a non-active session, attachment notices…).
-            .when_some(toast, |this, text| {
-                this.child(render_toast_strip(&runtime, &text, &theme))
+            // requested in a non-active session, attachment notices…),
+            // tinted by its level.
+            .when_some(toast, |this, toast| {
+                this.child(render_toast_strip(&runtime, &toast, &theme))
             })
             .child(self.render_composer(cx));
         // The active tab's terminal dock: per-tab open flag, per-tab shell
@@ -8363,6 +8370,7 @@ fn render_tool_card(
         fold_kind,
         kind,
         raw_input,
+        partial_input,
         expanded,
         diff_src: _,
         diffs,
@@ -8531,11 +8539,15 @@ fn render_tool_card(
         }
         // A live call with no output yet: the input is all there is to show —
         // a sub-agent dispatch streams nothing until it finishes, so without
-        // this its expanded card is an empty fold (TS `liveInput`).
+        // this its expanded card is an empty fold (TS `liveInput`). While
+        // the arguments themselves are still streaming (V2 `partialInput`)
+        // the JSON received so far stands in for them.
         let body_text = if !detail.is_empty() {
             detail.clone()
         } else if live && !raw_input.is_empty() {
             raw_input.clone()
+        } else if live && !partial_input.is_empty() {
+            partial_input.clone()
         } else if live {
             format!("{}…", t!("chat.activityRunning"))
         } else {
@@ -10207,6 +10219,7 @@ mod display_unit_tests {
             fold_kind: None,
             kind: None,
             raw_input: String::new(),
+            partial_input: String::new(),
             expanded: false,
             diff_src: Vec::new(),
             diffs: Vec::new(),
@@ -11065,7 +11078,11 @@ mod ui_tests {
         });
         let with_toast = |text: String| {
             let mut snap = connected_snapshot();
-            snap.toast = Some(protocol::toast::Toast { id: 1, text });
+            snap.toast = Some(protocol::toast::Toast {
+                id: 1,
+                text,
+                level: protocol::toast::ToastLevel::Info,
+            });
             snap
         };
         let (handle, wb, _rt) = cx.update(|cx| open(cx, with_toast("short".to_string()), 600.));
@@ -11137,6 +11154,7 @@ mod ui_tests {
                 notice: reason.map(|reason| crate::runtime::TabNotice {
                     session_id: "sess_1".to_string(),
                     reason: reason.to_string(),
+                    text: None,
                 }),
             });
             snap

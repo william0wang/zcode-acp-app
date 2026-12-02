@@ -507,9 +507,23 @@ async fn state_update_derives_the_running_state_and_the_idle_block() {
             },
         },
     }));
+    // A failed turn's idle snapshot: the reason rides `error.message`.
+    ws.server(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s",
+            "update": {
+                "sessionUpdate": "state_update",
+                "state": "idle",
+                "stopReason": "error",
+                "error": { "message": "provider refused the request" },
+            },
+        },
+    }));
     clock.advance(0).await;
     let states = handlers.states_seen.lock().unwrap();
-    assert_eq!(states.len(), 4);
+    assert_eq!(states.len(), 5);
     assert_eq!(states[0].0, "s");
     assert!(!states[0].1);
     let turn = states[0].2.clone().expect("turn block on idle");
@@ -518,6 +532,7 @@ async fn state_update_derives_the_running_state_and_the_idle_block() {
     assert_eq!(turn.llm_ms, Some(1000.0));
     assert_eq!(turn.stop_reason.as_deref(), Some("end_turn"));
     assert!(turn.loading.is_none());
+    assert!(turn.error.is_none(), "a plain end carries no error");
     assert_eq!(states[1].1, true);
     assert!(states[1].2.is_none());
     assert_eq!(states[2].1, true);
@@ -526,8 +541,12 @@ async fn state_update_derives_the_running_state_and_the_idle_block() {
     let loading = states[3].2.clone().expect("loading block");
     assert_eq!(loading.loading, Some(json!({ "stage": "resume" })));
     assert!(loading.usage.is_none());
+    assert!(!states[4].1);
+    let failed = states[4].2.clone().expect("turn block on the failed idle");
+    assert_eq!(failed.stop_reason.as_deref(), Some("error"));
+    assert_eq!(failed.error.as_deref(), Some("provider refused the request"));
     // Every snapshot still reaches on_update (it rides the same frames).
-    assert_eq!(handlers.updates.lock().unwrap().len(), 4);
+    assert_eq!(handlers.updates.lock().unwrap().len(), 5);
 }
 
 #[tokio::test]
@@ -701,6 +720,9 @@ fn replay_meta_and_attach_parsing() {
     assert_eq!(attach.current_mode_id.as_deref(), Some("plan"));
     assert_eq!(attach.config_options.len(), 2);
     assert!(attach.replay.is_some());
+    // The slash commands ride the answer — a V2 attach has no other source.
+    assert_eq!(attach.available_commands.len(), 1);
+    assert_eq!(attach.available_commands[0].name, "compact");
 
     // A load_earlier answer keeps its metadata top-level.
     assert_eq!(
@@ -712,10 +734,21 @@ fn replay_meta_and_attach_parsing() {
     let created = parse_session_new_result(&json!({
         "sessionId": "sess_2",
         "configOptions": [],
+        "availableCommands": [{ "name": "init" }, { "name": 7 }, "junk"],
     }));
     assert_eq!(created.session_id.as_deref(), Some("sess_2"));
     assert_eq!(created.current_mode_id, None);
     assert!(created.replay.is_none());
+    assert_eq!(created.available_commands.len(), 1, "nameless entries drop");
+    assert_eq!(created.available_commands[0].name, "init");
+
+    // A missing or non-array list reads as empty, never as an error.
+    assert!(parse_session_new_result(&json!({ "sessionId": "s" }))
+        .available_commands
+        .is_empty());
+    assert!(parse_session_new_result(&json!({ "availableCommands": "nope" }))
+        .available_commands
+        .is_empty());
 
     // Absent replayMeta decodes as None (older bridges).
     assert!(read_replay_meta(&json!({})).is_none());
