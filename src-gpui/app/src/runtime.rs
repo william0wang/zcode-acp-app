@@ -412,12 +412,6 @@ pub enum UiCommand {
     /// Toggle how prompts sent during a turn are delivered: `true` = guide
     /// into the running turn, `false` = queue (`_zcode/queue/setMode`).
     QueueSetFollowupMode { guide: bool },
-    /// Apply model/mode configuration to queued items (`_zcode/queue/applyConfig`).
-    QueueApplyConfig {
-        queue_item_ids: Vec<String>,
-        model_selection: Option<serde_json::Value>,
-        mode: Option<String>,
-    },
     /// Answer the held-queue choice dialog: `Some(disposition)` sends the held
     /// draft carrying `heldQueueDisposition` + `expectedHeldQueueItemIds`;
     /// `None` cancels the dialog and returns the draft to the composer.
@@ -1195,9 +1189,6 @@ pub struct TabView {
     pub server_queue_meta: ServerQueueMetaView,
     /// Active in-place queue edit state for the active session, if any.
     pub queue_editing: Option<QueueEditingView>,
-    /// This desktop driver's stable editor id for `_zcode/queue/lockEdit` and
-    /// identifying locks held by this window vs another device.
-    pub queue_editor_id: String,
     /// Open held-queue choice modal when a send landed on a paused queue with
     /// waiting items (`InputRouting::Choice` / `heldQueueDispositionRequired`).
     pub held_queue_choice: Option<HeldQueueChoiceView>,
@@ -2543,6 +2534,11 @@ struct HeldQueueChoiceState {
     session_id: String,
     draft: PromptDraft,
     queue_item_ids: Vec<String>,
+    /// True when opened from a server rejection (`Held` / `HeldStale`) before
+    /// the accompanying `refresh_server_queue` response landed; the next fresh
+    /// queue view replaces `queue_item_ids` once so the dialog displays and
+    /// confirms against the real waiting items instead of a stale/empty cache.
+    awaiting_queue_refresh: bool,
 }
 
 struct Tab {
@@ -8068,7 +8064,7 @@ impl Driver {
                 if let Some(t) = self.tab_mut(tab) {
                     t.core.on_queue_view(now, &session_id, &view);
                 }
-                self.after_queue_view_updated(tab, &session_id);
+                self.after_queue_view_updated(tab, &session_id, true);
             }
             LoopEvent::QueueResult {
                 tab,
@@ -8077,6 +8073,7 @@ impl Driver {
                 command,
             } => {
                 let mut toast_text = None;
+                let view_updated = result.is_ok();
                 if let Some(t) = self.tab_mut(tab) {
                     match result {
                         Ok(value) => t.core.on_queue_result(now, &session_id, &value),
@@ -8095,7 +8092,7 @@ impl Driver {
                         },
                     }
                 }
-                self.after_queue_view_updated(tab, &session_id);
+                self.after_queue_view_updated(tab, &session_id, view_updated);
                 if let Some(text) = toast_text {
                     self.toast.notify(now, &text);
                 }
@@ -8110,6 +8107,7 @@ impl Driver {
                 let mut prefill = None;
                 let mut toast_text = None;
                 let editor_id = self.queue_editor_id.clone();
+                let view_updated = result.is_ok();
                 if let Some(t) = self.tab_mut(tab) {
                     match result {
                         Ok(value) => {
@@ -8166,7 +8164,7 @@ impl Driver {
                         }
                     }
                 }
-                self.after_queue_view_updated(tab, &session_id);
+                self.after_queue_view_updated(tab, &session_id, view_updated);
                 if let Some(draft) = prefill {
                     let _ = self.ev_tx.send(RuntimeEvent::ComposerPrefill(draft));
                 }
@@ -8185,6 +8183,7 @@ impl Driver {
                 let mut prefill = None;
                 let mut toast_text = None;
                 let mut fallback_send = None;
+                let view_updated = result.is_ok();
                 if let Some(t) = self.tab_mut(tab) {
                     let matches = t.queue_editing.as_ref().is_some_and(|e| {
                         e.seq == seq
@@ -8253,7 +8252,7 @@ impl Driver {
                         }
                     }
                 }
-                self.after_queue_view_updated(tab, &session_id);
+                self.after_queue_view_updated(tab, &session_id, view_updated);
                 if let Some(new_msg) = fallback_send {
                     self.submit_normal_prompt_on_tab(tab, now, new_msg, Vec::new());
                 }
@@ -8269,6 +8268,8 @@ impl Driver {
                     self.cancel_queue_edit_on_tab(tab);
                     if let Some(t) = self.tab_mut(tab) {
                         t.held_choice = None;
+                        t.change_detail = None;
+                        t.change_detail_seq = t.change_detail_seq.wrapping_add(1);
                         // A new session attaches with no history; the core
                         // resets the tab's view and re-reads the fresh
                         // session's (empty) server queue.
@@ -8386,6 +8387,7 @@ impl Driver {
                                             queue_item_ids: t
                                                 .core
                                                 .held_queue_item_ids(&req.session_id),
+                                            awaiting_queue_refresh: true,
                                         });
                                         t.core.refresh_server_queue(&req.session_id);
                                     }
@@ -8404,6 +8406,7 @@ impl Driver {
                                             queue_item_ids: t
                                                 .core
                                                 .held_queue_item_ids(&req.session_id),
+                                            awaiting_queue_refresh: true,
                                         });
                                         t.core.refresh_server_queue(&req.session_id);
                                     }
@@ -9315,15 +9318,25 @@ impl Driver {
 
     // ---- commands ----
 
-    /// Puts a server-queue command on the active tab's wire (`_zcode/queue/
     /// After a queue view update lands on `tab`: confirm `lock_seen` when our
-    /// active edit lock appears on the view, and release any orphan lock our
-    /// editor id still holds on an item we are not actively editing.
-    fn after_queue_view_updated(&mut self, tab: u64, session_id: &str) {
+    /// active edit lock appears on the view, backfill an open held-queue
+    /// dialog's item ids once its accompanying refresh settles, and release
+    /// any orphan lock our editor id still holds on an item we are not actively
+    /// editing.
+    fn after_queue_view_updated(&mut self, tab: u64, session_id: &str, view_updated: bool) {
         let editor_id = self.queue_editor_id.clone();
         let Some(t) = self.tab_mut(tab) else {
             return;
         };
+        if view_updated {
+            let latest_ids = t.core.held_queue_item_ids(session_id);
+            if let Some(choice) = t.held_choice.as_mut() {
+                if choice.session_id == session_id && choice.awaiting_queue_refresh {
+                    choice.queue_item_ids = latest_ids;
+                    choice.awaiting_queue_refresh = false;
+                }
+            }
+        }
         let items: Vec<(String, bool)> = t
             .core
             .server_queues
@@ -9402,6 +9415,7 @@ impl Driver {
                             session_id: sid.clone(),
                             draft,
                             queue_item_ids: t.core.held_queue_item_ids(&sid),
+                            awaiting_queue_refresh: false,
                         });
                     }
                 }
@@ -9642,22 +9656,11 @@ impl Driver {
                                 text,
                                 images,
                             }));
-                        } else if !images.is_empty() {
-                            // Upstream in-place queue edit is text-only: keep
-                            // editing mode open and return the draft.
-                            self.toast.notify_level(
-                                now,
-                                &t!("chat.queueEditNoImages"),
-                                protocol::toast::ToastLevel::Warning,
-                            );
-                            let _ = self.ev_tx.send(RuntimeEvent::ComposerPrefill(PromptDraft {
-                                text,
-                                images,
-                            }));
                         } else {
                             let mut still_valid = false;
                             let mut submitted = false;
                             let mut refusal = None;
+                            let has_images = !images.is_empty();
                             if let Some(t) = self.tab_mut(tab_id) {
                                 let item = t
                                     .core
@@ -9673,7 +9676,12 @@ impl Driver {
                                 let lock_lost =
                                     editing.lock_seen && item.is_some_and(|i| !i.edit_locked);
                                 still_valid = item.is_some() && !lock_theirs && !lock_lost;
-                                if still_valid {
+                                if !still_valid {
+                                    // Target disappeared or lock changed hands:
+                                    // leave edit mode and post as a new message
+                                    // (images included).
+                                    t.queue_editing = None;
+                                } else if !has_images {
                                     if t.core.queue_edit_in_place(
                                         &editing.session_id,
                                         &editing.queue_item_id,
@@ -9696,14 +9704,23 @@ impl Driver {
                                                 .unwrap_or_else(|| "queueEdit".to_owned()),
                                         );
                                     }
-                                } else {
-                                    // Target disappeared or lock changed hands:
-                                    // leave edit mode and post as a new message.
-                                    t.queue_editing = None;
                                 }
                             }
                             if !still_valid {
-                                self.submit_normal_prompt_on_tab(tab_id, now, text, Vec::new());
+                                self.submit_normal_prompt_on_tab(tab_id, now, text, images);
+                            } else if has_images {
+                                // Upstream in-place queue edit is text-only:
+                                // keep editing mode open and return the draft.
+                                self.toast.notify_level(
+                                    now,
+                                    &t!("chat.queueEditNoImages"),
+                                    protocol::toast::ToastLevel::Warning,
+                                );
+                                let _ =
+                                    self.ev_tx.send(RuntimeEvent::ComposerPrefill(PromptDraft {
+                                        text,
+                                        images,
+                                    }));
                             } else if !submitted {
                                 let _ = self.ev_tx.send(RuntimeEvent::ComposerPrefill(
                                     PromptDraft {
@@ -9750,20 +9767,6 @@ impl Driver {
             UiCommand::QueueSetFollowupMode { guide } => {
                 self.run_queue_command(now, Some("setFollowupMode"), |core, sid| {
                     core.queue_set_followup_mode(sid, guide)
-                });
-            }
-            UiCommand::QueueApplyConfig {
-                queue_item_ids,
-                model_selection,
-                mode,
-            } => {
-                self.run_queue_command(now, Some("queueEdit"), |core, sid| {
-                    core.queue_apply_config(
-                        sid,
-                        &queue_item_ids,
-                        model_selection,
-                        mode.as_deref(),
-                    )
                 });
             }
             UiCommand::QueueReleaseEdit { queue_item_id } => {
@@ -11475,7 +11478,6 @@ impl Driver {
             server_queue,
             server_queue_meta,
             queue_editing: tab.active_queue_editing(&tab.queue_editor_id),
-            queue_editor_id: tab.queue_editor_id.clone(),
             held_queue_choice: tab.active_held_choice(),
             background: tab
                 .core
@@ -11570,11 +11572,14 @@ impl Driver {
                 mix(view.items.len() as u64, &mut sig);
                 for item in &view.items {
                     mix(fold_str(&item.queue_item_id), &mut sig);
-                    mix(item.text.as_ref().map(|t| t.len() as u64).unwrap_or(u64::MAX), &mut sig);
+                    mix(
+                        item.text.as_deref().map(fold_str).unwrap_or(u64::MAX),
+                        &mut sig,
+                    );
                     mix(
                         item.dispatch_state
-                            .as_ref()
-                            .map(|s| s.len() as u64)
+                            .as_deref()
+                            .map(fold_str)
                             .unwrap_or(u64::MAX),
                         &mut sig,
                     );
@@ -15980,6 +15985,164 @@ mod tests {
             }
             _ => panic!("expected ComposerPrefill on cancel"),
         }
+    }
+
+    /// Regression checks for three server-queue driver edge cases:
+    /// 1. A `Held` rejection arriving against a stale/empty local queue cache
+    ///    backfills `held_choice.queue_item_ids` once the accompanying queue
+    ///    refresh lands (without mutating an already-settled dialog).
+    /// 2. When an in-place edit target disappears, submitting with images falls
+    ///    back to a normal send carrying the images instead of refusing them.
+    /// 3. Equal-length rewrites of a queued item's text change `fingerprint()`.
+    #[tokio::test]
+    async fn queue_edge_cases_refresh_held_ids_fallback_images_and_equal_length_fingerprint() {
+        let (mut d, _ev_rx) = driver_with_events();
+        let tab = connected_tab(&mut d, "i1", "s1");
+
+        // (1) Local queue cache is empty -> send goes straight on the wire ->
+        // server rejects with `heldQueueDispositionRequired` -> refresh fills ids.
+        d.handle_cmd(
+            super::UiCommand::SendPrompt {
+                text: "need choice".to_string(),
+                images: vec![],
+            },
+            0,
+        );
+        let req = match d.tab_mut(tab).unwrap().core.take_wire().pop() {
+            Some(super::WireRequest::Prompt(req)) => req,
+            other => panic!("expected prompt wire request, got {other:?}"),
+        };
+        d.handle_loop_event(
+            LoopEvent::PromptResult {
+                tab,
+                req,
+                result: Err(protocol::acp_client::AcpRequestError(
+                    "held".to_string(),
+                    Some(serde_json::json!({ "reasonCode": "heldQueueDispositionRequired" })),
+                    None,
+                )),
+            },
+            1,
+        );
+        assert!(
+            super::Driver::tab_view(d.tab(tab).unwrap())
+                .held_queue_choice
+                .as_ref()
+                .expect("dialog opened")
+                .queue_item_ids
+                .is_empty(),
+            "before refresh settles, cache has no ids yet"
+        );
+        let _ = d.tab_mut(tab).unwrap().core.take_wire();
+        // Refresh returns the real waiting items: dialog backfills once.
+        d.handle_loop_event(
+            LoopEvent::QueueResult {
+                tab,
+                session_id: "s1".to_string(),
+                result: Ok(serde_json::json!({
+                    "view": queue_view("choice", &[("q_x", "first"), ("q_y", "second")], None)
+                })),
+                command: false,
+            },
+            2,
+        );
+        assert_eq!(
+            super::Driver::tab_view(d.tab(tab).unwrap())
+                .held_queue_choice
+                .as_ref()
+                .unwrap()
+                .queue_item_ids,
+            vec!["q_x".to_string(), "q_y".to_string()]
+        );
+        // A later unrelated push must not silently rewrite the confirmed list.
+        d.handle_loop_event(
+            LoopEvent::QueueChanged {
+                tab,
+                session_id: "s1".to_string(),
+                view: queue_view("choice", &[("q_x", "first"), ("q_z", "third")], None),
+            },
+            3,
+        );
+        assert_eq!(
+            super::Driver::tab_view(d.tab(tab).unwrap())
+                .held_queue_choice
+                .as_ref()
+                .unwrap()
+                .queue_item_ids,
+            vec!["q_x".to_string(), "q_y".to_string()]
+        );
+        d.handle_cmd(
+            super::UiCommand::AnswerHeldQueueChoice { disposition: None },
+            4,
+        );
+
+        // (3) Equal-length text rewrite changes the snapshot fingerprint.
+        d.handle_loop_event(
+            LoopEvent::QueueChanged {
+                tab,
+                session_id: "s1".to_string(),
+                view: queue_view("queue", &[("q_1", "fix foo")], None),
+            },
+            5,
+        );
+        let sig_before = d.fingerprint();
+        d.handle_loop_event(
+            LoopEvent::QueueChanged {
+                tab,
+                session_id: "s1".to_string(),
+                view: queue_view("queue", &[("q_1", "fix bar")], None),
+            },
+            6,
+        );
+        assert_ne!(
+            sig_before,
+            d.fingerprint(),
+            "equal-length queue item text change must repaint"
+        );
+
+        // (2) In-place edit target disappears: submitting with an image exits
+        // edit mode and sends as a normal prompt carrying the image.
+        let editor_id = d.queue_editor_id.clone();
+        d.tab_mut(tab).unwrap().queue_editing = Some(super::QueueEditingState {
+            session_id: "s1".to_string(),
+            queue_item_id: "q_gone".to_string(),
+            phase: super::QueueEditPhase::Editing,
+            lock_seen: true,
+            seq: 1,
+            original_text: "old".to_string(),
+        });
+        // Queue becomes idle & empty so the image prompt goes straight out.
+        d.handle_loop_event(
+            LoopEvent::QueueChanged {
+                tab,
+                session_id: "s1".to_string(),
+                view: queue_view("startNow", &[], None),
+            },
+            7,
+        );
+        let _ = d.tab_mut(tab).unwrap().core.take_wire();
+        let img = protocol::chat::AttachmentDraft {
+            mime_type: "image/png".to_string(),
+            data: "AAAA".to_string(),
+        };
+        d.handle_cmd(
+            super::UiCommand::SendPrompt {
+                text: "fresh prompt with pic".to_string(),
+                images: vec![img],
+            },
+            8,
+        );
+        assert!(
+            super::Driver::tab_view(d.tab(tab).unwrap())
+                .queue_editing
+                .is_none(),
+            "stale edit mode must clear on fallback send"
+        );
+        let sent = d.tab_mut(tab).unwrap().core.take_wire();
+        assert!(
+            sent.iter().any(|w| matches!(w, super::WireRequest::Prompt(p) if p.prompt.len() == 2)),
+            "expected normal prompt with text + image blocks, got {sent:?}"
+        );
     }
 
     /// A dead backend revives instead of retrying forever: once a tab has

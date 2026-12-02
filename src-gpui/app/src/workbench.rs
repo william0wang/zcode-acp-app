@@ -11508,7 +11508,6 @@ mod ui_tests {
                 server_queue: Vec::new(),
                 server_queue_meta: crate::runtime::ServerQueueMetaView::default(),
                 queue_editing: None,
-                queue_editor_id: String::new(),
                 held_queue_choice: None,
                 background: Vec::new(),
                 has_more: false,
@@ -12212,7 +12211,6 @@ mod ui_tests {
             server_queue: Vec::new(),
             server_queue_meta: crate::runtime::ServerQueueMetaView::default(),
             queue_editing: None,
-            queue_editor_id: String::new(),
             held_queue_choice: None,
             background: Vec::new(),
             has_more: false,
@@ -12870,7 +12868,6 @@ mod ui_tests {
             server_queue: Vec::new(),
             server_queue_meta: crate::runtime::ServerQueueMetaView::default(),
             queue_editing: None,
-            queue_editor_id: String::new(),
             held_queue_choice: None,
             background: Vec::new(),
             has_more: false,
@@ -13056,7 +13053,6 @@ mod ui_tests {
             edit_lock_editor_id: Some("gpui-self".to_string()),
             attachments_count: 0,
         }];
-        view.queue_editor_id = "gpui-self".to_string();
         view.queue_editing = Some(crate::runtime::QueueEditingView {
             session_id: "sess_1".to_string(),
             queue_item_id: "q_1".to_string(),
