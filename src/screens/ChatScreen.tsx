@@ -476,8 +476,8 @@ export function ChatScreen() {
       )}
 
       {noticeText && (
-        <div className="flex items-center justify-between gap-2 bg-hover px-4 py-1.5 text-xs text-dim">
-          <span className="truncate">{noticeText}</span>
+        <div className="flex items-start justify-between gap-2 bg-hover px-4 py-1.5 text-xs text-dim">
+          <span className="line-clamp-3 break-words">{noticeText}</span>
           <button onClick={dismissNotice} className="shrink-0 text-faint">
             ✕
           </button>

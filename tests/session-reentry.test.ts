@@ -474,3 +474,170 @@ test("V2 session/resume restores running state, pagination, cache reconcile, con
   expect(state().configOptions.map((o) => o.id)).toEqual(["mode", "thought"]);
   expect(state().currentModeId).toBe("plan");
 });
+
+test("V2 state_update running outranks stale replayMeta.turnActive:false and surfaces turn-error notices", async () => {
+  const { store, ws } = await attach("sess_v2_state_wins");
+  const state = () => store.getState();
+  const has = (needle: string) =>
+    state().messages.some((m) => JSON.stringify(m.parts).includes(needle));
+  const v2Meta = (lastMessageId: string, totalMessages: number, turnActive: boolean) => ({
+    _meta: {
+      zcode: {
+        replayMeta: {
+          cursor: "c_state",
+          hasMore: false,
+          totalMessages,
+          lastMessageId,
+          turnActive,
+        },
+      },
+    },
+  });
+
+  // Initial load: settled idle view.
+  replayChunk(ws, "sess_v2_state_wins", "Done", { messageId: "mid_sw_1" });
+  ws.settleLoad(v2Meta("mid_sw_1", 1, false));
+  await vi.waitFor(() => expect(state().loadingSession).toBe(false));
+  await flush();
+  expect(state().isRunning).toBe(false);
+
+  // Re-entry while a compaction or turn is active: the bridge sends V2
+  // `state_update { state: "running" }` during the resume flight while
+  // `replayMeta.turnActive` is still false. Must NOT treat as unchanged and
+  // must keep `isRunning === true`.
+  void state().loadSession("sess_v2_state_wins");
+  await vi.waitFor(() => expect(ws.loads().length).toBe(2));
+  ws.server({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId: "sess_v2_state_wins",
+      update: { sessionUpdate: "state_update", state: "_zcode_loading", loading: { stage: "resume" } },
+    },
+  });
+  ws.server({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId: "sess_v2_state_wins",
+      update: { sessionUpdate: "state_update", state: "running" },
+    },
+  });
+  ws.settleLoad(v2Meta("mid_sw_1", 1, false));
+  // Because turnActive resolved true from state_update, a tail replay follows.
+  await vi.waitFor(() => expect(ws.loads().length).toBe(3));
+  replayChunk(ws, "sess_v2_state_wins", "Done", { messageId: "mid_sw_1" });
+  replayChunk(ws, "sess_v2_state_wins", "Live", { messageId: "mid_sw_2" });
+  ws.server({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId: "sess_v2_state_wins",
+      update: { sessionUpdate: "state_update", state: "running" },
+    },
+  });
+  ws.settleLoad(v2Meta("mid_sw_2", 2, false));
+  await vi.waitFor(() => expect(state().loadingSession).toBe(false));
+  await flush();
+  expect(has("Live")).toBe(true);
+  expect(state().isRunning).toBe(true);
+  expect(state().sessionStates["sess_v2_state_wins"]?.running).toBe(true);
+
+  // Turn fails with an error reason: surface it in `notice`, then clear when
+  // the next turn starts.
+  ws.server({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId: "sess_v2_state_wins",
+      update: {
+        sessionUpdate: "state_update",
+        state: "idle",
+        stopReason: "error",
+        error: { message: "upstream 502" },
+      },
+    },
+  });
+  await flush();
+  expect(state().isRunning).toBe(false);
+  expect(state().notice).toBe("turn failed: upstream 502");
+
+  ws.server({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId: "sess_v2_state_wins",
+      update: { sessionUpdate: "state_update", state: "running" },
+    },
+  });
+  await flush();
+  expect(state().isRunning).toBe(true);
+  expect(state().notice).toBeNull();
+});
+
+test("an incomplete assistant tail (in-progress tool call) forces a tail replay even when lastMessageId matches", async () => {
+  const { store, ws } = await attach("sess_tail_inc");
+  const state = () => store.getState();
+  const v2Meta = (lastMessageId: string, totalMessages: number) => ({
+    _meta: {
+      zcode: {
+        replayMeta: {
+          cursor: "c_inc",
+          hasMore: false,
+          totalMessages,
+          lastMessageId,
+          turnActive: false,
+        },
+      },
+    },
+  });
+
+  // Initial load leaves an assistant message with an in_progress tool card.
+  replayChunk(ws, "sess_tail_inc", "Running tool", { messageId: "mid_inc_1" });
+  ws.server({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId: "sess_tail_inc",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc_1",
+        title: "Bash",
+        status: "in_progress",
+      },
+      _meta: { zcode: { mid: "stored_tc" } },
+    },
+  });
+  ws.settleLoad(v2Meta("mid_inc_1", 1));
+  await vi.waitFor(() => expect(state().loadingSession).toBe(false));
+  await flush();
+
+  // Re-entry with identical lastMessageId and turnActive:false: must NOT take
+  // the unchanged shortcut because the tool card is still in_progress.
+  void state().loadSession("sess_tail_inc");
+  await vi.waitFor(() => expect(ws.loads().length).toBe(2));
+  ws.settleLoad(v2Meta("mid_inc_1", 1));
+  await vi.waitFor(() => expect(ws.loads().length).toBe(3));
+  replayChunk(ws, "sess_tail_inc", "Running tool", { messageId: "mid_inc_1" });
+  ws.server({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId: "sess_tail_inc",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc_1",
+        title: "Bash",
+        status: "completed",
+      },
+      _meta: { zcode: { mid: "stored_tc" } },
+    },
+  });
+  ws.settleLoad(v2Meta("mid_inc_1", 1));
+  await vi.waitFor(() => expect(state().loadingSession).toBe(false));
+  await flush();
+  const toolPart = state()
+    .messages.flatMap((m) => m.parts)
+    .find((p) => p.type === "tool-call" && p.toolCallId === "tc_1");
+  expect(toolPart?.type === "tool-call" && toolPart.status).toBe("completed");
+});

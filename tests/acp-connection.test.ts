@@ -249,3 +249,41 @@ test("a session/update addressed to a child session routes to onChildUpdate alon
   expect(h.onTurnState).toHaveBeenCalledTimes(1);
   expect(h.onTurnState).toHaveBeenCalledWith("s", false, expect.anything());
 });
+
+test("state_update idle forwards stopReason and error message (object or string) to onTurnState", async () => {
+  const { h, ws } = await opened();
+  ws.server({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId: "s",
+      update: {
+        sessionUpdate: "state_update",
+        state: "idle",
+        stopReason: "error",
+        error: { message: "provider rejected request" },
+      },
+    },
+  });
+  ws.server({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId: "s",
+      update: {
+        sessionUpdate: "state_update",
+        state: "idle",
+        stopReason: "error",
+        error: "turn timed out",
+      },
+    },
+  });
+  expect(h.onTurnState).toHaveBeenNthCalledWith(1, "s", false, {
+    stopReason: "error",
+    error: "provider rejected request",
+  });
+  expect(h.onTurnState).toHaveBeenNthCalledWith(2, "s", false, {
+    stopReason: "error",
+    error: "turn timed out",
+  });
+});

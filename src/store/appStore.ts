@@ -1365,6 +1365,17 @@ export const useAppStore = create<AppState>((set, get) => {
   // turn still reads as finished when that turn ends.
   const attachLoading = new Set<string>();
 
+  // Latest non-loading V2 `state_update` phase observed per session. V2
+  // `session/resume` emits the authoritative `state_update` snapshot AFTER
+  // `loadSession` computes `replayMeta.turnActive` (covering compaction
+  // windows and turns that started mid-resume), so a non-loading snapshot
+  // received during a resume outranks `replayMeta.turnActive`.
+  let stateUpdateSeq = 0;
+  const lastNonLoadingState = new Map<
+    string,
+    { seq: number; running: boolean }
+  >();
+
   // Fold a turn's usage block (prompt response, or the turn-end broadcast a
   // NEW bridge attaches for attach-only clients) into the title-bar readouts.
   // Turns without cache numbers keep the previous rate; tps needs output
@@ -2624,7 +2635,13 @@ export const useAppStore = create<AppState>((set, get) => {
         const loading = running && turn?.loading != null;
         const inAttach = attachLoading.has(sessionId);
         if (loading) attachLoading.add(sessionId);
-        else attachLoading.delete(sessionId);
+        else {
+          attachLoading.delete(sessionId);
+          lastNonLoadingState.set(sessionId, {
+            seq: ++stateUpdateSeq,
+            running,
+          });
+        }
         const turnEnded = !running && !inAttach && get().sessionStates[sessionId]?.running === true;
         setActivity(
           sessionId,
@@ -2659,8 +2676,20 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         if (sessionId !== get().activeSessionId) return;
         if (running) {
-          set({ isRunning: true });
+          if (!loading && get().notice?.startsWith("turn failed")) {
+            set({ isRunning: true, notice: null });
+          } else {
+            set({ isRunning: true });
+          }
           return;
+        }
+        if (turn?.stopReason === "error") {
+          const errMsg = turn.error?.trim();
+          const notice =
+            errMsg && errMsg.toLowerCase() !== "turn failed"
+              ? `turn failed: ${errMsg}`
+              : "turn failed";
+          set({ notice });
         }
         // Turn-end broadcast carries the turn's usage (new bridges): an
         // attach-only client learns cache/tps for turns driven from another
@@ -3627,6 +3656,21 @@ export const useAppStore = create<AppState>((set, get) => {
               cached?.settled !== false,
           }
         : cached;
+      const knownMessages = resident ? before.messages : cached?.messages;
+      const tailMsg = knownMessages?.[knownMessages.length - 1];
+      const tailIncomplete =
+        tailMsg?.role === "assistant" &&
+        (!tailMsg.parts.some((p) =>
+          p.type === "text" || p.type === "thought"
+            ? p.text.trim().length > 0
+            : true,
+        ) ||
+          tailMsg.parts.some(
+            (p) =>
+              (p.type === "tool-call" &&
+                (p.status === "pending" || p.status === "in_progress")) ||
+              (p.type === "compaction" && p.status === "in_progress"),
+          ));
       set((s) => {
         const permissions = { ...s.permissions };
         const elicitations = { ...s.elicitations };
@@ -3642,6 +3686,10 @@ export const useAppStore = create<AppState>((set, get) => {
         return {
           activeSessionId: sessionId,
           unreadBySession,
+          ...(s.activeSessionId !== sessionId &&
+          s.notice?.startsWith("turn failed")
+            ? { notice: null }
+            : {}),
           // A cached snapshot paints instantly and carries the last turn's
           // readouts (cacheHit/turnStats) with it — without them a switch or
           // wake-reconnect blanks the title-bar segments until the next
@@ -3711,6 +3759,15 @@ export const useAppStore = create<AppState>((set, get) => {
             },
           });
 
+        const resolvedTurnActive = (
+          metaTurnActive: boolean | undefined,
+          sinceSeq: number,
+        ): boolean => {
+          const live = lastNonLoadingState.get(sessionId);
+          if (live && live.seq > sinceSeq) return live.running;
+          return metaTurnActive === true;
+        };
+
         if (known && !opts?.reload) {
           // Reconcile the painted view: "did anything happen while we were
           // gone". The tail id (bridge additive) is the primary key —
@@ -3723,6 +3780,7 @@ export const useAppStore = create<AppState>((set, get) => {
           // back to the count check. Either key only speaks for a settled
           // view with no turn running: mid-turn the last message grows under
           // the same id.
+          const reconcileStateSeq = lastNonLoadingState.get(sessionId)?.seq ?? 0;
           const result = await load(0);
           if (staleLoad()) return;
           if (sessionClosedAnswer(result)) {
@@ -3734,9 +3792,13 @@ export const useAppStore = create<AppState>((set, get) => {
           const knownTail = isLocalMessageId(known.lastMessageId)
             ? null
             : known.lastMessageId;
-          const turnActive = meta?.turnActive === true;
+          const turnActive = resolvedTurnActive(
+            meta?.turnActive,
+            reconcileStateSeq,
+          );
           const unchanged =
             known.settled &&
+            !tailIncomplete &&
             !turnActive &&
             (serverTail != null && knownTail != null
               ? serverTail === knownTail
@@ -3761,6 +3823,7 @@ export const useAppStore = create<AppState>((set, get) => {
                         ? meta.totalMessages
                         : s.totalMessages,
                     loadingSession: false,
+                    isRunning: false,
                   }
                 : {},
             );
@@ -3778,6 +3841,8 @@ export const useAppStore = create<AppState>((set, get) => {
             // Capture the tail replay instead of streaming it: the seam
             // against the painted messages is only known once the batch is
             // complete, and streaming it would double every shared message.
+            const capturedStateSeq =
+              lastNonLoadingState.get(sessionId)?.seq ?? 0;
             const sink = { sessionId, items: [] as CapturedUpdate[] };
             replaySink = sink;
             let timer: ReturnType<typeof setTimeout> | undefined;
@@ -3810,6 +3875,10 @@ export const useAppStore = create<AppState>((set, get) => {
             if (sink.items.length === 0) {
               const tailMeta = readReplayMeta(replayed);
               const { configOptions, currentModeId } = readResumeOptions(replayed);
+              const tailRunning = resolvedTurnActive(
+                tailMeta?.turnActive,
+                capturedStateSeq,
+              );
               set((s) =>
                 s.activeSessionId === sessionId
                   ? {
@@ -3825,11 +3894,11 @@ export const useAppStore = create<AppState>((set, get) => {
                       configOptions,
                       currentModeId,
                       loadingSession: false,
-                      isRunning: tailMeta?.turnActive === true,
+                      isRunning: tailRunning,
                     }
                   : {},
               );
-              setActivity(sessionId, { running: tailMeta?.turnActive === true });
+              setActivity(sessionId, { running: tailRunning });
               flushUpdateBatch();
               cacheActiveSnapshot();
               settleAttach(sessionId);
@@ -3857,8 +3926,12 @@ export const useAppStore = create<AppState>((set, get) => {
               if (merged !== null) {
                 const tail = readReplayMeta(replayed);
                 const { configOptions, currentModeId } = readResumeOptions(replayed);
-                const tailRunning =
-                  typeof tail?.turnActive === "boolean" ? tail.turnActive : turnActive;
+                const tailRunning = resolvedTurnActive(
+                  typeof tail?.turnActive === "boolean"
+                    ? tail.turnActive
+                    : turnActive,
+                  capturedStateSeq,
+                );
                 // The painted cursor/hasMore stay: the oldest loaded message
                 // did not change.
                 set((s) =>
@@ -3926,6 +3999,7 @@ export const useAppStore = create<AppState>((set, get) => {
         }
 
         streaming = true;
+        const streamedStateSeq = lastNonLoadingState.get(sessionId)?.seq ?? 0;
         const result = await load(REPLAY_TAIL_LIMIT);
         if (staleLoad()) return;
         if (sessionClosedAnswer(result)) {
@@ -3939,6 +4013,10 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         const meta = readReplayMeta(result);
         const { configOptions, currentModeId } = readResumeOptions(result);
+        const finalRunning = resolvedTurnActive(
+          meta?.turnActive,
+          streamedStateSeq,
+        );
         set((s) =>
           // The user may have switched sessions mid-replay — this tail
           // metadata belongs to THIS session's view and must not overwrite
@@ -3956,14 +4034,14 @@ export const useAppStore = create<AppState>((set, get) => {
                 ...readResumeCommands(result),
                 loadingSession: false,
                 // A turn that survived the reconnect is still running on the
-                // bridge (replayMeta.turnActive): restore the running UI
-                // instead of the idle composer, which would let a prompt
-                // collide with the turn.
-                isRunning: meta?.turnActive === true,
+                // bridge (V2 state_update or replayMeta.turnActive): restore
+                // the running UI instead of the idle composer, which would
+                // let a prompt collide with the turn.
+                isRunning: finalRunning,
               }
             : {},
         );
-        setActivity(sessionId, { running: meta?.turnActive === true });
+        setActivity(sessionId, { running: finalRunning });
         // The replay's last notifications may still sit in the coalescer —
         // settle them before the view is read and snapshotted below.
         flushUpdateBatch();

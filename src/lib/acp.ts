@@ -39,6 +39,7 @@ export interface AcpHandlers {
       turnMs?: number;
       llmMs?: number;
       stopReason?: string;
+      error?: string;
       loading?: unknown;
     },
   ) => void;
@@ -363,11 +364,19 @@ export class AcpConnection {
     const num = (k: string): number | undefined =>
       typeof meta?.[k] === "number" ? (meta![k] as number) : undefined;
     if (state === "idle") {
+      const rawError = update.error;
+      const error =
+        typeof rawError === "string"
+          ? rawError.trim() || undefined
+          : typeof (rawError as { message?: unknown } | null)?.message === "string"
+            ? (rawError as { message: string }).message.trim() || undefined
+            : undefined;
       this.handlers.onTurnState?.(sessionId, false, {
         ...(update.usage != null ? { usage: update.usage } : {}),
         ...(num("turnMs") !== undefined ? { turnMs: num("turnMs") } : {}),
         ...(num("llmMs") !== undefined ? { llmMs: num("llmMs") } : {}),
         ...(typeof update.stopReason === "string" ? { stopReason: update.stopReason } : {}),
+        ...(error ? { error } : {}),
       });
       return;
     }
