@@ -3,11 +3,13 @@
 // the recorded hunks — and, from there, restoring those files: a preview of
 // what a restore can and cannot undo, then the apply. The restore itself
 // runs as a turn of its own and streams into the conversation.
+import { useState } from "react";
 import { ChevronDown } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useAppStore, type ChangeFile } from "../store/appStore";
 import { Sheet } from "../ui";
 import { haptic } from "../lib/haptic";
+import { CollapseFooter } from "./CollapseFooter";
 import { Spinner } from "./Spinner";
 
 // One file's recorded hunks: lines colored by their diff prefix.
@@ -37,10 +39,19 @@ function PatchLines({ file }: { file: ChangeFile }) {
 
 function FileRow({ file }: { file: ChangeFile }) {
   const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
   return (
-    <details className="group rounded-xl bg-raised ring-1 ring-inset ring-hairline">
-      <summary className="flex min-w-0 cursor-pointer select-none list-none items-center gap-2 px-3 py-2 [&::-webkit-details-marker]:hidden">
-        <ChevronDown className="size-3.5 shrink-0 text-faint transition-transform group-open:rotate-180" />
+    <div className="overflow-hidden rounded-xl bg-raised ring-1 ring-inset ring-hairline">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        className="flex w-full min-w-0 cursor-pointer select-none items-center gap-2 px-3 py-2 text-left"
+      >
+        <ChevronDown
+          className={`size-3.5 shrink-0 text-faint transition-transform duration-200 ${
+            open ? "rotate-180" : ""
+          }`}
+        />
         <span className="min-w-0 flex-1 truncate font-mono text-xs text-ink" dir="auto">
           {file.path}
         </span>
@@ -48,15 +59,20 @@ function FileRow({ file }: { file: ChangeFile }) {
           <span className="text-success">+{file.additions}</span>{" "}
           <span className="text-danger">−{file.deletions}</span>
         </span>
-      </summary>
-      <div className="px-3 pb-2">
-        <p className="text-2xs text-faint">
-          {t("changes.writes", { n: file.writeCount })}
-          {file.toolNames.length > 0 ? ` · ${file.toolNames.join(", ")}` : ""}
-        </p>
-        <PatchLines file={file} />
-      </div>
-    </details>
+      </button>
+      {open && (
+        <>
+          <div className="px-3 pb-2">
+            <p className="text-2xs text-faint">
+              {t("changes.writes", { n: file.writeCount })}
+              {file.toolNames.length > 0 ? ` · ${file.toolNames.join(", ")}` : ""}
+            </p>
+            <PatchLines file={file} />
+          </div>
+          <CollapseFooter onCollapse={() => setOpen(false)} />
+        </>
+      )}
+    </div>
   );
 }
 

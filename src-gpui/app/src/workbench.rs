@@ -1451,26 +1451,45 @@ fn render_compaction_row(
             .collect::<Vec<_>>()
             .join("\n");
         let clipped = summary.as_deref().is_some_and(|s| s.lines().count() > COMPACTION_SUMMARY_LINES);
+        let row_id_footer = row_id.to_owned();
+        let wb_footer = wb.clone();
         column = column.child(
             div()
                 .id(SharedString::from(format!(
                     "compaction-summary-{row_id}-{part_index}"
                 )))
                 .test_support()
+                .flex()
+                .flex_col()
                 .w_full()
                 .mt_1()
-                .px_3()
-                .py_2()
                 .rounded_lg()
                 .bg(theme.secondary)
-                .text_size(ui_text(12.))
-                .line_height(relative(1.5))
-                .text_color(muted)
-                .child(if clipped {
-                    format!("{shown}\n…")
-                } else {
-                    shown
-                }),
+                .overflow_hidden()
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .text_size(ui_text(12.))
+                        .line_height(relative(1.5))
+                        .text_color(muted)
+                        .child(if clipped {
+                            format!("{shown}\n…")
+                        } else {
+                            shown
+                        }),
+                )
+                .child(render_collapse_footer(
+                    SharedString::from(format!("compaction-collapse-{row_id}-{part_index}")),
+                    theme,
+                    move |_window, cx| {
+                        if let Some(wb) = wb_footer.upgrade() {
+                            wb.update(cx, |wb, cx| {
+                                wb.set_compaction_expanded(&row_id_footer, part_index, true, cx)
+                            });
+                        }
+                    },
+                )),
         );
     }
     column.into_any_element()
@@ -6608,6 +6627,17 @@ impl Workbench {
                             .test_support()
                     })),
             );
+            let wb_footer = cx.entity();
+            bar = bar.child(render_collapse_footer(
+                SharedString::from("plan-collapse"),
+                theme,
+                move |_window, cx| {
+                    wb_footer.update(cx, |wb, cx| {
+                        wb.plan_open = false;
+                        cx.notify();
+                    });
+                },
+            ));
         }
         bar.into_any_element()
     }
@@ -8830,7 +8860,11 @@ fn render_assistant_row(
                                 Button::new(SharedString::from(format!("thought-more-{}", row.id)))
                                     .ghost()
                                     .xsmall()
-                                    .label(if full { t!("chat.collapseOutput").into_owned() } else { t!("chat.expandOutput").into_owned() })
+                                    .label(if full {
+                                        t!("chat.collapseOutput").into_owned()
+                                    } else {
+                                        t!("chat.expandOutput").into_owned()
+                                    })
                                     .on_click(move |_, _window, cx| {
                                         if let Some(wb) = wb.upgrade() {
                                             wb.update(cx, |wb, cx| {
@@ -8841,6 +8875,21 @@ fn render_assistant_row(
                             ),
                         );
                     }
+                }
+                if open {
+                    let row_id_footer = row.id.clone();
+                    let wb_footer = wb.clone();
+                    card = card.child(render_collapse_footer(
+                        SharedString::from(format!("thought-collapse-{}-{}", row.id, part_index)),
+                        theme,
+                        move |_window, cx| {
+                            if let Some(wb) = wb_footer.upgrade() {
+                                wb.update(cx, |wb, cx| {
+                                    wb.set_thought_fold(&row_id_footer, part_index, true, cx)
+                                });
+                            }
+                        },
+                    ));
                 }
                 column.child(card)
             }
@@ -9182,6 +9231,19 @@ fn render_tool_card(
                 .child(body_text),
         );
         card = card.child(body.test_support());
+        let row_id_footer = row_id.to_string();
+        let wb_footer = wb.clone();
+        card = card.child(render_collapse_footer(
+            SharedString::from(format!("tool-collapse-{}-{}", row_id, part_index)),
+            theme,
+            move |_window, cx| {
+                if let Some(wb) = wb_footer.upgrade() {
+                    wb.update(cx, |wb, cx| {
+                        wb.set_tool_expanded(&row_id_footer, part_index, true, cx)
+                    });
+                }
+            },
+        ));
     }
     // Right-click on the card (run members included): copy the raw command
     // line, or the full output behind the fold. The right-mouse stop keeps
@@ -9238,6 +9300,43 @@ fn tool_run_summary(run: &[PartView]) -> (Vec<String>, bool, bool) {
         }
     }
     (names, running, failed)
+}
+
+/// Full-width bottom seam that folds an expanded card shut without scrolling
+/// back up to its header toggle (shared across chat cards and chat dialogs).
+pub(crate) fn render_collapse_footer(
+    id: SharedString,
+    theme: &component::Theme,
+    on_collapse: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .test_support()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .border_t_1()
+        .border_color(theme.border)
+        .cursor_pointer()
+        .hover(|h| h.bg(crate::ui_tokens::hover_bg()))
+        .on_click(move |_, window, cx| on_collapse(window, cx))
+        .child(
+            Icon::new(IconName::ChevronDown)
+                .small()
+                .flex_none()
+                .rotate(radians(std::f32::consts::PI))
+                .text_color(theme.muted_foreground),
+        )
+        .child(
+            div()
+                .text_size(ui_text(12.))
+                .text_color(theme.muted_foreground)
+                .child(t!("chat.toolRunCollapse").into_owned()),
+        )
+        .into_any_element()
 }
 
 /// A run of ADJACENT tool calls folds into one collapsed card (the TS
@@ -9367,47 +9466,18 @@ fn render_tool_run(
         // header's toggle far offscreen, so the foot of the card folds it
         // shut without the scroll back up.
         let row_id_footer = row_id.to_string();
-        card = card.child(
-            div()
-                .id(SharedString::from(format!(
-                    "tool-run-collapse-{}-{}",
-                    row_id, start_index
-                )))
-                .test_support()
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap_1()
-                .px_2()
-                .py_1()
-                .border_t_1()
-                .border_color(theme.border)
-                .cursor_pointer()
-                .hover(|h| h.bg(crate::ui_tokens::hover_bg()))
-                .on_click({
-                    let wb = wb.clone();
-                    move |_, _window, cx| {
-                        if let Some(wb) = wb.upgrade() {
-                            wb.update(cx, |wb, cx| {
-                                wb.set_tool_run_open(&row_id_footer, start_index, false, cx)
-                            });
-                        }
-                    }
-                })
-                .child(
-                    Icon::new(IconName::ChevronDown)
-                        .small()
-                        .flex_none()
-                        .rotate(radians(std::f32::consts::PI))
-                        .text_color(theme.muted_foreground),
-                )
-                .child(
-                    div()
-                        .text_size(ui_text(12.))
-                        .text_color(theme.muted_foreground)
-                        .child(t!("chat.toolRunCollapse").into_owned()),
-                ),
-        );
+        let wb_footer = wb.clone();
+        card = card.child(render_collapse_footer(
+            SharedString::from(format!("tool-run-collapse-{}-{}", row_id, start_index)),
+            theme,
+            move |_window, cx| {
+                if let Some(wb) = wb_footer.upgrade() {
+                    wb.update(cx, |wb, cx| {
+                        wb.set_tool_run_open(&row_id_footer, start_index, false, cx)
+                    });
+                }
+            },
+        ));
     }
     // Right-click on the run's chrome (summary row, the gaps between member
     // cards — the members themselves carry their own menus): copy every

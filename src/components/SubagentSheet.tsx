@@ -3,24 +3,52 @@
 // V2 holders as read-only updates addressed to the child id. This sheet shows
 // that transcript and hosts the stop / dismiss controls for the subagent.
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Brain, ChevronDown, Square, X } from "lucide-react";
 import { useAppStore } from "../store/appStore";
 import { isTaskLive } from "../store/background";
 import { Sheet } from "../ui";
 import { haptic } from "../lib/haptic";
+import { CollapseFooter } from "../components/CollapseFooter";
 import { MarkdownText } from "../components/Markdown";
 import { Spinner } from "../components/Spinner";
 import { ToolCard, toolCardArgs } from "../chat/ChatView";
 import type { ChatMessage, SubagentTask } from "../lib/types";
 const NO_MESSAGES: ChatMessage[] = [];
 
+function ChildThoughtCard({ text }: { text: string }) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="overflow-hidden rounded-xl bg-hover text-xs">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        className="flex w-full cursor-pointer items-center gap-1.5 px-3 py-1.5 text-left text-dim"
+      >
+        <Brain className="size-3.5 shrink-0 text-faint" />
+        {t("chat.thought")}
+        <ChevronDown
+          className={`ml-auto size-3.5 shrink-0 text-faint transition-transform duration-200 ${
+            open ? "rotate-180" : ""
+          }`}
+        />
+      </button>
+      {open && (
+        <>
+          <p className="whitespace-pre-wrap px-3 pb-2 text-faint">{text}</p>
+          <CollapseFooter onCollapse={() => setOpen(false)} />
+        </>
+      )}
+    </div>
+  );
+}
+
 // One turn of the child's transcript: user text as a bubble, the assistant
 // side as markdown, collapsible thought and tool cards — read-only, so no
 // copy bars or rewind actions.
 function ChildRow({ message }: { message: ChatMessage }) {
-  const { t } = useTranslation();
   if (message.role === "user") {
     const text = message.parts
       .flatMap((p) => (p.type === "text" ? [p.text] : []))
@@ -41,16 +69,7 @@ function ChildRow({ message }: { message: ChatMessage }) {
           return p.text ? <MarkdownText key={i} text={p.text} /> : null;
         }
         if (p.type === "thought") {
-          return p.text ? (
-            <details key={i} className="group rounded-xl bg-hover text-xs">
-              <summary className="flex cursor-pointer list-none items-center gap-1.5 px-3 py-1.5 text-dim [&::-webkit-details-marker]:hidden">
-                <Brain className="size-3.5 shrink-0 text-faint" />
-                {t("chat.thought")}
-                <ChevronDown className="ml-auto size-3.5 shrink-0 text-faint transition-transform group-open:rotate-180" />
-              </summary>
-              <p className="whitespace-pre-wrap px-3 pb-2 text-faint">{p.text}</p>
-            </details>
-          ) : null;
+          return p.text ? <ChildThoughtCard key={i} text={p.text} /> : null;
         }
         if (p.type === "tool-call") {
           return (

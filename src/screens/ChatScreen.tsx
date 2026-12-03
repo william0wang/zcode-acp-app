@@ -21,6 +21,7 @@ import { PermissionDialog } from "../components/PermissionDialog";
 import { ElicitationDialog } from "../components/ElicitationDialog";
 import { HeldQueueDialog } from "../components/HeldQueueDialog";
 import { SubagentSheet } from "../components/SubagentSheet";
+import { CollapseFooter } from "../components/CollapseFooter";
 import { Spinner } from "../components/Spinner";
 import { ConfigScreenHost } from "./ConfigScreenHost";
 import { useBackHandler } from "../lib/backNav";
@@ -52,43 +53,57 @@ function fmtContext(used: number, size: number): string {
   return `${Math.min(100, (used / size) * 100).toFixed(1)}%/${fmtTokens(size)}`;
 }
 
-// Plan panel: a plain collapsed `<details>` row with the done/total count.
+// Plan panel: a collapsible row with the done/total count.
 // (The 0.39.0 progress bar and run-time auto-expand were removed 2026-11-19
 // — user feedback: the bar adds nothing; /compact-style furniture stays out.)
 function PlanPanel({ entries }: { entries: PlanEntry[] }) {
   const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
   const done = entries.filter((e) => e.status === "completed").length;
   return (
-    <details className="border-b border-hairline bg-surface/60 px-4 py-2 text-xs text-dim">
-      <summary className="group flex cursor-pointer select-none items-center gap-1.5 text-dim [&::-webkit-details-marker]:hidden">
-        <ChevronDown className="size-3.5 shrink-0 text-faint transition-transform group-open:rotate-180" />
+    <div className="border-b border-hairline bg-surface/60 text-xs text-dim">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        className="flex w-full cursor-pointer select-none items-center gap-1.5 px-4 py-2 text-left text-dim"
+      >
+        <ChevronDown
+          className={`size-3.5 shrink-0 text-faint transition-transform duration-200 ${
+            open ? "rotate-180" : ""
+          }`}
+        />
         <span className="shrink-0">
           {t("chat.plan")} · {done}/{entries.length}
         </span>
-      </summary>
-      <ul className="mt-1.5 flex flex-col gap-1 pb-1">
-          {entries.map((e, i) => (
-            <li key={i} className="flex items-start gap-1.5">
-              {e.status === "completed" ? (
-                <Check className="mt-0.5 size-3.5 shrink-0 text-success" />
-              ) : e.status === "active" ? (
-                <ChevronRight className="mt-0.5 size-3.5 shrink-0 text-info" />
-              ) : (
-                <Circle className="mt-0.5 size-3.5 shrink-0 text-faint" />
-              )}
-              <span
-                className={
-                  e.status === "completed"
-                    ? "text-faint line-through"
-                    : "text-dim"
-                }
-              >
-                {e.content}
-              </span>
-            </li>
-          ))}
-      </ul>
-    </details>
+      </button>
+      {open && (
+        <>
+          <ul className="flex flex-col gap-1 px-4 pb-2">
+            {entries.map((e, i) => (
+              <li key={i} className="flex items-start gap-1.5">
+                {e.status === "completed" ? (
+                  <Check className="mt-0.5 size-3.5 shrink-0 text-success" />
+                ) : e.status === "active" ? (
+                  <ChevronRight className="mt-0.5 size-3.5 shrink-0 text-info" />
+                ) : (
+                  <Circle className="mt-0.5 size-3.5 shrink-0 text-faint" />
+                )}
+                <span
+                  className={
+                    e.status === "completed"
+                      ? "text-faint line-through"
+                      : "text-dim"
+                  }
+                >
+                  {e.content}
+                </span>
+              </li>
+            ))}
+          </ul>
+          <CollapseFooter onCollapse={() => setOpen(false)} />
+        </>
+      )}
+    </div>
   );
 }
 

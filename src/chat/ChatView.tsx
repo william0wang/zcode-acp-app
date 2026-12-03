@@ -34,7 +34,6 @@ import {
   Brain,
   Check,
   ChevronDown,
-  ChevronUp,
   Columns2,
   Copy,
   FileDiff,
@@ -73,6 +72,7 @@ import {
 } from "../store/serverQueue";
 import { MarkdownText } from "../components/Markdown";
 import { ChangeDetailSheet } from "../components/ChangeDetailSheet";
+import { CollapseFooter } from "../components/CollapseFooter";
 import { Spinner } from "../components/Spinner";
 import { useLongPress } from "../components/SessionList";
 import { Sheet } from "../ui";
@@ -358,6 +358,8 @@ function ToolCardBody({
 // renders a child session's tool cards read-only.
 export function ToolCard({ part }: { part: { toolName: string; args?: unknown } }) {
   const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const [inputOpen, setInputOpen] = useState(false);
   const a = (part.args ?? {}) as ToolCardArgs;
   const detail = a.detail ?? "";
   const diffs = useMemo(() => parseDiffs(a.diffs), [a.diffs]);
@@ -389,8 +391,12 @@ export function ToolCard({ part }: { part: { toolName: string; args?: unknown } 
         (typeof a.partialInput === "string" && a.partialInput ? a.partialInput : null))
       : null;
   return (
-    <details className="group my-2 max-w-full overflow-hidden rounded-xl bg-hover text-xs">
-      <summary className="flex min-w-0 cursor-pointer list-none items-center gap-1.5 px-3 py-2 text-dim">
+    <div className="my-2 max-w-full overflow-hidden rounded-xl bg-hover text-xs">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        className="flex w-full min-w-0 cursor-pointer items-center gap-1.5 px-3 py-2 text-left text-dim"
+      >
         <Icon className={`size-3.5 shrink-0 ${meta.className}`} />
         {/* shrink-0 keeps the tool name readable — an unprotected flex child
             gets squeezed to one letter by the long detail preview next to it. */}
@@ -401,57 +407,80 @@ export function ToolCard({ part }: { part: { toolName: string; args?: unknown } 
             {detail.slice(0, 120)}
           </span>
         )}
-        <ChevronDown className="ml-auto size-3.5 shrink-0 text-faint transition-transform duration-200 group-open:rotate-180" />
-      </summary>
-      {diffs.length > 0 ? (
-        <div className="border-t border-hairline px-2 py-2">
-          {diffs.map((d, i) => (
-            <DiffBlock key={`${d.path}-${i}`} diff={d} />
-          ))}
-          {(detail || liveInput) && (
-            <div className="mt-2">
-              <ToolCardBody
-                text={detail || liveInput}
-                running={isRunningStatus(a.status ?? "")}
-                bordered={false}
-              />
+        <ChevronDown
+          className={`ml-auto size-3.5 shrink-0 text-faint transition-transform duration-200 ${
+            open ? "rotate-180" : ""
+          }`}
+        />
+      </button>
+      {open && (
+        <>
+          {diffs.length > 0 ? (
+            <div className="border-t border-hairline px-2 py-2">
+              {diffs.map((d, i) => (
+                <DiffBlock key={`${d.path}-${i}`} diff={d} />
+              ))}
+              {(detail || liveInput) && (
+                <div className="mt-2">
+                  <ToolCardBody
+                    text={detail || liveInput}
+                    running={isRunningStatus(a.status ?? "")}
+                    bordered={false}
+                  />
+                </div>
+              )}
+            </div>
+          ) : (
+            <ToolCardBody
+              text={
+                detail ||
+                liveInput ||
+                (isRunningStatus(a.status ?? "") ? null : "…")
+              }
+              running={isRunningStatus(a.status ?? "")}
+            />
+          )}
+          {/* Completed args stay reachable (requirements 1.1): collapsed input
+              fold under the body. Hidden while the live-input preview is showing
+              the same rawInput above (running card, no output yet). */}
+          {!foldKind && a.rawInput && !liveInput && (
+            <div className="border-t border-hairline">
+              <button
+                type="button"
+                onClick={() => setInputOpen((o) => !o)}
+                className="flex w-full cursor-pointer select-none items-center gap-1 px-3 py-1.5 text-left text-2xs text-faint hover:bg-hover active:bg-active"
+              >
+                <ChevronDown
+                  className={`size-3 shrink-0 transition-transform duration-200 ${
+                    inputOpen ? "rotate-180" : ""
+                  }`}
+                />
+                {t("chat.toolInput")}
+              </button>
+              {inputOpen && (
+                <>
+                  <pre className="max-h-40 overflow-auto whitespace-pre-wrap px-3 pb-1.5 text-faint">
+                    {a.rawInput}
+                  </pre>
+                  <CollapseFooter onCollapse={() => setInputOpen(false)} />
+                </>
+              )}
             </div>
           )}
-        </div>
-      ) : (
-        <ToolCardBody
-          text={
-            detail ||
-            liveInput ||
-            (isRunningStatus(a.status ?? "") ? null : "…")
-          }
-          running={isRunningStatus(a.status ?? "")}
-        />
+          {/* Copy actions ride the open state, so a collapsed card — which
+              exposes nothing copyable — shows no copy affordance at all. Mobile
+              has no right-click, so the desktop card menu's Copy command/output
+              pair lands here as buttons. */}
+          <div className="flex justify-end gap-1 border-t border-hairline px-2 py-1">
+            <CardCopyButton label={t("chat.copyCommand")} text={part.toolName} />
+            {detail && (
+              <CardCopyButton label={t("chat.copyOutput")} text={detail} />
+            )}
+          </div>
+          <CollapseFooter onCollapse={() => setOpen(false)} />
+        </>
       )}
-      {/* Completed args stay reachable (requirements 1.1): collapsed input
-          fold under the body. Hidden while the live-input preview is showing
-          the same rawInput above (running card, no output yet). */}
-      {!foldKind && a.rawInput && !liveInput && (
-        <details className="border-t border-hairline px-3 py-1.5">
-          <summary className="cursor-pointer select-none text-2xs text-faint">
-            {t("chat.toolInput")}
-          </summary>
-          <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap text-faint">
-            {a.rawInput}
-          </pre>
-        </details>
-      )}
-      {/* Inside <details>: rides the open state, so a collapsed card — which
-          exposes nothing copyable — shows no copy affordance at all. Mobile
-          has no right-click, so the desktop card menu's Copy command/output
-          pair lands here as buttons. */}
-      <div className="flex justify-end gap-1 border-t border-hairline px-2 py-1">
-        <CardCopyButton label={t("chat.copyCommand")} text={part.toolName} />
-        {detail && (
-          <CardCopyButton label={t("chat.copyOutput")} text={detail} />
-        )}
-      </div>
-    </details>
+    </div>
   );
 }
 
@@ -529,15 +558,7 @@ function ToolRunCard({
       )}
       {/* A long run's body pushes the header's toggle far offscreen — the
           bottom seam folds it shut without the scroll back up. */}
-      {open && (
-        <button
-          onClick={() => setOpen(false)}
-          className="flex w-full items-center justify-center gap-1 border-t border-hairline px-3 py-1.5 text-xs text-faint hover:bg-hover active:bg-active"
-        >
-          <ChevronUp className="size-3.5 shrink-0" />
-          {t("chat.toolRunCollapse")}
-        </button>
-      )}
+      {open && <CollapseFooter onCollapse={() => setOpen(false)} />}
     </div>
   );
 }
@@ -572,8 +593,9 @@ function ThoughtCard({
   });
 
   return (
-    <div className="my-2 rounded-xl bg-hover">
+    <div className="my-2 overflow-hidden rounded-xl bg-hover">
       <button
+        type="button"
         onClick={() => {
           setTouched(true);
           setOpen((o) => !o);
@@ -593,12 +615,20 @@ function ThoughtCard({
         />
       </button>
       {open && (
-        <div
-          ref={boxRef}
-          className="max-h-52 overflow-y-auto px-3 pb-2.5 text-sm leading-relaxed text-faint"
-        >
-          {children}
-        </div>
+        <>
+          <div
+            ref={boxRef}
+            className="max-h-52 overflow-y-auto px-3 pb-2.5 text-sm leading-relaxed text-faint"
+          >
+            {children}
+          </div>
+          <CollapseFooter
+            onCollapse={() => {
+              setTouched(true);
+              setOpen(false);
+            }}
+          />
+        </>
       )}
     </div>
   );
@@ -659,6 +689,7 @@ const UserMessage = memo(function UserMessage({
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
   const [actions, setActions] = useState(false);
+  const [handoffOpen, setHandoffOpen] = useState(false);
   // An image-only prompt has no text for the copy action to write — hide the
   // dead button (desktop parity: workbench.rs gates the same way).
   const hasText = useAuiState((s) =>
@@ -715,17 +746,30 @@ const UserMessage = memo(function UserMessage({
     // one-line summary behind an expand control, not a wall of user text.
     return (
       <MessagePrimitive.Root className="flex min-w-0 justify-end">
-        <details className="group max-w-[85%] min-w-0 rounded-[22px] rounded-br-md bg-raised px-4 py-2.5 text-sm text-dim">
-          <summary className="flex cursor-pointer select-none list-none items-center gap-1 text-xs text-faint [&::-webkit-details-marker]:hidden">
-            <ChevronDown className="size-3.5 shrink-0 transition-transform group-open:rotate-180" />
+        <div className="max-w-[85%] min-w-0 overflow-hidden rounded-[22px] rounded-br-md bg-raised text-sm text-dim">
+          <button
+            type="button"
+            onClick={() => setHandoffOpen((o) => !o)}
+            className="flex w-full cursor-pointer select-none items-center gap-1 px-4 py-2.5 text-left text-xs text-faint"
+          >
+            <ChevronDown
+              className={`size-3.5 shrink-0 transition-transform duration-200 ${
+                handoffOpen ? "rotate-180" : ""
+              }`}
+            />
             {t("chat.contextHandoff")}
-          </summary>
-          <div className="mt-1.5 max-h-64 overflow-y-auto whitespace-pre-wrap leading-relaxed">
-            <MessagePrimitive.Parts>
-              {({ part }) => (part.type === "text" ? <>{part.text}</> : null)}
-            </MessagePrimitive.Parts>
-          </div>
-        </details>
+          </button>
+          {handoffOpen && (
+            <>
+              <div className="max-h-64 overflow-y-auto whitespace-pre-wrap border-t border-hairline px-4 py-2 leading-relaxed">
+                <MessagePrimitive.Parts>
+                  {({ part }) => (part.type === "text" ? <>{part.text}</> : null)}
+                </MessagePrimitive.Parts>
+              </div>
+              <CollapseFooter onCollapse={() => setHandoffOpen(false)} />
+            </>
+          )}
+        </div>
       </MessagePrimitive.Root>
     );
   }
@@ -926,6 +970,7 @@ function CompactionRow({
   error?: string;
 }) {
   const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
   if (status === "in_progress") {
     return (
       <div className="flex items-center justify-center gap-2 py-1.5 text-xs text-faint">
@@ -940,25 +985,37 @@ function CompactionRow({
       : status === "cancelled"
         ? t("chat.compactionCancelled")
         : t("chat.compacted");
+  const hasSummary = status === "completed" && Boolean(summary);
   return (
     <div className="flex flex-col items-center gap-1 py-1 text-xs text-faint">
       <div className="flex w-full items-center gap-3">
         <span className="h-px flex-1 bg-hairline" />
-        {status === "completed" && summary ? (
-          <details className="group max-w-[85%]">
-            <summary className="flex cursor-pointer select-none list-none items-center gap-1 [&::-webkit-details-marker]:hidden">
-              <ChevronDown className="size-3 shrink-0 transition-transform group-open:rotate-180" />
-              {label}
-            </summary>
-            <div className="mt-1.5 max-h-64 overflow-y-auto whitespace-pre-wrap rounded-xl bg-raised px-3 py-2 text-left text-dim">
-              {summary}
-            </div>
-          </details>
+        {hasSummary ? (
+          <button
+            type="button"
+            onClick={() => setOpen((o) => !o)}
+            className="flex cursor-pointer select-none items-center gap-1"
+          >
+            <ChevronDown
+              className={`size-3 shrink-0 transition-transform duration-200 ${
+                open ? "rotate-180" : ""
+              }`}
+            />
+            {label}
+          </button>
         ) : (
           <span className={status === "failed" ? "text-warning" : undefined}>{label}</span>
         )}
         <span className="h-px flex-1 bg-hairline" />
       </div>
+      {hasSummary && open && (
+        <div className="mt-1 w-full max-w-[85%] overflow-hidden rounded-xl bg-raised text-left text-dim">
+          <div className="max-h-64 overflow-y-auto whitespace-pre-wrap px-3 py-2">
+            {summary}
+          </div>
+          <CollapseFooter onCollapse={() => setOpen(false)} />
+        </div>
+      )}
       {status === "failed" && error && <span className="text-warning">{error}</span>}
     </div>
   );

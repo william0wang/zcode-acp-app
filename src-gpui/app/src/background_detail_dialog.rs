@@ -25,7 +25,7 @@ use crate::i18n::fill;
 use crate::runtime::{ProtocolRuntime, UiCommand};
 use crate::ui_prefs::ui_text;
 use crate::ui_tokens::{danger_text, faint, hover_bg, success_text, warning_text, wash};
-use crate::workbench::Workbench;
+use crate::workbench::{render_collapse_footer, Workbench};
 
 /// Shared presentation metadata for a background task row and its detail dialog:
 /// `(kind_label, icon, title, state_label)`.
@@ -187,24 +187,36 @@ fn render_child_tool_card(
         .child(header);
     if expanded {
         if let Some(text) = body_text {
-            card = card.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "bg-tool-body-{msg_id}-{part_index}"
-                    )))
-                    .test_support()
-                    .px_2p5()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .max_h(px(220.))
-                    .overflow_y_scroll()
-                    .font_family(theme.mono_font_family.clone())
-                    .text_size(ui_text(12.))
-                    .line_height(relative(1.4))
-                    .text_color(theme.muted_foreground)
-                    .child(text.to_owned()),
-            );
+            let wb_footer = wb.clone();
+            let key_footer = (msg_id.to_owned(), part_index);
+            card = card
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "bg-tool-body-{msg_id}-{part_index}"
+                        )))
+                        .test_support()
+                        .px_2p5()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .max_h(px(220.))
+                        .overflow_y_scroll()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_size(ui_text(12.))
+                        .line_height(relative(1.4))
+                        .text_color(theme.muted_foreground)
+                        .child(text.to_owned()),
+                )
+                .child(render_collapse_footer(
+                    SharedString::from(format!("bg-tool-collapse-{msg_id}-{part_index}")),
+                    theme,
+                    move |_window, cx| {
+                        let _ = wb_footer.update(cx, |this, cx| {
+                            this.toggle_background_detail_part(key_footer.clone(), cx);
+                        });
+                    },
+                ));
         }
     }
     card.into_any_element()
@@ -317,20 +329,35 @@ fn render_child_message(
                             ),
                     );
                 if open {
-                    card = card.child(
-                        div()
-                            .id(SharedString::from(format!(
-                                "bg-thought-body-{}-{part_index}",
+                    let wb_footer = wb.clone();
+                    let key_footer = (msg.id.clone(), part_index);
+                    card = card
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "bg-thought-body-{}-{part_index}",
+                                    msg.id
+                                )))
+                                .test_support()
+                                .px_2p5()
+                                .pb_2()
+                                .text_size(ui_text(12.))
+                                .line_height(relative(1.45))
+                                .text_color(theme.muted_foreground)
+                                .child(text.clone()),
+                        )
+                        .child(render_collapse_footer(
+                            SharedString::from(format!(
+                                "bg-thought-collapse-{}-{part_index}",
                                 msg.id
-                            )))
-                            .test_support()
-                            .px_2p5()
-                            .pb_2()
-                            .text_size(ui_text(12.))
-                            .line_height(relative(1.45))
-                            .text_color(theme.muted_foreground)
-                            .child(text.clone()),
-                    );
+                            )),
+                            theme,
+                            move |_window, cx| {
+                                let _ = wb_footer.update(cx, |this, cx| {
+                                    this.toggle_background_detail_part(key_footer.clone(), cx);
+                                });
+                            },
+                        ));
                 }
                 column = column.child(card);
             }

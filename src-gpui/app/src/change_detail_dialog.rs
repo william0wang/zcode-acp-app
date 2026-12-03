@@ -21,7 +21,7 @@ use crate::ui_prefs::ui_text;
 use crate::ui_tokens::{
     danger_text, diff_colors, faint, hover_bg, info_text, success_text, warning_text, wash,
 };
-use crate::workbench::Workbench;
+use crate::workbench::{render_collapse_footer, Workbench};
 
 /// Returns true when a turn's file-change summary represents non-empty changes
 /// worth showing a clickable chip for.
@@ -252,6 +252,8 @@ fn render_file_row(
         .overflow_hidden()
         .child(header)
         .when(expanded, |this| {
+            let wb_footer = wb.clone();
+            let path_footer = path.clone();
             this.child(
                 div()
                     .px_3()
@@ -267,6 +269,15 @@ fn render_file_row(
                     )
                     .child(render_patch_lines(index, file, theme)),
             )
+            .child(render_collapse_footer(
+                SharedString::from(format!("change-file-collapse-{index}")),
+                theme,
+                move |_window, cx| {
+                    if let Some(wb) = wb_footer.upgrade() {
+                        wb.update(cx, |wb, cx| wb.toggle_change_file(path_footer.clone(), cx));
+                    }
+                },
+            ))
         })
         .into_any_element()
 }
