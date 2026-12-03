@@ -5017,7 +5017,7 @@ impl Workbench {
     // -- session panel (right) ----------------------------------------------
 
     /// The right panel IS the active session's file browser: a header strip
-    /// (dotfiles / Finder / refresh) plus the breadcrumb and one directory
+    /// (open with / dotfiles / refresh) plus the breadcrumb and one directory
     /// level. Session config, turn stats, the workflow entry and the quota
     /// card all live elsewhere (composer chips, tab strip, quota drawer,
     /// status bar), so this panel carries nothing else.
@@ -5031,7 +5031,11 @@ impl Workbench {
             hub_addr: self.snap.hub_addr.as_deref(),
             fs_capable: self.tab.as_ref().is_some_and(|t| t.fs_capable),
         };
-        // The page switcher: the files page keeps its own header beside it.
+        // The page switcher: the files page keeps its own affordances beside
+        // it. That box clips: the kit buttons never shrink, so a panel too
+        // narrow for them (small width, large scale, long tab labels) gives
+        // up the leftmost affordance instead of spilling over the close
+        // button, and a clipped button is not clickable either.
         let wb_pages = cx.entity();
         let page_button = |page: SessionPanelPage| {
             let active = self.session_panel_page == page;
@@ -5081,11 +5085,15 @@ impl Workbench {
                     .child(page_button(SessionPanelPage::Files))
                     .child(page_button(SessionPanelPage::Background))
                     .when(self.session_panel_page == SessionPanelPage::Files, |this| {
-                        this.child(div().flex_1().min_w_0().child(render_files_header(
-                            &self.snap.files,
-                            &files_ctx,
-                            cx,
-                        )))
+                        this.child(
+                            div()
+                                .id("session-panel-files-header")
+                                .test_support()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(render_files_header(&self.snap.files, &files_ctx)),
+                        )
                     })
                     .when(self.session_panel_page != SessionPanelPage::Files, |this| {
                         this.child(div().flex_1())
@@ -14325,6 +14333,176 @@ mod ui_tests {
             assert!(
                 bg_row_large > bg_row_small,
                 "background task row should scale: small={bg_row_small:?}, large={bg_row_large:?}"
+            );
+
+            // Restore default Medium scale for subsequent tests.
+            wb.update(cx, |wb, cx| wb.set_font_scale(FontScale::Medium, cx));
+        })
+        .unwrap();
+    }
+
+    /// The Files page's strip must never cover the panel's close button. The
+    /// kit buttons scale with the font ladder's `rem` while the panel keeps
+    /// its default width, and the English page tabs alone take 124px of its
+    /// 280px: the affordances have to fit between the tabs and the close
+    /// button at every scale, and once the panel is dragged narrower than
+    /// that the strip clips its "open with" menu (leftmost) rather than
+    /// spilling over the close button or losing Refresh.
+    #[gpui_kit::test]
+    fn files_strip_keeps_the_close_button_visible_at_every_scale(cx: &mut TestAppContext) {
+        use crate::file_browser::{cached_terminal_apps, zed_installed};
+        use crate::runtime::FilesPanelView;
+        use crate::ui_prefs::FontScale;
+        use gpui_kit::Pixels;
+        use gpui_kit::test::ElementSnapshot;
+        use protocol::hub::{FsEntry, FsEntryKind, FsListing};
+
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+            crate::apply_quiet_dark(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut snap = connected_snapshot();
+        let mut view = active_view(TabPhase::Connected);
+        view.fs_capable = true;
+        // A loopback hub over a listing unlocks the "open with" menu — the
+        // widest the strip gets.
+        snap.hub_addr = Some("http://127.0.0.1:8787".to_string());
+        snap.active = Some(view);
+        snap.files = FilesPanelView {
+            path: String::new(),
+            listing: Some(FsListing {
+                root: "/tmp/demo".to_string(),
+                entries: vec![FsEntry {
+                    name: "README.md".to_string(),
+                    kind: FsEntryKind::File,
+                    size: 1024,
+                    mtime: None,
+                }],
+                truncated: false,
+            }),
+            loading: false,
+            error: None,
+            viewing: None,
+        };
+        let (handle, wb, _rt) = cx.update(|cx| open(cx, snap, 1000.));
+        let id = |name: &str| gpui_kit::SharedString::from(name.to_string());
+        // Paint order, left to right: what a too-narrow strip gives up first
+        // comes first, and Refresh always survives.
+        const AFFORDANCES: [&str; 3] = [
+            "files-open-with",
+            "files-hidden-toggle",
+            "files-refresh",
+        ];
+        cx.update_window(handle.into(), |_, window, cx| {
+            wb.update(cx, |wb, _| {
+                wb.session_panel_open = true;
+                wb.session_panel_page = super::SessionPanelPage::Files;
+            });
+
+            // Two frames: the resizable state settles on the second. Returns
+            // the bounds of (panel, files strip, close button).
+            let measure = |window: &mut gpui_kit::Window, cx: &mut App| {
+                window.draw(cx).clear(cx);
+                window.draw(cx).clear(cx);
+                (
+                    window.find("session-panel").bounds(),
+                    window.find(id("session-panel-files-header")).bounds(),
+                    window.find("session-panel-close").bounds(),
+                )
+            };
+            // Whole (unclipped) inside the strip.
+            let whole = |found: &ElementSnapshot, strip: Bounds<Pixels>| {
+                found.visible() && found.bounds().left() >= strip.left()
+            };
+            // Nothing may be laid out past the strip's right edge (the close
+            // button's slot), the strip ends before the close button, and the
+            // close button sits inside the panel.
+            let assert_strip_fits = |case: &str,
+                                     panel: Bounds<Pixels>,
+                                     strip: Bounds<Pixels>,
+                                     close: Bounds<Pixels>,
+                                     window: &gpui_kit::Window| {
+                for affordance in AFFORDANCES {
+                    let Some(found) = window.try_find(id(affordance)) else {
+                        continue;
+                    };
+                    let laid = found.bounds();
+                    assert!(
+                        laid.right() <= strip.right(),
+                        "{case}: {affordance} is laid out under the close button: \
+                         affordance={laid:?} strip={strip:?} close={close:?}"
+                    );
+                }
+                assert!(
+                    strip.right() <= close.left(),
+                    "{case}: files strip runs into the close button: strip={strip:?} close={close:?}"
+                );
+                assert!(
+                    close.right() <= panel.right(),
+                    "{case}: close button fell outside the panel: close={close:?} panel={panel:?}"
+                );
+            };
+            for scale in [FontScale::Small, FontScale::Medium, FontScale::Large] {
+                wb.update(cx, |wb, cx| wb.set_font_scale(scale, cx));
+                let (panel, strip, close) = measure(window, cx);
+                assert_strip_fits("default width", panel, strip, close, window);
+                // The default width shows every affordance whole.
+                for affordance in AFFORDANCES {
+                    if let Some(found) = window.try_find(id(affordance)) {
+                        assert!(
+                            whole(&found, strip),
+                            "default width: {affordance} clipped at {scale:?}: {:?} vs strip {strip:?}",
+                            found.bounds()
+                        );
+                    }
+                }
+            }
+
+            // The "open with" menu lists the local actions this machine can
+            // offer, in the strip's old button order.
+            wb.update(cx, |wb, cx| wb.set_font_scale(FontScale::Medium, cx));
+            window.click(id("files-open-with"), cx);
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            let mut expected = Vec::new();
+            if !cached_terminal_apps().is_empty() {
+                expected.push(rust_i18n::t!("files.openTerminal").into_owned());
+            }
+            if zed_installed() {
+                expected.push(rust_i18n::t!("files.openZed").into_owned());
+            }
+            expected.push(rust_i18n::t!("files.openLocalDir").into_owned());
+            let menu = window.within("popup-menu");
+            for (ix, label) in expected.iter().enumerate() {
+                assert_eq!(menu.find(ix).label(), Some(label.as_str()));
+            }
+            assert!(
+                menu.try_find(expected.len()).is_none(),
+                "open-with menu has more items than the local actions"
+            );
+            window.press("escape", cx);
+
+            // The narrowest the user can drag the panel, at the largest
+            // scale: no room for everything, so the overflow must come off
+            // the menu end — Refresh stays whole and the close button stays
+            // put.
+            wb.update(cx, |wb, cx| wb.set_font_scale(FontScale::Large, cx));
+            let sizes = wb.read(cx).session_dock_sizes.clone();
+            sizes.update(cx, |state, cx| state.resize_panel(1, px(220.), window, cx));
+            let (panel, strip, close) = measure(window, cx);
+            assert!(
+                panel.size.width <= px(224.),
+                "panel did not narrow to its minimum: {panel:?}"
+            );
+            assert_strip_fits("minimum width", panel, strip, close, window);
+            let refresh = window.find(id("files-refresh"));
+            assert!(
+                whole(&refresh, strip),
+                "minimum width: Refresh clipped: {:?} vs strip {strip:?}",
+                refresh.bounds()
             );
 
             // Restore default Medium scale for subsequent tests.

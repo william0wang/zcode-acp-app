@@ -22,6 +22,7 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{AnyElement, App, Entity, div, px, SharedString};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Theme};
 // The kit glob also brings gpui's self-alias `gpui` into scope — the
@@ -392,16 +393,17 @@ pub(crate) struct FilesPanelCtx<'a> {
     pub fs_capable: bool,
 }
 
-/// The right panel's header strip: title on the left, the panel's
-/// affordances on the right (dotfiles, Finder where the files are local, and
-/// Refresh). The workbench paints this as the panel's top bar; the body
-/// below is [`render_files_panel`].
-pub(crate) fn render_files_header(
-    view: &FilesPanelView,
-    ctx: &FilesPanelCtx,
-    cx: &App,
-) -> AnyElement {
-    let theme = cx.theme();
+/// The Files page's affordances, right-aligned in the panel's strip between
+/// the page tabs and the close button: the "open with" menu, the dotfile
+/// toggle and Refresh. No title — the page tab already names the page — and
+/// the three "open this directory elsewhere" actions share one menu, because
+/// the strip has no width to spare: at the default scale the English page
+/// tabs already take 124px of the panel's 280px.
+///
+/// The row is right-justified so that, when the workbench clips its box in a
+/// panel dragged too narrow, the overflow comes off the menu end and never
+/// off Refresh or the close button beside it.
+pub(crate) fn render_files_header(view: &FilesPanelView, ctx: &FilesPanelCtx) -> AnyElement {
     let runtime = ctx.runtime.clone();
     let wb_toggle = ctx.wb.clone();
     let show_hidden = ctx.show_hidden;
@@ -411,19 +413,11 @@ pub(crate) fn render_files_header(
     let mut row = div()
         .flex()
         .items_center()
+        .justify_end()
         .gap_1()
-        .flex_1()
-        .min_w_0()
-        .child(
-            div()
-                .text_size(ui_text(12.))
-                .font_family(theme.mono_font_family.clone())
-                .text_color(theme.muted_foreground)
-                .child(t!("files.title").to_uppercase()),
-        )
-        .child(div().flex_1());
+        .min_w_0();
 
-    // The Finder affordance (F2): only where the hub is loopback AND a
+    // The "open with" menu (F2): only where the hub is loopback AND a
     // listing names a real local directory (the TS `canLocal` pair).
     let can_local = ctx
         .hub_addr
@@ -431,76 +425,78 @@ pub(crate) fn render_files_header(
         && view.listing.is_some();
     if can_local {
         let wb_open = ctx.wb.clone();
-        let wb_zed = ctx.wb.clone();
-        let wb_term = ctx.wb.clone();
         let root = view
             .listing
             .as_ref()
             .map(|l| l.root.clone())
             .unwrap_or_default();
         let path = view.path.clone();
-        // A terminal at the browsed directory, chosen from the SAME ordered
-        // list the hub incubates with (`remote.terminal.terminals`) — the
-        // user's first working choice, so one broken entry does not hide the
-        // action. Hidden entirely when they disabled visible terminals.
-        if !cached_terminal_apps().is_empty() {
-            let root = root.clone();
-            let path = path.clone();
-            row = row.child(
-                Button::new("files-open-terminal")
-                    .ghost()
-                    .xsmall()
-                    .icon(KitIconName::SquareTerminal)
-                    .tooltip(t!("files.openTerminal"))
-                    .on_click(move |_, _, cx| {
-                        let abs = absolute_dir(&root, &path);
-                        let wb = wb_term.clone();
-                        // LaunchServices is a round trip per candidate: keep it
-                        // off the UI thread and land only the failure, like the
-                        // other file actions.
-                        let launch = cx
-                            .background_executor()
-                            .spawn(async move { open_terminal_here(&abs) });
-                        cx.spawn(async move |cx| {
-                            if let Err(e) = launch.await {
-                                let _ = wb.update(cx, |wb, cx| wb.files_notice(&e, cx));
-                            }
-                        })
-                        .detach();
-                    }),
-            );
-        }
-        // Open the current directory as a Zed workspace. Only where the
-        // bridge's paths name real local files AND Zed is installed — the
-        // user asked for the entry to vanish, not to fail, otherwise.
-        if zed_installed() {
-            let root = root.clone();
-            let path = path.clone();
-            row = row.child(
-                Button::new("files-open-zed")
-                    .ghost()
-                    .xsmall()
-                    .icon(KitIconName::CodeXml)
-                    .tooltip(t!("files.openZed"))
-                    .on_click(move |_, _, cx| {
-                        let abs = absolute_dir(&root, &path);
-                        if let Err(e) = open_in_zed(&abs) {
-                            wb_zed.update(cx, |wb, cx| wb.files_notice(&e, cx));
-                        }
-                    }),
-            );
-        }
         row = row.child(
-            Button::new("files-open-finder")
+            Button::new("files-open-with")
                 .ghost()
                 .xsmall()
-                .icon(KitIconName::FolderOpen)
-                .tooltip(t!("files.openLocalDir"))
-                .on_click(move |_, _, cx| {
-                    let abs = absolute_dir(&root, &path);
-                    if let Err(e) = open_in_file_manager(&abs) {
-                        wb_open.update(cx, |wb, cx| wb.files_notice(&e, cx));
+                .icon(KitIconName::ExternalLink)
+                .tooltip(t!("files.openWith"))
+                .dropdown_menu(move |menu, _, _| {
+                    // A terminal at the browsed directory, chosen from the SAME
+                    // ordered list the hub incubates with
+                    // (`remote.terminal.terminals`) — the user's first working
+                    // choice, so one broken entry does not hide the action.
+                    // Hidden entirely when they disabled visible terminals.
+                    let mut menu = menu;
+                    if !cached_terminal_apps().is_empty() {
+                        let abs = absolute_dir(&root, &path);
+                        let wb = wb_open.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(t!("files.openTerminal").into_owned()).on_click(
+                                move |_, _, cx| {
+                                    let abs = abs.clone();
+                                    let wb = wb.clone();
+                                    // LaunchServices is a round trip per
+                                    // candidate: keep it off the UI thread and
+                                    // land only the failure, like the other
+                                    // file actions.
+                                    let launch = cx.background_executor().spawn(async move {
+                                        open_terminal_here(&abs)
+                                    });
+                                    cx.spawn(async move |cx| {
+                                        if let Err(e) = launch.await {
+                                            let _ = wb.update(cx, |wb, cx| wb.files_notice(&e, cx));
+                                        }
+                                    })
+                                    .detach();
+                                },
+                            ),
+                        );
                     }
+                    // Open the current directory as a Zed workspace. Only where
+                    // the bridge's paths name real local files AND Zed is
+                    // installed — the user asked for the entry to vanish, not
+                    // to fail, otherwise.
+                    if zed_installed() {
+                        let abs = absolute_dir(&root, &path);
+                        let wb_zed = wb_open.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(t!("files.openZed").into_owned()).on_click(
+                                move |_, _, cx| {
+                                    if let Err(e) = open_in_zed(&abs) {
+                                        wb_zed.update(cx, |wb, cx| wb.files_notice(&e, cx));
+                                    }
+                                },
+                            ),
+                        );
+                    }
+                    let abs = absolute_dir(&root, &path);
+                    let wb_finder = wb_open.clone();
+                    menu.item(
+                        PopupMenuItem::new(t!("files.openLocalDir").into_owned()).on_click(
+                            move |_, _, cx| {
+                                if let Err(e) = open_in_file_manager(&abs) {
+                                    wb_finder.update(cx, |wb, cx| wb.files_notice(&e, cx));
+                                }
+                            },
+                        ),
+                    )
                 }),
         );
     }

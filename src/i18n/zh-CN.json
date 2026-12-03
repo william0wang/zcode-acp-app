@@ -875,6 +875,7 @@
     "close": "关闭",
     "showHidden": "切换隐藏项",
     "openLocalDir": "在 Finder 中打开此文件夹",
+    "openWith": "打开方式…",
     "empty": "空目录",
     "truncated": "仅显示前 2000 项",
     "loadError": "加载失败",
