@@ -1193,6 +1193,7 @@ pub struct TabNotice {
 /// The active tab's session state (the old M1 `SessionSnapshot`).
 #[derive(Debug, Clone)]
 pub struct TabView {
+    pub instance_id: Option<String>,
     pub session_id: Option<String>,
     pub phase: TabPhase,
     pub running: bool,
@@ -1218,6 +1219,9 @@ pub struct TabView {
     /// workflow runs in registration order — finished ones linger until
     /// dismissed. Each names what stops it.
     pub background: Vec<protocol::background::BackgroundTask>,
+    /// Mirrored child transcripts for the active session's subagents, keyed by
+    /// child session id (`SubagentTask::session_id`).
+    pub child_transcripts: std::collections::HashMap<String, Vec<ChatMessage>>,
     /// Pagination from the attach response's replayMeta — drives the
     /// load-earlier control (ChatView's "Show N earlier messages").
     pub has_more: bool,
@@ -11807,7 +11811,23 @@ impl Driver {
                 can_set_followup_mode: view.allows("setFollowupMode"),
             })
             .unwrap_or_default();
+        let background = tab
+            .core
+            .active_session_id
+            .as_deref()
+            .map(|sid| tab.core.background_tasks(sid))
+            .unwrap_or_default()
+            .to_vec();
+        let mut child_transcripts = std::collections::HashMap::new();
+        for task in &background {
+            if let protocol::background::BackgroundTask::Subagent(sub) = task {
+                if let Some(rows) = tab.core.child_transcript(&sub.session_id) {
+                    child_transcripts.insert(sub.session_id.clone(), rows.to_vec());
+                }
+            }
+        }
         TabView {
+            instance_id: Some(tab.instance_id.clone()),
             session_id: tab.core.active_session_id.clone(),
             phase: tab.state.clone(),
             running: tab.core.is_running,
@@ -11818,13 +11838,8 @@ impl Driver {
             server_queue_meta,
             queue_editing: tab.active_queue_editing(&tab.queue_editor_id),
             held_queue_choice: tab.active_held_choice(),
-            background: tab
-                .core
-                .active_session_id
-                .as_deref()
-                .map(|sid| tab.core.background_tasks(sid))
-                .unwrap_or_default()
-                .to_vec(),
+            background,
+            child_transcripts,
             has_more: tab.core.has_more,
             total_messages: tab.core.total_messages,
             loading_earlier: tab.core.loading_earlier,
@@ -11969,6 +11984,14 @@ impl Driver {
                     mix(task.is_live() as u64, &mut sig);
                     mix(task.cancellable() as u64, &mut sig);
                     mix(background_task_fingerprint(task), &mut sig);
+                    if let protocol::background::BackgroundTask::Subagent(sub) = task {
+                        mix(
+                            messages_signature(
+                                tab.core.child_transcript(&sub.session_id).unwrap_or(&[]),
+                            ),
+                            &mut sig,
+                        );
+                    }
                 }
             }
             mix(tab.core.loading_session as u64, &mut sig);

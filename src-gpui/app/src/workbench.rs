@@ -253,8 +253,12 @@ pub struct Workbench {
     session_panel_open: bool,
     /// Which page the right session panel shows.
     session_panel_page: SessionPanelPage,
-    /// Background rows whose output tail is unfolded (task keys).
-    background_open: std::collections::HashSet<String>,
+    /// Open background-task detail dialog (task key, e.g. `terminal:…`,
+    /// `subagent:…`, `tool_call:…`). Stop and Dismiss live inside this dialog.
+    background_detail: Option<String>,
+    /// Expanded thought / tool-call parts inside the open subagent detail
+    /// transcript, keyed by `(message_id, part_index)`.
+    background_detail_expanded: std::collections::HashSet<(String, usize)>,
     session_dock_sizes: Entity<ResizableState>,
     /// Per-tab embedded terminals (view-local, never wire state): each tab
     /// owns its own dock, spawned lazily on that tab's first open — the
@@ -1490,10 +1494,6 @@ impl SessionPanelPage {
     }
 }
 
-/// Lines of a finished or running shell's output tail shown unfolded in the
-/// background page.
-const BACKGROUND_OUTPUT_LINES: usize = 40;
-
 /// Drag-and-drop payload of one tab (strip reorder): the dragged tab's id.
 /// A newtype — not a bare `u64` — so the drop targets can name exactly this
 /// drag (`on_drop::<TabDragId>`), never some other u64 payload.
@@ -1837,7 +1837,8 @@ impl Workbench {
             quota_drawer: false,
             session_panel_open: false,
             session_panel_page: SessionPanelPage::Files,
-            background_open: std::collections::HashSet::new(),
+            background_detail: None,
+            background_detail_expanded: std::collections::HashSet::new(),
             files_panel_session: None,
             tab_terminals: std::collections::HashMap::new(),
             remote_panes: std::collections::HashMap::new(),
@@ -2499,6 +2500,9 @@ impl Workbench {
             // View-local — closing it is purely ours.
         } else if self.confirm_action.take().is_some() {
             // Destructive confirmation sheet is view-local — Esc cancels.
+        } else if self.background_detail.take().is_some() {
+            // Background task detail dialog is view-local — Esc closes it.
+            self.background_detail_expanded.clear();
         } else if self.rename_target.take().is_some() {
             // The rename sheet is view-local — closing it is purely ours.
         } else if self
@@ -3171,7 +3175,18 @@ impl Workbench {
             // remounts, so its uncontrolled `<details>` resets).
             self.plan_open = false;
             self.edit_row = None;
+            self.background_detail = None;
+            self.background_detail_expanded.clear();
             self.scroller.update(cx, |state, cx| state.reset(0, cx));
+        } else if let Some(ref open_key) = self.background_detail {
+            let still_present = self
+                .tab
+                .as_ref()
+                .is_some_and(|t| t.background.iter().any(|item| item.key() == *open_key));
+            if !still_present {
+                self.background_detail = None;
+                self.background_detail_expanded.clear();
+            }
         }
 
         // Prefix stability: any id mismatch inside the existing range means a
@@ -5122,17 +5137,59 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// The session's background work (ACP V2): one row per shell, subagent
-    /// and workflow run — what it is, how it stands, what stops it. A
-    /// finished item lingers until dismissed; a shell's row unfolds the
-    /// output tail the bridge kept.
+    pub(crate) fn open_background_detail(&mut self, key: String, cx: &mut Context<Self>) {
+        if self.background_detail.as_deref() != Some(key.as_str()) {
+            self.background_detail = Some(key);
+            self.background_detail_expanded.clear();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_background_detail(&mut self, cx: &mut Context<Self>) {
+        if self.background_detail.take().is_some() {
+            self.background_detail_expanded.clear();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_background_detail_part(
+        &mut self,
+        key: (String, usize),
+        cx: &mut Context<Self>,
+    ) {
+        if !self.background_detail_expanded.remove(&key) {
+            self.background_detail_expanded.insert(key);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_workflow_run_from_background(
+        &mut self,
+        instance_id: String,
+        session_id: String,
+        run_id: String,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.background_detail = None;
+        self.background_detail_expanded.clear();
+        self.open_settings(crate::settings_overlay::SettingsSection::Workflows, cx);
+        self.runtime.send(UiCommand::OpenWorkflowRun {
+            instance_id,
+            session_id,
+            run_id,
+            name: Some(name),
+        });
+    }
+
+    /// The session's background work (ACP V2): one clickable row per shell,
+    /// subagent and workflow run. Clicking opens the detail modal where full
+    /// output, subagent transcripts, workflow jump and Stop/Dismiss live.
     fn render_background_page(&self, cx: &Context<Self>) -> AnyElement {
-        use protocol::background::{BackgroundTask, TaskPhase, TaskStatus};
+        use protocol::background::BackgroundTask;
         let theme = cx.theme();
-        let tasks: Vec<BackgroundTask> = self
-            .snap
-            .active
-            .as_ref()
+        let active = self.snap.active.as_ref();
+        let tasks: Vec<BackgroundTask> = active
             .map(|t| t.background.clone())
             .unwrap_or_default();
         let mut list = div()
@@ -5155,81 +5212,18 @@ impl Workbench {
         for (index, task) in tasks.iter().enumerate() {
             let key = task.key();
             let live = task.is_live();
-            // Kind, glyph and how the item stands.
-            let (kind_label, icon, state): (SharedString, KitIconName, String) = match task {
-                BackgroundTask::Terminal(t) => {
-                    let icon = KitIconName::Terminal;
-                    let state = match t.status {
-                        TaskStatus::Running => t!("chat.activityRunning").into_owned(),
-                        TaskStatus::Failed => match t.exit_code {
-                            Some(code) => crate::i18n::fill(
-                                &t!("chat.backgroundExit"),
-                                &[("code", &code.to_string())],
-                            ),
-                            None => t!("chat.backgroundFailed").into_owned(),
-                        },
-                        TaskStatus::Cancelled => t!("chat.backgroundStopped").into_owned(),
-                        TaskStatus::Completed => match t.exit_code {
-                            Some(0) | None => t!("chat.backgroundDone").into_owned(),
-                            Some(code) => crate::i18n::fill(
-                                &t!("chat.backgroundExit"),
-                                &[("code", &code.to_string())],
-                            ),
-                        },
-                    };
-                    (t!("chat.backgroundShell").into_owned().into(), icon, state)
-                }
-                BackgroundTask::Subagent(sub) => {
-                    let state = match (&sub.stop_reason, sub.state) {
-                        (Some(reason), _) => match reason.as_str() {
-                            "error" => t!("chat.backgroundFailed").into_owned(),
-                            "cancelled" => t!("chat.backgroundStopped").into_owned(),
-                            _ => t!("chat.backgroundDone").into_owned(),
-                        },
-                        (None, TaskPhase::Idle) => t!("chat.subagentIdle").into_owned(),
-                        (None, TaskPhase::Running) => t!("chat.activityRunning").into_owned(),
-                    };
-                    (
-                        t!("chat.backgroundSubagent").into_owned().into(),
-                        KitIconName::Bot,
-                        state,
-                    )
-                }
-                BackgroundTask::Workflow(run) => {
-                    let state = match run.status {
-                        TaskStatus::Running => t!("chat.activityRunning").into_owned(),
-                        TaskStatus::Failed => t!("chat.backgroundFailed").into_owned(),
-                        TaskStatus::Cancelled => t!("chat.backgroundStopped").into_owned(),
-                        TaskStatus::Completed => t!("chat.backgroundDone").into_owned(),
-                    };
-                    (
-                        t!("chat.backgroundWorkflow").into_owned().into(),
-                        KitIconName::Workflow,
-                        state,
-                    )
-                }
-            };
-            let title: SharedString = match task.title() {
-                "" => match task {
-                    BackgroundTask::Terminal(t) => t.terminal_id.clone(),
-                    BackgroundTask::Workflow(w) => w.tool_call_id.clone(),
-                    BackgroundTask::Subagent(sub) => sub.session_id.clone(),
-                }
-                other => other.to_owned(),
-            }
-            .into();
+            let (kind_label, icon, title, state) =
+                crate::background_detail_dialog::task_display_meta(task);
             let row_id = SharedString::from(format!("background-row-{index}"));
-            let runtime = self.runtime.clone();
             let wb = cx.entity();
-            let stop_task = task.clone();
-            let dismiss_task = task.clone();
-            let mut head = div()
+            let open_key = key.clone();
+            let head = div()
                 .flex()
                 .items_center()
                 .gap_2()
                 .min_w_0()
                 .px_2()
-                .py_1()
+                .py_1p5()
                 .child(
                     Icon::new(icon)
                         .small()
@@ -5260,42 +5254,31 @@ impl Workbench {
                         .text_size(ui_text(10.))
                         .text_color(theme.muted_foreground)
                         .child(state),
-                );
-            if task.cancellable() {
-                head = head.child(
-                    Button::new(SharedString::from(format!("background-stop-{index}")))
-                        .ghost()
+                )
+                .child(
+                    Icon::new(IconName::ChevronRight)
                         .xsmall()
-                        .label(t!("chat.backgroundStop"))
-                        .on_click(move |_, _, _| {
-                            runtime.send(UiCommand::CancelBackground { task: stop_task.clone() });
-                        }),
+                        .flex_none()
+                        .text_color(theme.muted_foreground),
                 );
-            } else if !live {
-                head = head.child(
-                    Button::new(SharedString::from(format!("background-dismiss-{index}")))
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::CircleX)
-                        .tooltip(t!("chat.backgroundDismiss"))
-                        .on_click(move |_, _, _| {
-                            runtime.send(UiCommand::DismissBackground { task: dismiss_task.clone() });
-                        }),
-                );
-            }
             let mut row = div()
                 .id(row_id.clone())
                 .test_support()
                 .flex()
                 .flex_col()
                 .min_w_0()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.list_hover))
                 .border_b_1()
                 .border_color(theme.border)
+                .on_click(move |_, _window, cx| {
+                    wb.update(cx, |this, cx| {
+                        this.open_background_detail(open_key.clone(), cx);
+                    });
+                })
                 .child(head);
-            // A shell's output: the last line as a preview, the tail behind it.
+            // A shell's 1-line last-output preview (full tail opens in detail).
             if let BackgroundTask::Terminal(terminal) = task {
-                let open = self.background_open.contains(&key);
-                let toggle_key = key.clone();
                 let preview: String = terminal
                     .output
                     .lines()
@@ -5303,55 +5286,19 @@ impl Workbench {
                     .find(|l| !l.trim().is_empty())
                     .map(str::to_owned)
                     .unwrap_or_else(|| t!("chat.backgroundNoOutput").into_owned());
-                let body_id = SharedString::from(format!("background-output-{index}"));
-                let mut body = div()
-                    .id(body_id.clone())
-                    .test_support()
-                    .px_2()
-                    .pb_1()
-                    .min_w_0()
-                    .cursor_pointer()
-                    .on_click(move |_, _window, cx| {
-                        wb.update(cx, |this, cx| {
-                            if !this.background_open.remove(&toggle_key) {
-                                this.background_open.insert(toggle_key.clone());
-                            }
-                            cx.notify();
-                        });
-                    })
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(ui_text(10.))
-                            .font_family(theme.mono_font_family.clone())
-                            .text_color(theme.muted_foreground)
-                            .child(preview),
-                    );
-                if open {
-                    let shown: String = terminal
-                        .output
-                        .lines()
-                        .rev()
-                        .take(BACKGROUND_OUTPUT_LINES)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    body = body.child(
-                        div()
-                            .id(SharedString::from(format!("background-tail-{index}")))
-                            .test_support()
-                            .pt_1()
-                            .text_size(ui_text(12.))
-                            .line_height(relative(1.4))
-                            .font_family(theme.mono_font_family.clone())
-                            .text_color(theme.muted_foreground)
-                            .child(shown),
-                    );
-                }
-                row = row.child(body);
+                row = row.child(
+                    div()
+                        .id(SharedString::from(format!("background-output-{index}")))
+                        .test_support()
+                        .px_2()
+                        .pb_1p5()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(ui_text(10.))
+                        .font_family(theme.mono_font_family.clone())
+                        .text_color(theme.muted_foreground)
+                        .child(preview),
+                );
             }
             list = list.child(row);
         }
@@ -9746,6 +9693,48 @@ impl Render for Workbench {
                     ))
                 },
             )
+            // Background task detail dialog (Shell output / Subagent transcript /
+            // Workflow status + Stop/Dismiss controls).
+            .when_some(
+                self.background_detail.as_deref().and_then(|open_key| {
+                    self.snap.active.as_ref().and_then(|tab| {
+                        tab.background
+                            .iter()
+                            .find(|item| item.key() == open_key)
+                            .cloned()
+                            .map(|task| {
+                                let child_messages = match &task {
+                                    protocol::background::BackgroundTask::Subagent(sub) => tab
+                                        .child_transcripts
+                                        .get(&sub.session_id)
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                    _ => Vec::new(),
+                                };
+                                (
+                                    task,
+                                    child_messages,
+                                    tab.instance_id.clone(),
+                                    tab.session_id.clone(),
+                                )
+                            })
+                    })
+                }),
+                |this, (task, child_messages, instance_id, session_id)| {
+                    this.child(
+                        crate::background_detail_dialog::render_background_detail_dialog(
+                            &task,
+                            &child_messages,
+                            instance_id.as_deref(),
+                            session_id.as_deref(),
+                            &self.background_detail_expanded,
+                            &runtime,
+                            &cx.entity().downgrade(),
+                            cx.theme(),
+                        ),
+                    )
+                },
+            )
             // The held-queue choice modal (V2 `InputRouting::Choice` /
             // `heldQueueDispositionRequired`): asks clear-or-keep when a prompt
             // lands on a paused queue with waiting items.
@@ -11941,6 +11930,7 @@ mod ui_tests {
         let with_notice = |reason: Option<&str>| {
             let mut snap = connected_snapshot();
             snap.active = Some(crate::runtime::TabView {
+                instance_id: None,
                 session_id: Some("sess_1".to_string()),
                 phase: TabPhase::Connected,
                 running: false,
@@ -11952,6 +11942,7 @@ mod ui_tests {
                 queue_editing: None,
                 held_queue_choice: None,
                 background: Vec::new(),
+                child_transcripts: std::collections::HashMap::new(),
                 has_more: false,
                 total_messages: None,
                 loading_earlier: false,
@@ -12621,6 +12612,7 @@ mod ui_tests {
         });
         let mut snap = connected_snapshot();
         let mut active = crate::runtime::TabView {
+            instance_id: None,
             session_id: Some("sess_1".to_string()),
             phase: TabPhase::Connected,
             running: false,
@@ -12657,6 +12649,7 @@ mod ui_tests {
             queue_editing: None,
             held_queue_choice: None,
             background: Vec::new(),
+            child_transcripts: std::collections::HashMap::new(),
             has_more: false,
             total_messages: None,
             loading_earlier: false,
@@ -13303,6 +13296,7 @@ mod ui_tests {
     /// connected, empty session).
     fn active_view(phase: TabPhase) -> crate::runtime::TabView {
         crate::runtime::TabView {
+            instance_id: Some("i1".to_string()),
             session_id: Some("sess_1".to_string()),
             phase,
             running: false,
@@ -13314,6 +13308,7 @@ mod ui_tests {
             queue_editing: None,
             held_queue_choice: None,
             background: Vec::new(),
+            child_transcripts: std::collections::HashMap::new(),
             has_more: false,
             total_messages: None,
             loading_earlier: false,
@@ -13783,7 +13778,10 @@ mod ui_tests {
     fn background_work_shows_as_activity_and_its_page_offers_each_items_control(
         cx: &mut TestAppContext,
     ) {
-        use protocol::background::{BackgroundTask, TaskStatus, TerminalTask, WorkflowTask};
+        use protocol::background::{
+            BackgroundTask, SubagentTask, TaskPhase, TaskStatus, TerminalTask, WorkflowTask,
+        };
+        use protocol::chat::{ChatMessage, ChatPart, ChatRole, ToolCallPart};
 
         let _windows = super::window_test_lock();
         cx.update(|cx| {
@@ -13802,6 +13800,15 @@ mod ui_tests {
                 cancellable: true,
                 task_id: Some("exec_1".to_string()),
             }),
+            BackgroundTask::Subagent(SubagentTask {
+                session_id: "child_1".to_string(),
+                title: "audit parser".to_string(),
+                state: TaskPhase::Running,
+                stop_reason: None,
+                error: None,
+                cancellable: true,
+                task_id: Some("agent_1".to_string()),
+            }),
             BackgroundTask::Workflow(WorkflowTask {
                 tool_call_id: "call_wf".to_string(),
                 status: TaskStatus::Completed,
@@ -13809,6 +13816,52 @@ mod ui_tests {
                 task_id: Some("run_42".to_string()),
             }),
         ];
+        view.child_transcripts.insert(
+            "child_1".to_string(),
+            vec![
+                ChatMessage {
+                    id: "cm_1".to_string(),
+                    role: ChatRole::User,
+                    parts: vec![ChatPart::Text {
+                        text: "check parser edge cases".to_string(),
+                    }],
+                    created_at: 1,
+                    collapsed: None,
+                    mid: None,
+                    file_changes: None,
+                    turn_ref: None,
+                },
+                ChatMessage {
+                    id: "cm_2".to_string(),
+                    role: ChatRole::Assistant,
+                    parts: vec![
+                        ChatPart::Thought {
+                            text: "scanning token rules".to_string(),
+                        },
+                        ChatPart::ToolCall(ToolCallPart {
+                            tool_call_id: "tc_1".to_string(),
+                            tool_name: "Read".to_string(),
+                            detail: "src/parser.rs".to_string(),
+                            status: "completed".to_string(),
+                            kind: None,
+                            raw_name: None,
+                            raw_input: None,
+                            partial_input: None,
+                            fold_kind: None,
+                            diffs: None,
+                        }),
+                        ChatPart::Text {
+                            text: "All cases verified.".to_string(),
+                        },
+                    ],
+                    created_at: 2,
+                    collapsed: None,
+                    mid: None,
+                    file_changes: None,
+                    turn_ref: None,
+                },
+            ],
+        );
         snap.active = Some(view);
         snap.tabs[0].background = 2;
         snap.background_count = 2;
@@ -13833,32 +13886,66 @@ mod ui_tests {
             window.draw(cx).clear(cx);
             window.draw(cx).clear(cx);
             assert!(window.find(label("background-list")).visible());
-            for index in 0..2 {
+            for index in 0..3 {
                 assert!(window.find(label(&format!("background-row-{index}"))).visible());
+                // Stop / Dismiss are no longer exposed directly on cards.
+                assert!(window.try_find(label(&format!("background-stop-{index}"))).is_none());
+                assert!(window
+                    .try_find(label(&format!("background-dismiss-{index}")))
+                    .is_none());
             }
-            // A live shell: Stop; no dismiss.
-            assert!(window.find(label("background-stop-0")).visible());
-            assert!(window.try_find(label("background-dismiss-0")).is_none());
-            // A finished run: dismiss; no stop.
-            assert!(window.find(label("background-dismiss-1")).visible());
-            assert!(window.try_find(label("background-stop-1")).is_none());
 
-            // The shell's output: a preview, the tail behind a click.
+            // 1) Shell row opens detail modal with full output, Copy output, and Stop.
+            window.click(label("background-row-0"), cx);
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert!(window.find(label("background-detail-dialog")).visible());
+            assert!(window.find(label("background-detail-output")).visible());
+            assert!(window.find(label("background-detail-copy-output")).visible());
+            assert!(window.find(label("background-detail-stop")).visible());
+            assert!(window.try_find(label("background-detail-dismiss")).is_none());
+            window.click(label("background-detail-stop"), cx);
+            window.click(label("background-detail-close"), cx);
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert!(window.try_find(label("background-detail-dialog")).is_none());
+
+            // 2) Subagent row opens detail modal with child transcript and collapsible parts.
+            window.click(label("background-row-1"), cx);
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert!(window.find(label("background-detail-transcript")).visible());
+            assert!(window.try_find(label("bg-thought-body-cm_2-0")).is_none());
+            window.click(label("bg-thought-cm_2-0"), cx);
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert!(window.find(label("bg-thought-body-cm_2-0")).visible());
+            assert!(window.try_find(label("bg-tool-body-cm_2-1")).is_none());
+            window.click(label("bg-tool-cm_2-1"), cx);
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert!(window.find(label("bg-tool-body-cm_2-1")).visible());
+            window.click(label("background-detail-close-x"), cx);
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert!(window.try_find(label("background-detail-dialog")).is_none());
+
+            // 3) Finished workflow row opens detail modal with workflow info,
+            // open-workflow action, and Dismiss (no Stop).
+            window.click(label("background-row-2"), cx);
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert!(window.find(label("background-detail-workflow")).visible());
+            assert!(window.find(label("background-detail-open-workflow")).visible());
+            assert!(window.find(label("background-detail-dismiss")).visible());
+            assert!(window.try_find(label("background-detail-stop")).is_none());
+            window.click(label("background-detail-dismiss"), cx);
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
             assert!(
-                window.try_find(label("background-tail-0")).is_none(),
-                "folded by default"
+                window.try_find(label("background-detail-dialog")).is_none(),
+                "dismissing from detail closes the modal"
             );
-            window.click(label("background-output-0"), cx);
-            window.draw(cx).clear(cx);
-            window.draw(cx).clear(cx);
-            assert!(window.find(label("background-tail-0")).visible());
-            window.click(label("background-output-0"), cx);
-            window.draw(cx).clear(cx);
-            window.draw(cx).clear(cx);
-            assert!(window.try_find(label("background-tail-0")).is_none());
-
-            window.click(label("background-stop-0"), cx);
-            window.click(label("background-dismiss-1"), cx);
         })
         .unwrap();
         let shape = |c: &UiCommand| match c {
@@ -13869,7 +13956,7 @@ mod ui_tests {
         assert_eq!(
             rt.recorded_commands().iter().map(shape).collect::<Vec<_>>(),
             vec!["stop terminal:call_b", "dismiss tool_call:call_wf"],
-            "each control names its own item"
+            "each control names its own item from inside the detail modal"
         );
     }
 

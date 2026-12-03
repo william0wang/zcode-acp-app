@@ -1614,11 +1614,17 @@ impl SessionCore {
         self.child_parent.get(child_id).map(String::as_str)
     }
 
-    /// Take one background item off its session's list (a finished card's
-    /// close control).
+    /// Take one background item off its session's list (a finished item's
+    /// dismiss control). For a subagent, drop its mirrored transcript and
+    /// child → parent routing entry as well so dismissed subagents do not
+    /// linger in memory.
     pub fn dismiss_background(&mut self, session_id: &str, key: &str) {
         if let Some(state) = self.background.get_mut(session_id) {
             state.remove(key);
+        }
+        if let Some(child_id) = key.strip_prefix("subagent:") {
+            self.child_transcripts.remove(child_id);
+            self.child_parent.remove(child_id);
         }
     }
 
@@ -4243,6 +4249,39 @@ mod tests {
         assert!(core.background.is_empty());
         assert!(core.child_transcripts.is_empty());
         assert!(core.child_parent.is_empty());
+    }
+
+    #[test]
+    fn dismissing_a_subagent_clears_its_child_transcript_and_parent_mapping() {
+        let mut core = connected_core();
+        core.on_update(
+            2000,
+            "sess_1",
+            bg(
+                "subagent_update",
+                json!({
+                    "sessionId": "child_1",
+                    "title": "audit module",
+                    "capabilities": { "cancel": {} },
+                    "state": { "state": "running" },
+                }),
+            ),
+            None,
+        );
+        core.on_update(
+            2001,
+            "child_1",
+            text_update("agent_message_chunk", Some("msg_a1"), "found two issues"),
+            None,
+        );
+        core.flush_update_batch(2130);
+        assert!(core.child_transcript("child_1").is_some());
+        assert_eq!(core.child_parent("child_1"), Some("sess_1"));
+
+        core.dismiss_background("sess_1", "subagent:child_1");
+        assert!(core.background_tasks("sess_1").is_empty());
+        assert!(core.child_transcript("child_1").is_none());
+        assert!(core.child_parent("child_1").is_none());
     }
 
     // ---- the outbox vs the server queue ----
