@@ -230,7 +230,6 @@
     "upgradeBusy": "检查/重启中…",
     "upgradeLatest": "Hub 已是最新 ({{version}})",
     "upgradeRestarted": "Hub 已重启到 {{version}}",
-    "workflows": "工作流",
     "workflowManage": "管理工作流…",
     "queue": "提示词队列",
     "queueAutoDrain": "自动发送排队消息",

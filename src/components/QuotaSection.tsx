@@ -72,39 +72,65 @@ function heatColor(pct: number): string {
 // One quota bar line. Exported for the plan-quota configuration screen
 // (ADR-0009), which renders the same allowance with spend controls under it —
 // one row implementation, so the two surfaces cannot drift apart visually.
+// `compact` (the side panels' card) lays the CLI's single line out literally —
+// label, bar, then the trailing `NN% · reset · count` beside it; the page
+// keeps the bar under the label.
 export function QuotaRow({
   label,
   percent,
   resetMs,
   used,
   total,
+  compact = false,
 }: {
   label: string;
   percent: number;
   resetMs?: number;
   used?: number;
   total?: number;
+  compact?: boolean;
 }) {
   const clamped = Math.min(100, Math.max(0, percent));
+  const bar = (
+    <div
+      className={`h-1 overflow-hidden rounded-full bg-selected ${
+        compact ? "min-w-8 flex-1" : "mt-1"
+      }`}
+    >
+      <div
+        className="h-full rounded-full"
+        style={{ width: `${clamped}%`, backgroundColor: heatColor(clamped) }}
+      />
+    </div>
+  );
+  // `used / total` when the API carries counts (GLM); the Go source only
+  // exposes a percentage, so those rows stay on `NN%`.
+  const value = (
+    <span className="shrink-0 truncate text-xs tabular-nums text-faint">
+      {used != null && total != null
+        ? `${used} / ${total}`
+        : `${fmtPercent(percent)}%`}
+      {resetMs != null && ` · ${fmtResetTime(resetMs)}`}
+    </span>
+  );
+  if (compact) {
+    return (
+      <div className="flex items-center gap-2 px-4 py-1.5">
+        <span className="min-w-0 truncate font-mono text-xs text-dim">
+          {label}
+        </span>
+        {bar}
+        {value}
+      </div>
+    );
+  }
   return (
     <div className="px-4 py-1.5">
       <div className="flex items-baseline justify-between gap-3">
         <span className="shrink-0 font-mono text-xs text-dim">{label}</span>
-        {/* `used / total` when the API carries counts (GLM); the Go source
-            only exposes a percentage, so those rows stay on `NN%`. */}
-        <span className="shrink-0 truncate text-xs tabular-nums text-faint">
-          {used != null && total != null
-            ? `${used} / ${total}`
-            : `${fmtPercent(percent)}%`}
-          {resetMs != null && ` · ${fmtResetTime(resetMs)}`}
-        </span>
+        {value}
       </div>
-      <div className="mt-1 h-1 overflow-hidden rounded-full bg-selected">
-        <div
-          className="h-full rounded-full"
-          style={{ width: `${clamped}%`, backgroundColor: heatColor(clamped) }}
-        />
-      </div>
+      {bar}
     </div>
   );
 }
@@ -118,7 +144,7 @@ export function SectionLabel({
 }) {
   return (
     <h3
-      className={`px-4 pb-0.5 pt-3 text-2xs font-medium uppercase tracking-wide text-faint ${
+      className={`px-4 pb-0.5 pt-2 text-2xs font-medium uppercase tracking-wide text-faint ${
         divided ? "mt-2 border-t border-hairline" : ""
       }`}
     >
@@ -146,7 +172,7 @@ export function QuotaSection() {
 
   return (
     <>
-      <div className="mt-2 flex items-center justify-between border-t border-hairline px-4 pb-0.5 pt-3">
+      <div className="mt-1 flex items-center justify-between border-t border-hairline px-4 pb-1 pt-2">
         <h3 className="text-2xs font-medium uppercase tracking-wide text-faint">
           {t("quota.title")}
         </h3>
@@ -188,6 +214,7 @@ export function QuotaSection() {
                   // used/total; every other row stays on `NN%`.
                   used={it.key === "mcp" ? it.usedCount : undefined}
                   total={it.key === "mcp" ? it.totalCount : undefined}
+                  compact
                 />
               ))
             ) : (
@@ -206,6 +233,7 @@ export function QuotaSection() {
                       label={w.label}
                       percent={w.usagePercent}
                       resetMs={w.resetsAt}
+                      compact
                     />
                   ))
                 ) : (
@@ -228,6 +256,7 @@ export function QuotaSection() {
                         label={w.label}
                         percent={w.usagePercent}
                         resetMs={w.resetsAt}
+                        compact
                       />
                     ))
                   ) : (

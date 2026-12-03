@@ -230,7 +230,6 @@
     "upgradeBusy": "Checking / restarting…",
     "upgradeLatest": "Hub is up to date ({{version}})",
     "upgradeRestarted": "Hub restarted onto {{version}}",
-    "workflows": "Workflows",
     "workflowManage": "Manage workflows…",
     "queue": "Prompt queue",
     "queueAutoDrain": "Send queued messages automatically",

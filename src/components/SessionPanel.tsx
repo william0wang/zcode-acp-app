@@ -15,9 +15,16 @@ import { PanelShell } from "./SidePanel";
 import { QuotaSection, SectionLabel } from "./QuotaSection";
 import { ConfigToggle } from "./config/ConfigFormSheet";
 
+// The panel's density unit: a flat full-width entry row at the compact 36px
+// (py-2) — tight enough that a session's tools, config and queue share one
+// screen, still a comfortable touch target at full panel width.
+const ROW =
+  "flex w-full items-center justify-between gap-3 px-4 py-2 text-left hover:bg-hover active:bg-active";
+
 // Session-scoped right panel shown in chat: the session's tools (terminal,
-// files), config options (model / mode / thought) plus the shared account
-// quota card. Global settings live in SettingsPanel.
+// files, workflows), config options (model / mode / thought), the prompt
+// queue, plus the shared account quota card. Global settings live in
+// SettingsPanel.
 export function SessionPanel({
   onClose,
   onOpenFiles,
@@ -56,7 +63,7 @@ export function SessionPanel({
   return (
     <PanelShell title={t("panel.session")} onClose={onClose}>
       {/* The header keeps a single button, so the session's tools enter from
-          here. Both open full-screen overlays above the chat, hence the panel
+          here. All open full-screen overlays above the chat, hence the panel
           closes first. */}
       {(activeSessionId != null || fsCapable) && (
         <>
@@ -72,7 +79,7 @@ export function SessionPanel({
                 onClose();
                 openTerminal();
               }}
-              className="flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left hover:bg-hover active:bg-active"
+              className={ROW}
             >
               <span className="flex items-center gap-2 text-sm text-dim">
                 <SquareTerminal className="size-3.5 shrink-0 text-faint" />
@@ -96,11 +103,26 @@ export function SessionPanel({
                 onClose();
                 onOpenFiles();
               }}
-              className="flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left hover:bg-hover active:bg-active"
+              className={ROW}
             >
               <span className="flex items-center gap-2 text-sm text-dim">
                 <FolderOpen className="size-3.5 shrink-0 text-faint" />
                 {t("files.title")}
+              </span>
+              <ChevronRight className="size-4 shrink-0 text-faint" />
+            </button>
+          )}
+          {/* The single workflow entry: launching, live runs, history and
+              cleanup all live INSIDE the management page — the panel keeps
+              nothing workflow-specific of its own, so it rides the tool rows
+              instead of a one-row section. Its visibility rides the
+              per-instance gate verdict (the same fail-closed rule the config
+              screen applies). */}
+          {workflowEnabled && activeSessionId != null && (
+            <button onClick={() => openConfig("workflows")} className={ROW}>
+              <span className="flex items-center gap-2 text-sm text-dim">
+                <Workflow className="size-3.5 shrink-0 text-faint" />
+                {t("panel.workflowManage")}
               </span>
               <ChevronRight className="size-4 shrink-0 text-faint" />
             </button>
@@ -121,7 +143,7 @@ export function SessionPanel({
               <button
                 key={opt.id}
                 onClick={() => setConfigOpen(opt.id)}
-                className="flex items-center justify-between gap-3 px-4 py-2.5 text-left hover:bg-hover active:bg-active"
+                className={ROW}
               >
                 <span className="shrink-0 text-sm text-dim">
                   {t(`config.${opt.id}`, { defaultValue: opt.name ?? opt.id })}
@@ -145,7 +167,10 @@ export function SessionPanel({
       {activeSessionId != null && queueView && (
         <>
           <SectionLabel title={t("panel.queue")} />
-          <div className="flex items-center gap-3 px-4 py-2.5">
+          {/* One block, not two padded rows: the second setting opens right
+              under the first, and only the block's own foot pads the hint
+              off the next section. */}
+          <div className="flex items-center gap-3 px-4 py-2">
             <span className="flex-1 text-sm text-dim">{t("panel.queueAutoDrain")}</span>
             <ConfigToggle
               checked={queueView.queue.autoDrain}
@@ -153,7 +178,7 @@ export function SessionPanel({
               onChange={(next) => void queueSetAutoDrain(activeSessionId, next)}
             />
           </div>
-          <div className="px-4 py-2.5">
+          <div className="px-4 pb-2 pt-1.5">
             <div className="flex items-center gap-3">
               <span className="flex-1 text-sm text-dim">{t("panel.followupMode")}</span>
               <div
@@ -182,25 +207,6 @@ export function SessionPanel({
             </div>
             <p className="mt-1 text-xs text-faint">{t("panel.followupHint")}</p>
           </div>
-        </>
-      )}
-
-      {workflowEnabled && activeSessionId != null && (
-        <>
-          <SectionLabel title={t("panel.workflows")} />
-          {/* The single workflow entry: launching, live runs, history and
-              cleanup all live INSIDE the management page — the panel keeps
-              nothing workflow-specific of its own. */}
-          <button
-            onClick={() => openConfig("workflows")}
-            className="flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left hover:bg-hover active:bg-active"
-          >
-            <span className="flex items-center gap-2 text-sm text-dim">
-              <Workflow className="size-3.5 shrink-0 text-faint" />
-              {t("panel.workflowManage")}
-            </span>
-            <ChevronRight className="size-4 shrink-0 text-faint" />
-          </button>
         </>
       )}
 
