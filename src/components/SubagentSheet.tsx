@@ -1,11 +1,11 @@
 // Subagent drill-down (ADR-0011 R5; server ADR-0039 B6). A subagent runs as
 // its own child session; the bridge mirrors its transcript to the parent's
 // V2 holders as read-only updates addressed to the child id. This sheet shows
-// that transcript and the one action the parent has over it — stop.
+// that transcript and hosts the stop / dismiss controls for the subagent.
 
 import { useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
-import { Brain, ChevronDown, Square } from "lucide-react";
+import { Brain, ChevronDown, Square, X } from "lucide-react";
 import { useAppStore } from "../store/appStore";
 import { isTaskLive } from "../store/background";
 import { Sheet } from "../ui";
@@ -80,6 +80,7 @@ export function SubagentSheet() {
     (s) => (childId ? s.childTranscripts[childId] : undefined) ?? NO_MESSAGES,
   );
   const cancelBackground = useAppStore((s) => s.cancelBackground);
+  const dismissBackground = useAppStore((s) => s.dismissBackground);
   // Stick to the bottom while the child streams, unless the user scrolled up.
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const stick = useRef(true);
@@ -90,13 +91,24 @@ export function SubagentSheet() {
 
   const running = task ? isTaskLive(task) : true;
   let stateLabel = t("chat.activityRunning");
-  if (task && !running) {
-    stateLabel =
-      task.stopReason === "cancelled"
-        ? t("chat.backgroundStopped")
-        : task.stopReason === "error"
-          ? t("chat.backgroundFailed")
-          : t("chat.backgroundDone");
+  let stateTone = "text-dim";
+  if (task) {
+    if (!running) {
+      if (task.stopReason === "cancelled") {
+        stateLabel = t("chat.backgroundStopped");
+        stateTone = "text-warning";
+      } else if (task.stopReason === "error") {
+        stateLabel = t("chat.backgroundFailed");
+        stateTone = "text-danger";
+      } else {
+        stateLabel = t("chat.backgroundDone");
+        stateTone = "text-success";
+      }
+    } else if (!task.cancellable) {
+      stateLabel = t("chat.backgroundStopping");
+    } else if (task.state === "idle") {
+      stateLabel = t("chat.subagentIdle");
+    }
   }
   return (
     <Sheet
@@ -105,24 +117,17 @@ export function SubagentSheet() {
       title={task?.title || t("chat.backgroundSubagent")}
       className="flex max-h-[82vh] w-full flex-col overflow-hidden"
     >
-      <div className="mb-2 flex items-center justify-between gap-2 text-xs text-dim">
-        <span className="flex min-w-0 items-center gap-1.5">
+      <div className="mb-2 flex items-center justify-between gap-2 text-xs">
+        <span className={`flex min-w-0 items-center gap-1.5 ${stateTone}`}>
           {running && <Spinner className="size-3 shrink-0" />}
           <span className="truncate">{stateLabel}</span>
         </span>
-        {task && running && task.cancellable && (
-          <button
-            onClick={() => {
-              haptic();
-              void cancelBackground(task);
-            }}
-            className="flex shrink-0 items-center gap-1 rounded-lg bg-raised px-2.5 py-1.5 text-xs font-medium text-ink ring-1 ring-inset ring-hairline hover:bg-hover active:bg-active"
-          >
-            <Square className="size-3" />
-            {t("chat.backgroundStop")}
-          </button>
-        )}
       </div>
+      {task?.error && (
+        <div className="mb-2 rounded-xl bg-danger/10 px-3 py-2 text-xs text-danger ring-1 ring-inset ring-danger/20">
+          {task.error}
+        </div>
+      )}
       <div
         ref={scrollRef}
         onScroll={(e) => {
@@ -143,6 +148,40 @@ export function SubagentSheet() {
           </div>
         )}
       </div>
+      {task && (
+        <div className="mt-3 flex items-center justify-end gap-2 border-t border-hairline pt-3">
+          {running ? (
+            task.cancellable ? (
+              <button
+                onClick={() => {
+                  haptic();
+                  void cancelBackground(task);
+                }}
+                className="flex items-center justify-center gap-1.5 rounded-xl bg-raised px-3.5 py-2 text-xs font-medium text-danger ring-1 ring-inset ring-hairline hover:bg-hover active:bg-active"
+              >
+                <Square className="size-3" />
+                {t("chat.backgroundStop")}
+              </button>
+            ) : (
+              <span className="flex items-center gap-1.5 px-2 py-2 text-xs text-faint">
+                <Spinner className="size-3.5 shrink-0" />
+                {t("chat.backgroundStopping")}
+              </span>
+            )
+          ) : (
+            <button
+              onClick={() => {
+                haptic();
+                dismissBackground(task);
+              }}
+              className="flex items-center justify-center gap-1.5 rounded-xl bg-raised px-3.5 py-2 text-xs font-medium text-ink ring-1 ring-inset ring-hairline hover:bg-hover active:bg-active"
+            >
+              <X className="size-3.5" />
+              {t("chat.backgroundDismiss")}
+            </button>
+          )}
+        </div>
+      )}
     </Sheet>
   );
 }

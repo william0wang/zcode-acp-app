@@ -564,3 +564,64 @@ test("a workflow page's Stop without an owning instance cancels the listed run's
   expect(unknown).toBe(false);
   expect(store.getState().toast?.text).toContain("run not found");
 });
+
+test("dismissing a subagent clears its child transcript and closes its detail sheet", async () => {
+  const store = await connectedStore();
+  const ws = FakeWebSocket.current!;
+  registerSubagent(ws, "child_a");
+  registerSubagent(ws, "child_b");
+  ws.update("child_a", {
+    sessionUpdate: "agent_message",
+    messageId: "m_a",
+    content: [{ type: "text", text: "from a" }],
+  });
+  ws.update("child_b", {
+    sessionUpdate: "agent_message",
+    messageId: "m_b",
+    content: [{ type: "text", text: "from b" }],
+  });
+  await vi.waitFor(() => {
+    expect(store.getState().childTranscripts.child_a).toHaveLength(1);
+    expect(store.getState().childTranscripts.child_b).toHaveLength(1);
+  });
+
+  ws.update("sess_1", {
+    sessionUpdate: "subagent_update",
+    sessionId: "child_a",
+    capabilities: null,
+    state: { state: "idle", stopReason: "end_turn" },
+  });
+  store.getState().openSubagent("child_a");
+  expect(store.getState().subagentSheet).toBe("child_a");
+
+  store.getState().dismissBackground(task(store, "subagent", "child_a")!);
+  expect(task(store, "subagent", "child_a")).toBeUndefined();
+  expect(store.getState().childTranscripts.child_a).toBeUndefined();
+  expect(store.getState().subagentSheet).toBeNull();
+  // Sibling subagent state stays intact.
+  expect(task(store, "subagent", "child_b")).toBeDefined();
+  expect(store.getState().childTranscripts.child_b).toHaveLength(1);
+});
+
+test("openWorkflowRun sets workflowRunTarget and navigates to the workflows config section", async () => {
+  const store = await connectedStore();
+  store.getState().openWorkflowRun({
+    sessionId: "sess_1",
+    runId: "run_99",
+    name: "Workflow: deploy",
+    instanceId: "inst1",
+  });
+  expect(store.getState().workflowRunTarget).toEqual({
+    sessionId: "sess_1",
+    runId: "run_99",
+    name: "Workflow: deploy",
+    instanceId: "inst1",
+  });
+  expect(store.getState().configOpen).toBe(true);
+  expect(store.getState().configSection).toBe("workflows");
+  expect(store.getState().configDeepEntry).toBe(true);
+  store.getState().clearWorkflowRunTarget();
+  store.getState().closeConfig();
+  expect(store.getState().workflowRunTarget).toBeNull();
+});
+

@@ -4875,6 +4875,22 @@ export const useAppStore = create<AppState>((set, get) => {
     dismissBackground: (task) => {
       const sid = get().activeSessionId;
       if (sid) updateBackgroundTask(sid, task, () => null);
+      if (task.type === "subagent") {
+        childParent.delete(task.sessionId);
+        set((s) => {
+          const hasTranscript = task.sessionId in s.childTranscripts;
+          const closing = s.subagentSheet === task.sessionId;
+          if (!hasTranscript && !closing) return {};
+          const next: Partial<AppState> = {};
+          if (hasTranscript) {
+            const childTranscripts = { ...s.childTranscripts };
+            delete childTranscripts[task.sessionId];
+            next.childTranscripts = childTranscripts;
+          }
+          if (closing) next.subagentSheet = null;
+          return next;
+        });
+      }
     },
 
     openSubagent: (sessionId) => set({ subagentSheet: sessionId }),
