@@ -444,6 +444,26 @@ impl HubClient {
         Ok(())
     }
 
+    /// Archives or unarchives a session (bridge V2 face, ADR-0039 B9). Any
+    /// bridge can flip the shared archive flag; archiving also closes the
+    /// conversation on a bridge that holds it, and unarchiving lets it load
+    /// again.
+    pub async fn archive_session(
+        &self,
+        instance_id: &str,
+        session_id: &str,
+        archived: bool,
+    ) -> Result<(), HubApiError> {
+        let action = if archived { "archive" } else { "unarchive" };
+        let path = format!(
+            "/api/instances/{instance_id}/sessions/{}/{action}",
+            encode_query_component(session_id)
+        );
+        self.fetch(&path, HttpMethod::Post, None, &FetchOpts::default())
+            .await?;
+        Ok(())
+    }
+
     /// One directory level of the hub machine's filesystem. Absent `path`
     /// lists the home dir; navigate by the RESOLVED `path` in the answer.
     pub async fn fs_browse(&self, path: Option<&str>) -> Result<FsBrowseResult, HubApiError> {

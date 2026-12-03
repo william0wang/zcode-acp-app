@@ -79,6 +79,8 @@ pub struct HubSessionInfo {
     pub updated_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
 }
 
 /// One bridge of GET /api/instances. The current hub always sends
@@ -195,6 +197,8 @@ pub struct HubHistorySession {
     pub live: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_activity: Option<WorkflowActivity>,
     /// Unknown keys survive a round trip.

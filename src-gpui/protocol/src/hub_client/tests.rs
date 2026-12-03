@@ -409,6 +409,23 @@ async fn delete_project_posts_the_workspace_tombstone_route_with_the_path_in_the
 }
 
 #[tokio::test]
+async fn archive_session_posts_archive_and_unarchive_routes_with_encoded_session_id() {
+    let http = Arc::new(ScriptedHttp::default());
+    let clock = Arc::new(MockClock::new());
+    http.push(res_json(200, json!({ "ok": true, "archived": true })));
+    http.push(res_json(200, json!({ "ok": true, "archived": false })));
+    let c = client(http.clone(), clock);
+    c.archive_session("inst 1", "sess/a", true).await.unwrap();
+    c.archive_session("inst 1", "sess/a", false).await.unwrap();
+    let calls = http.requested.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].url, "http://hub/api/instances/inst 1/sessions/sess%2Fa/archive");
+    assert_eq!(calls[0].method, HttpMethod::Post);
+    assert_eq!(calls[1].url, "http://hub/api/instances/inst 1/sessions/sess%2Fa/unarchive");
+    assert_eq!(calls[1].method, HttpMethod::Post);
+}
+
+#[tokio::test]
 async fn fs_file_text_trusts_first_line_header_and_strips_the_trailing_newline() {
     let http = Arc::new(ScriptedHttp::default());
     let clock = Arc::new(MockClock::new());

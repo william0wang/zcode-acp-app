@@ -148,6 +148,21 @@ struct RemotePaneBinding {
     session_id: String,
 }
 
+/// Pending destructive confirmation modal (delete project or delete session).
+#[derive(Debug, Clone)]
+enum ConfirmAction {
+    DeleteSession {
+        /// `Some(id)` = sidebar live session; `None` = history dialog row.
+        instance_id: Option<String>,
+        session_id: String,
+        workspace_path: String,
+        title: String,
+    },
+    DeleteProject {
+        workspace_path: String,
+    },
+}
+
 pub struct Workbench {
     pub(crate) runtime: ProtocolRuntime,
     pub(crate) snap: WorkbenchSnapshot,
@@ -410,6 +425,12 @@ pub struct Workbench {
     /// The rename sheet's single-line draft.
     rename_input: Entity<InputState>,
     _rename_sub: Subscription,
+    /// Pending destructive confirmation modal (delete project or delete session).
+    confirm_action: Option<ConfirmAction>,
+    /// History dialog's Active / Archived filter toggle (view-local, resets
+    /// whenever leaving a project or closing the history dialog).
+    history_archived_only: bool,
+    history_selected_workspace: Option<String>,
     /// Open change-detail modal's turn handle (for resetting per-file folds
     /// when a different turn is opened), one-shot auto-expand guard, plus the
     /// expanded file paths.
@@ -1874,6 +1895,9 @@ impl Workbench {
             rename_prefill: None,
             rename_input,
             _rename_sub: rename_sub,
+            confirm_action: None,
+            history_archived_only: false,
+            history_selected_workspace: None,
             change_detail_turn: None,
             change_detail_auto_expanded: false,
             expanded_change_files: std::collections::HashSet::new(),
@@ -2473,6 +2497,8 @@ impl Workbench {
             self.about_open = false;
         } else if self.lightbox.take().is_some() {
             // View-local — closing it is purely ours.
+        } else if self.confirm_action.take().is_some() {
+            // Destructive confirmation sheet is view-local — Esc cancels.
         } else if self.rename_target.take().is_some() {
             // The rename sheet is view-local — closing it is purely ours.
         } else if self
@@ -2714,6 +2740,42 @@ impl Workbench {
                 session_id,
                 title,
             });
+        }
+        cx.notify();
+    }
+
+    fn open_confirm(&mut self, action: ConfirmAction, cx: &mut Context<Self>) {
+        self.confirm_action = Some(action);
+        cx.notify();
+    }
+
+    fn submit_confirm(&mut self, cx: &mut Context<Self>) {
+        if let Some(action) = self.confirm_action.take() {
+            match action {
+                ConfirmAction::DeleteProject { workspace_path } => {
+                    self.runtime.send(UiCommand::DeleteProject { workspace_path });
+                }
+                ConfirmAction::DeleteSession {
+                    instance_id: Some(instance_id),
+                    session_id,
+                    workspace_path,
+                    ..
+                } => {
+                    self.runtime.send(UiCommand::DeleteSession {
+                        instance_id,
+                        session_id,
+                        workspace_path,
+                    });
+                }
+                ConfirmAction::DeleteSession {
+                    instance_id: None,
+                    session_id,
+                    ..
+                } => {
+                    self.runtime
+                        .send(UiCommand::DeleteHistorySession { session_id });
+                }
+            }
         }
         cx.notify();
     }
@@ -3073,6 +3135,21 @@ impl Workbench {
             self.change_detail_turn = open_turn;
             self.change_detail_auto_expanded = false;
             self.expanded_change_files.clear();
+        }
+        // Reset the history dialog's Active/Archived filter whenever the dialog
+        // closes or drills into a different project.
+        let history_ws = if self.snap.history.open {
+            self.snap
+                .history
+                .selected
+                .as_ref()
+                .map(|s| s.workspace_path.clone())
+        } else {
+            None
+        };
+        if self.history_selected_workspace != history_ws {
+            self.history_selected_workspace = history_ws;
+            self.history_archived_only = false;
         }
         if !self.change_detail_auto_expanded {
             if let Some(detail) = self.tab.as_ref().and_then(|t| t.change_detail.as_ref()) {
@@ -5388,28 +5465,71 @@ impl Workbench {
                 // deep workspace made the heading run past the panel's width
                 // and ellipsize mid-directory (user feedback, 2026-10-21).
                 // The full path stays one hover away.
-                rows.push(
-                    div()
-                        .id(SharedString::from(format!(
-                            "session-group-{}",
-                            sess.workspace
+                let group_ws = sess.workspace.clone();
+                let mut group_row = div()
+                    .id(SharedString::from(format!(
+                        "session-group-{}",
+                        sess.workspace
+                    )))
+                    .test_support()
+                    .mt_1()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "session-group-label-{}",
+                                sess.workspace
+                            )))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(ui_text(10.))
+                            .text_color(theme.muted_foreground)
+                            .child(if sess.workspace.is_empty() {
+                                "(no workspace)".to_string()
+                            } else {
+                                project_name(&sess.workspace)
+                            })
+                            .tooltip({
+                                let full = sess.workspace.clone();
+                                move |window, cx| Tooltip::new(full.clone()).build(window, cx)
+                            }),
+                    );
+                if !group_ws.is_empty() {
+                    let wb = cx.entity();
+                    let delete_ws = group_ws.clone();
+                    group_row = group_row.child(
+                        Button::new(SharedString::from(format!(
+                            "session-group-menu-{}",
+                            group_ws
                         )))
-                        .test_support()
-                        .mt_1()
-                        .text_size(ui_text(10.))
-                        .text_color(theme.muted_foreground)
-                        .truncate()
-                        .child(if sess.workspace.is_empty() {
-                            "(no workspace)".to_string()
-                        } else {
-                            project_name(&sess.workspace)
-                        })
-                        .tooltip({
-                            let full = sess.workspace.clone();
-                            move |window, cx| Tooltip::new(full.clone()).build(window, cx)
-                        })
-                        .into_any_element(),
-                );
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Ellipsis)
+                        .tooltip(t!("historyDialog.deleteProject"))
+                        .dropdown_menu(move |menu, _, _| {
+                            let wb = wb.clone();
+                            let ws = delete_ws.clone();
+                            menu.item(
+                                PopupMenuItem::new(t!("historyDialog.deleteProject").into_owned())
+                                    .on_click(move |_, _, cx| {
+                                        wb.update(cx, |wb, cx| {
+                                            wb.open_confirm(
+                                                ConfirmAction::DeleteProject {
+                                                    workspace_path: ws.clone(),
+                                                },
+                                                cx,
+                                            )
+                                        });
+                                    }),
+                            )
+                        }),
+                    );
+                }
+                rows.push(group_row.into_any_element());
             }
             rows.push(self.render_session_row(sess, cx).into_any_element());
         }
@@ -5497,7 +5617,9 @@ impl Workbench {
         let wb = cx.entity();
         let menu_instance = sess.instance_id.clone();
         let menu_session = sess.session_id.clone();
+        let menu_workspace = sess.workspace.clone();
         let menu_prefill = sess.title.clone();
+        let menu_display_title = title.clone();
         let menu_pinned = sess.pinned;
         let menu_runtime = self.runtime.clone();
         let actions = div()
@@ -5521,18 +5643,22 @@ impl Workbench {
                 .dropdown_menu(move |menu, _, _| {
                     let mut m = menu;
                     // The builder runs on every open — fresh captures.
-                    let (wb, inst, sid, prefill) = (
+                    let (wb_rename, inst, sid, prefill) = (
                         wb.clone(),
                         menu_instance.clone(),
                         menu_session.clone(),
                         menu_prefill.clone(),
                     );
                     let pinned = menu_pinned;
-                    m = m.item(PopupMenuItem::new("Rename…").on_click(move |_, _, cx| {
-                        wb.update(cx, |wb, cx| {
-                            wb.open_rename(inst.clone(), sid.clone(), prefill.clone(), cx)
-                        });
-                    }));
+                    m = m.item(
+                        PopupMenuItem::new(t!("chat.renameSession").into_owned()).on_click(
+                            move |_, _, cx| {
+                                wb_rename.update(cx, |wb, cx| {
+                                    wb.open_rename(inst.clone(), sid.clone(), prefill.clone(), cx)
+                                });
+                            },
+                        ),
+                    );
                     // Pin (req 0.4, the TS swipe action as a desktop menu
                     // item): local display order, persisted.
                     let (runtime, sid) = (menu_runtime.clone(), menu_session.clone());
@@ -5551,12 +5677,52 @@ impl Workbench {
                         menu_instance.clone(),
                         menu_session.clone(),
                     );
+                    m = m.item(
+                        PopupMenuItem::new(t!("chat.archiveSession").into_owned()).on_click(
+                            move |_, _, _| {
+                                runtime.send(UiCommand::ArchiveSession {
+                                    instance_id: inst.clone(),
+                                    session_id: sid.clone(),
+                                    archived: true,
+                                });
+                            },
+                        ),
+                    );
+                    let (runtime, inst, sid) = (
+                        menu_runtime.clone(),
+                        menu_instance.clone(),
+                        menu_session.clone(),
+                    );
                     m = m.item(PopupMenuItem::new(t!("chat.endSession").into_owned()).on_click(move |_, _, _| {
                         runtime.send(UiCommand::CloseSession {
                             instance_id: inst.clone(),
                             session_id: sid.clone(),
                         });
                     }));
+                    let (wb_del, inst, sid, ws, display_title) = (
+                        wb.clone(),
+                        menu_instance.clone(),
+                        menu_session.clone(),
+                        menu_workspace.clone(),
+                        menu_display_title.clone(),
+                    );
+                    m = m.item(
+                        PopupMenuItem::new(t!("chat.deleteSession").into_owned()).on_click(
+                            move |_, _, cx| {
+                                wb_del.update(cx, |wb, cx| {
+                                    wb.open_confirm(
+                                        ConfirmAction::DeleteSession {
+                                            instance_id: Some(inst.clone()),
+                                            session_id: sid.clone(),
+                                            workspace_path: ws.clone(),
+                                            title: display_title.clone(),
+                                        },
+                                        cx,
+                                    )
+                                });
+                            },
+                        ),
+                    );
                     m
                 }),
             );
@@ -5843,8 +6009,51 @@ impl Workbench {
                     }
                     for p in shown {
                         let runtime = self.runtime.clone();
+                        let wb = cx.entity();
                         let workspace = p.workspace_path.clone();
                         let hover_path = workspace.clone();
+                        let delete_ws = workspace.clone();
+                        let deleting = self.snap.history.deleting_project.as_deref()
+                            == Some(workspace.as_str());
+                        let project_actions = div()
+                            .id(SharedString::from(format!(
+                                "history-project-menu-wrap-{}",
+                                workspace
+                            )))
+                            .flex_none()
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "history-project-menu-{}",
+                                    workspace
+                                )))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Ellipsis)
+                                .tooltip(t!("historyDialog.deleteProject"))
+                                .disabled(self.snap.history.deleting_project.is_some())
+                                .dropdown_menu(move |menu, _, _| {
+                                    let wb = wb.clone();
+                                    let ws = delete_ws.clone();
+                                    menu.item(
+                                        PopupMenuItem::new(
+                                            t!("historyDialog.deleteProject").into_owned(),
+                                        )
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                wb.update(cx, |wb, cx| {
+                                                    wb.open_confirm(
+                                                        ConfirmAction::DeleteProject {
+                                                            workspace_path: ws.clone(),
+                                                        },
+                                                        cx,
+                                                    )
+                                                });
+                                            },
+                                        ),
+                                    )
+                                }),
+                            );
                         column = column.child(
                             div()
                                 .id(SharedString::from(format!("history-project-{}", workspace)))
@@ -5872,8 +6081,13 @@ impl Workbench {
                                         .text_color(theme.muted_foreground)
                                         // TS ProjectHistoryDialog:529 — count
                                         // plus fmtRelative(lastActive).
-                                        .child(project_meta_line(p.sessions, p.last_active)),
+                                        .child(if deleting {
+                                            "deleting…".to_string()
+                                        } else {
+                                            project_meta_line(p.sessions, p.last_active)
+                                        }),
                                 )
+                                .child(project_actions)
                                 // The chooser shows only the leaf name — the
                                 // hover disambiguates same-named projects with
                                 // the full workspace path.
@@ -5919,7 +6133,78 @@ impl Workbench {
                     .child(t!("historyDialog.waking").into_owned()),
             );
         }
-        for row in &selected.rows {
+        let archived_count = selected.rows.iter().filter(|r| r.archived).count();
+        if archived_count > 0 || self.history_archived_only {
+            let wb_all = cx.entity();
+            let wb_arch = cx.entity();
+            let archived_label = crate::i18n::fill(
+                &t!("historyDialog.filterArchived"),
+                &[("n", &archived_count.to_string())],
+            );
+            let mut all_btn = Button::new("history-filter-all")
+                .xsmall()
+                .label(t!("historyDialog.filterAll").into_owned())
+                .on_click(move |_, _, cx| {
+                    wb_all.update(cx, |wb, cx| {
+                        wb.history_archived_only = false;
+                        cx.notify();
+                    });
+                });
+            all_btn = if !self.history_archived_only {
+                all_btn.primary()
+            } else {
+                all_btn.secondary()
+            };
+            let mut arch_btn = Button::new("history-filter-archived")
+                .xsmall()
+                .label(archived_label)
+                .on_click(move |_, _, cx| {
+                    wb_arch.update(cx, |wb, cx| {
+                        wb.history_archived_only = true;
+                        cx.notify();
+                    });
+                });
+            arch_btn = if self.history_archived_only {
+                arch_btn.primary()
+            } else {
+                arch_btn.secondary()
+            };
+            column = column.child(
+                div()
+                    .id("history-filter-bar")
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .pb_1()
+                    .child(all_btn)
+                    .child(arch_btn),
+            );
+        }
+        let visible_rows: Vec<&HistoryRow> = selected
+            .rows
+            .iter()
+            .filter(|r| {
+                if self.history_archived_only {
+                    r.archived
+                } else {
+                    !r.archived
+                }
+            })
+            .collect();
+        if visible_rows.is_empty() && !selected.loading_page {
+            column = column.child(
+                div()
+                    .text_size(ui_text(12.))
+                    .text_color(theme.muted_foreground)
+                    .child(if self.history_archived_only {
+                        t!("historyDialog.archivedEmpty").into_owned()
+                    } else {
+                        t!("historyDialog.listEmpty").into_owned()
+                    }),
+            );
+        }
+        for row in &visible_rows {
             column = column.child(self.render_history_row(&selected.workspace_path, row, cx));
         }
         // Load more passes the server's composite cursor back VERBATIM;
@@ -5939,7 +6224,7 @@ impl Workbench {
                     .disabled(selected.loading_more)
                     .on_click(move |_, _, _| runtime3.send(UiCommand::HistoryLoadMore)),
             );
-        } else if !selected.rows.is_empty() && !selected.loading_page {
+        } else if !visible_rows.is_empty() && !selected.loading_page {
             column = column.child(
                 div()
                     .text_size(ui_text(10.))
@@ -5972,12 +6257,20 @@ impl Workbench {
             .and_then(|s| s.deleting.as_ref())
             .map(|r| r == &row.session_id)
             .unwrap_or(false);
+        let archiving = selected
+            .and_then(|s| s.archiving.as_ref())
+            .map(|r| r == &row.session_id)
+            .unwrap_or(false);
         let workspace = workspace_path.to_string();
         let session_id = row.session_id.clone();
-        // The row's "…" action (G3): the tombstone delete — the history
-        // surface's own row action on mobile too (readOnly + onDelete).
+        // The row's "…" actions: Archive/Unarchive + Delete from history
+        // (with confirmation modal).
+        let wb = cx.entity();
         let menu_runtime = self.runtime.clone();
         let menu_session = row.session_id.clone();
+        let menu_workspace = workspace.clone();
+        let menu_title = title.clone();
+        let row_archived = row.archived;
         let actions = div()
             .id(SharedString::from(format!(
                 "history-menu-wrap-{}",
@@ -5997,13 +6290,40 @@ impl Workbench {
                 .dropdown_menu(move |menu, _, _| {
                     let mut m = menu;
                     let (runtime, sid) = (menu_runtime.clone(), menu_session.clone());
-                    m = m.item(PopupMenuItem::new("Delete from history").on_click(
-                        move |_, _, _| {
-                            runtime.send(UiCommand::DeleteHistorySession {
-                                session_id: sid.clone(),
-                            });
-                        },
-                    ));
+                    let archive_label = if row_archived {
+                        t!("chat.unarchiveSession").into_owned()
+                    } else {
+                        t!("chat.archiveSession").into_owned()
+                    };
+                    m = m.item(PopupMenuItem::new(archive_label).on_click(move |_, _, _| {
+                        runtime.send(UiCommand::ArchiveHistorySession {
+                            session_id: sid.clone(),
+                            archived: !row_archived,
+                        });
+                    }));
+                    let (wb_del, sid, ws, display_title) = (
+                        wb.clone(),
+                        menu_session.clone(),
+                        menu_workspace.clone(),
+                        menu_title.clone(),
+                    );
+                    m = m.item(
+                        PopupMenuItem::new(t!("chat.deleteSession").into_owned()).on_click(
+                            move |_, _, cx| {
+                                wb_del.update(cx, |wb, cx| {
+                                    wb.open_confirm(
+                                        ConfirmAction::DeleteSession {
+                                            instance_id: None,
+                                            session_id: sid.clone(),
+                                            workspace_path: ws.clone(),
+                                            title: display_title.clone(),
+                                        },
+                                        cx,
+                                    )
+                                });
+                            },
+                        ),
+                    );
                     m
                 }),
             );
@@ -6050,6 +6370,8 @@ impl Workbench {
                         "resuming…".to_string()
                     } else if deleting {
                         "deleting…".to_string()
+                    } else if archiving {
+                        "archiving…".to_string()
                     } else if row.live {
                         "live".to_string()
                     } else {
@@ -9403,6 +9725,12 @@ impl Render for Workbench {
             .when(self.snap.history.open, |this| {
                 this.child(self.render_history_dialog(cx))
             })
+            // Destructive confirmation sheet (delete project / delete session):
+            // sits above the history dialog so confirmations opened from inside
+            // it render on top.
+            .when_some(self.confirm_action.clone(), |this, action| {
+                this.child(self.render_confirm_sheet(&action, cx))
+            })
             // The per-turn file-change detail and rewind dialog (V2
             // `_zcode/rewind/*`): rides above the history dialog, below the
             // file viewer and lightbox.
@@ -10000,6 +10328,120 @@ impl Workbench {
                 move |_, _, cx| {
                     wb.update(cx, |wb, cx| {
                         wb.rename_target = None;
+                        cx.notify();
+                    })
+                }
+            })
+            .child(card)
+            .into_any_element()
+    }
+
+    /// Destructive confirmation sheet for deleting a project or deleting a
+    /// session from history. Esc and the backdrop cancel without sending.
+    fn render_confirm_sheet(&self, action: &ConfirmAction, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let wb = cx.entity();
+        let (heading, subtitle, hint, confirm_label) = match action {
+            ConfirmAction::DeleteProject { workspace_path } => (
+                t!("historyDialog.deleteProject").into_owned(),
+                Some(project_name(workspace_path)),
+                t!("historyDialog.deleteProjectHint").into_owned(),
+                t!("historyDialog.deleteProject").into_owned(),
+            ),
+            ConfirmAction::DeleteSession { title, .. } => (
+                t!("chat.deleteSession").into_owned(),
+                Some(title.clone()),
+                t!("chat.deleteSessionHint").into_owned(),
+                t!("chat.deleteSession").into_owned(),
+            ),
+        };
+        let mut card = div()
+            .id("confirm-card")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .max_w(px(440.))
+            .p_4()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.title_bar)
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .text_size(ui_text(13.))
+                    .text_color(theme.foreground)
+                    .child(heading),
+            );
+        if let Some(sub) = subtitle.filter(|s| !s.is_empty()) {
+            card = card.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(ui_text(12.))
+                    .font_family(theme.mono_font_family.clone())
+                    .text_color(theme.foreground)
+                    .child(sub),
+            );
+        }
+        card = card
+            .child(
+                div()
+                    .min_w_0()
+                    .text_size(ui_text(12.))
+                    .text_color(theme.muted_foreground)
+                    .child(hint),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .justify_end()
+                    .pt_1()
+                    .child(
+                        Button::new("confirm-cancel")
+                            .secondary()
+                            .small()
+                            .label(t!("common.cancel").into_owned())
+                            .on_click({
+                                let wb = wb.clone();
+                                move |_, _, cx| {
+                                    wb.update(cx, |wb, cx| {
+                                        wb.confirm_action = None;
+                                        cx.notify();
+                                    })
+                                }
+                            }),
+                    )
+                    .child(
+                        Button::new("confirm-submit")
+                            .danger()
+                            .small()
+                            .label(confirm_label)
+                            .on_click({
+                                let wb = wb.clone();
+                                move |_, _, cx| wb.update(cx, |wb, cx| wb.submit_confirm(cx))
+                            }),
+                    ),
+            );
+        div()
+            .id("confirm-sheet")
+            .test_support()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .bg(theme.background.opacity(0.65))
+            .occlude()
+            .on_click({
+                let wb = wb.clone();
+                move |_, _, cx| {
+                    wb.update(cx, |wb, cx| {
+                        wb.confirm_action = None;
                         cx.notify();
                     })
                 }
@@ -12079,6 +12521,7 @@ mod ui_tests {
                     title: Some(format!("Past session {i}")),
                     updated_at: Some("2026-10-21T00:00:00Z".to_string()),
                     live: false,
+                    archived: false,
                 })
                 .collect(),
             next_cursor: None,
@@ -12087,6 +12530,7 @@ mod ui_tests {
             error: None,
             resuming: None,
             deleting: None,
+            archiving: None,
         });
 
         // Control: with the dialog CLOSED the panel must be scrollable at all,
@@ -13108,6 +13552,145 @@ mod ui_tests {
             })
             .collect();
         assert_eq!(cmds, vec!["keep", "clear", "cancel", "cancel-edit"]);
+    }
+
+    #[gpui_kit::test]
+    fn history_archive_filter_and_delete_confirm_sheet_work(cx: &mut TestAppContext) {
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut snap = connected_snapshot();
+        snap.history.open = true;
+        snap.history.projects = Some(vec![crate::runtime::HistoryProjectRow {
+            workspace_path: "/w/demo".to_string(),
+            sessions: 2,
+            last_active: 1_000,
+        }]);
+        snap.history.selected = Some(crate::runtime::HistorySelected {
+            workspace_path: "/w/demo".to_string(),
+            rows: vec![
+                crate::runtime::HistoryRow {
+                    session_id: "hist_active".to_string(),
+                    title: Some("Active chat".to_string()),
+                    updated_at: Some("2026-12-03T00:00:00Z".to_string()),
+                    live: false,
+                    archived: false,
+                },
+                crate::runtime::HistoryRow {
+                    session_id: "hist_arch".to_string(),
+                    title: Some("Archived chat".to_string()),
+                    updated_at: Some("2026-12-02T00:00:00Z".to_string()),
+                    live: false,
+                    archived: true,
+                },
+            ],
+            next_cursor: None,
+            loading_page: false,
+            loading_more: false,
+            error: None,
+            resuming: None,
+            deleting: None,
+            archiving: None,
+        });
+
+        let (handle, wb, rt) = cx.update(|cx| open(cx, snap, 1000.));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            // Default filter shows active rows only and hides archived rows.
+            assert!(window.find("history-filter-bar").visible());
+            assert!(window.find("history-row-hist_active").visible());
+            assert!(window.try_find("history-row-hist_arch").is_none());
+
+            // Switching to Archived shows archived rows and hides active rows.
+            window.click("history-filter-archived", cx);
+            window.draw(cx).clear(cx);
+            assert!(window.find("history-row-hist_arch").visible());
+            assert!(window.try_find("history-row-hist_active").is_none());
+
+            // Confirmation sheet cancels cleanly without emitting a command,
+            // and submits DeleteProject / DeleteSession / DeleteHistorySession.
+            wb.update(cx, |this, cx| {
+                this.open_confirm(
+                    super::ConfirmAction::DeleteProject {
+                        workspace_path: "/w/demo".to_string(),
+                    },
+                    cx,
+                );
+            });
+            window.draw(cx).clear(cx);
+            assert!(window.find("confirm-sheet").visible());
+            window.click("confirm-cancel", cx);
+            window.draw(cx).clear(cx);
+            assert!(window.try_find("confirm-sheet").is_none());
+
+            wb.update(cx, |this, cx| {
+                this.open_confirm(
+                    super::ConfirmAction::DeleteProject {
+                        workspace_path: "/w/demo".to_string(),
+                    },
+                    cx,
+                );
+            });
+            window.draw(cx).clear(cx);
+            window.click("confirm-submit", cx);
+            window.draw(cx).clear(cx);
+            assert!(window.try_find("confirm-sheet").is_none());
+
+            wb.update(cx, |this, cx| {
+                this.open_confirm(
+                    super::ConfirmAction::DeleteSession {
+                        instance_id: Some("i1".to_string()),
+                        session_id: "s1".to_string(),
+                        workspace_path: "/w/demo".to_string(),
+                        title: "Live chat".to_string(),
+                    },
+                    cx,
+                );
+            });
+            window.draw(cx).clear(cx);
+            window.click("confirm-submit", cx);
+
+            wb.update(cx, |this, cx| {
+                this.open_confirm(
+                    super::ConfirmAction::DeleteSession {
+                        instance_id: None,
+                        session_id: "hist_arch".to_string(),
+                        workspace_path: "/w/demo".to_string(),
+                        title: "Archived chat".to_string(),
+                    },
+                    cx,
+                );
+            });
+            window.draw(cx).clear(cx);
+            window.click("confirm-submit", cx);
+        })
+        .unwrap();
+
+        let cmds: Vec<String> = rt
+            .recorded_commands()
+            .into_iter()
+            .map(|c| match c {
+                UiCommand::DeleteProject { workspace_path } => format!("del-proj:{workspace_path}"),
+                UiCommand::DeleteSession {
+                    instance_id,
+                    session_id,
+                    workspace_path,
+                } => format!("del-sess:{instance_id}:{session_id}:{workspace_path}"),
+                UiCommand::DeleteHistorySession { session_id } => format!("del-hist:{session_id}"),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            cmds,
+            vec![
+                "del-proj:/w/demo",
+                "del-sess:i1:s1:/w/demo",
+                "del-hist:hist_arch"
+            ]
+        );
     }
 
     /// A compaction is a divider row in the transcript (V2

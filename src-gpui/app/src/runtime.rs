@@ -496,6 +496,28 @@ pub enum UiCommand {
     /// resolves the serving instance from the selected history page — the
     /// same `page.instance.id` the TS dialog keeps for its deletes.
     DeleteHistorySession { session_id: String },
+    /// A sidebar session row's Delete from history: closes the live session on
+    /// its hosting bridge first so the tombstone route does not reject it with
+    /// 409, then writes the ADR-0031 tombstone and retires any local tab.
+    DeleteSession {
+        instance_id: String,
+        session_id: String,
+        workspace_path: String,
+    },
+    /// Delete a project (`POST /api/projects/delete`): hides the project and
+    /// all of its conversations from every listing (reversible when a new
+    /// session starts in the workspace).
+    DeleteProject { workspace_path: String },
+    /// Archive or unarchive a sidebar session (`POST …/archive|unarchive`,
+    /// bridge V2 face ADR-0039 B9).
+    ArchiveSession {
+        instance_id: String,
+        session_id: String,
+        archived: bool,
+    },
+    /// Archive or unarchive a history row using the serving instance captured
+    /// from the first history page.
+    ArchiveHistorySession { session_id: String, archived: bool },
     /// The approval card's answer to a `session/request_permission` ask
     /// (Permission Race: the first answer wins).
     AnswerPermission {
@@ -1339,6 +1361,7 @@ pub struct HistoryRow {
     pub title: Option<String>,
     pub updated_at: Option<String>,
     pub live: bool,
+    pub archived: bool,
 }
 
 /// The selected project's accumulated pages plus pagination state.
@@ -1356,6 +1379,8 @@ pub struct HistorySelected {
     pub resuming: Option<String>,
     /// The row whose tombstone DELETE is in flight (batch G-light).
     pub deleting: Option<String>,
+    /// The row whose archive/unarchive POST is in flight.
+    pub archiving: Option<String>,
 }
 
 /// The sidebar's Session History browser (ProjectHistoryDialog port).
@@ -1365,6 +1390,7 @@ pub struct HistoryPanelView {
     /// `None` = projects still loading.
     pub projects: Option<Vec<HistoryProjectRow>>,
     pub projects_error: Option<String>,
+    pub deleting_project: Option<String>,
     pub selected: Option<HistorySelected>,
 }
 
@@ -2086,6 +2112,22 @@ enum LoopEvent {
         session_id: String,
         result: Result<(), HubApiError>,
     },
+    SessionDeleted {
+        instance_id: String,
+        session_id: String,
+        result: Result<(), HubApiError>,
+    },
+    ProjectDeleted {
+        workspace_path: String,
+        result: Result<(), HubApiError>,
+    },
+    SessionArchived {
+        instance_id: String,
+        session_id: String,
+        archived: bool,
+        from_history: bool,
+        result: Result<(), HubApiError>,
+    },
     // ---- new-session chooser (no tab) ----
     NewSessionProjects {
         seq: u64,
@@ -2688,6 +2730,7 @@ struct HistoryPanel {
     open: bool,
     projects: Option<Vec<HubProject>>,
     projects_error: Option<String>,
+    deleting_project: Option<String>,
     selected: Option<HistorySelectedInner>,
     seq: u64,
 }
@@ -2720,6 +2763,8 @@ struct HistorySelectedInner {
     resuming: Option<String>,
     /// The row whose tombstone DELETE is in flight (TS dialog `deleting`).
     deleting: Option<String>,
+    /// The row whose archive/unarchive POST is in flight.
+    archiving: Option<String>,
 }
 
 /// The new-session chooser state (TS ProjectCreateDialog): driver-owned
@@ -3830,7 +3875,7 @@ impl Driver {
     /// RESURRECTED on the next 15s poll, then lingered (2026-10-22); without
     /// the tab close the reconnect ladder would try to resume a
     /// deliberately-closed session (2026-10-23).
-    fn retire_closed_session(&mut self, instance_id: &str, session_id: &str, now: u64) {
+    fn retire_session_locally(&mut self, instance_id: &str, session_id: &str, now: u64) {
         self.closed_sessions
             .insert((instance_id.to_string(), session_id.to_string()), now);
         for inst in &mut self.instances {
@@ -3856,6 +3901,10 @@ impl Driver {
         if last_session_gone {
             self.instances.retain(|i| i.id != instance_id);
         }
+    }
+
+    fn retire_closed_session(&mut self, instance_id: &str, session_id: &str, now: u64) {
+        self.retire_session_locally(instance_id, session_id, now);
         self.toast.notify(
             now,
             // The TS store sets the notice KEY (appStore.ts:2011) and the UI
@@ -4115,10 +4164,28 @@ impl Driver {
         });
     }
 
-    fn spawn_resume(&mut self, workspace_path: String, session_id: String) {
+    fn spawn_resume(
+        &mut self,
+        workspace_path: String,
+        session_id: String,
+        unarchive_instance: Option<String>,
+    ) {
         let hub = self.hub_client();
         let tx = self.loop_tx.clone();
         tokio::spawn(async move {
+            // Opening an archived conversation takes it out of the archive
+            // first (TS ProjectHistoryDialog:199): an archived conversation
+            // stays out of discovery until unarchived.
+            if let Some(inst_id) = unarchive_instance {
+                if let Err(err) = hub.archive_session(&inst_id, &session_id, false).await {
+                    let _ = tx.send(LoopEvent::ResumeReady {
+                        workspace_path,
+                        session_id,
+                        result: Err(err),
+                    });
+                    return;
+                }
+            }
             // No client-side deadline: instance incubation is slow by design
             // (~12-20s); the resuming row state owns the wait.
             let result = hub.create_instance(&workspace_path, Some(&session_id)).await;
@@ -4174,6 +4241,89 @@ impl Driver {
         tokio::spawn(async move {
             let result = hub.delete_session(&instance_id, &session_id).await;
             let _ = tx.send(LoopEvent::HistorySessionDeleted { session_id, result });
+        });
+    }
+
+    /// Sidebar session delete: retire the live copy on its bridge first
+    /// (`force: true`) so the tombstone endpoint does not reject it with 409,
+    /// then tombstone it. If a serve bridge self-exited right after closing
+    /// its last session, incubate a workspace bridge and finish the delete.
+    fn spawn_session_delete(
+        &mut self,
+        instance_id: String,
+        session_id: String,
+        workspace_path: String,
+    ) {
+        let hub = self.hub_client();
+        let tx = self.loop_tx.clone();
+        tokio::spawn(async move {
+            let close_res = hub.close_session(&instance_id, &session_id, true).await;
+            if let Err(err) = close_res {
+                // 404 = already closed / bridge exited — proceed to delete.
+                if err.status != Some(404) && !err.instance_dead {
+                    let _ = tx.send(LoopEvent::SessionDeleted {
+                        instance_id,
+                        session_id,
+                        result: Err(err),
+                    });
+                    return;
+                }
+            }
+            let result = match hub.delete_session(&instance_id, &session_id).await {
+                Ok(()) => Ok(()),
+                Err(err)
+                    if (err.status == Some(404) || err.status == Some(502) || err.instance_dead)
+                        && !workspace_path.is_empty() =>
+                {
+                    match hub.create_instance(&workspace_path, None).await {
+                        Ok(created) => hub.delete_session(&created.id, &session_id).await,
+                        Err(spawn_err) => Err(spawn_err),
+                    }
+                }
+                Err(err) => Err(err),
+            };
+            let _ = tx.send(LoopEvent::SessionDeleted {
+                instance_id,
+                session_id,
+                result,
+            });
+        });
+    }
+
+    /// Hide a project and all of its conversations (`POST /api/projects/delete`).
+    fn spawn_project_delete(&mut self, workspace_path: String) {
+        let hub = self.hub_client();
+        let tx = self.loop_tx.clone();
+        tokio::spawn(async move {
+            let result = hub.delete_project(&workspace_path).await;
+            let _ = tx.send(LoopEvent::ProjectDeleted {
+                workspace_path,
+                result,
+            });
+        });
+    }
+
+    /// Archive or unarchive a session (`POST /api/instances/{id}/sessions/{sid}/archive|unarchive`).
+    fn spawn_session_archive(
+        &mut self,
+        instance_id: String,
+        session_id: String,
+        archived: bool,
+        from_history: bool,
+    ) {
+        let hub = self.hub_client();
+        let tx = self.loop_tx.clone();
+        tokio::spawn(async move {
+            let result = hub
+                .archive_session(&instance_id, &session_id, archived)
+                .await;
+            let _ = tx.send(LoopEvent::SessionArchived {
+                instance_id,
+                session_id,
+                archived,
+                from_history,
+                result,
+            });
         });
     }
 
@@ -8713,14 +8863,17 @@ impl Driver {
                 session_id,
                 result,
             } => {
-                let resuming = self.history.selected.as_mut().map(|sel| {
+                if let Some(sel) = self.history.selected.as_mut() {
                     sel.resuming = None;
-                    &mut sel.error
-                });
+                }
                 match result {
                     Ok(created) => {
-                        if let Some(err) = resuming {
-                            *err = None;
+                        if let Some(sel) = self.history.selected.as_mut() {
+                            sel.error = None;
+                            if let Some(row) = sel.rows.iter_mut().find(|r| r.session_id == session_id)
+                            {
+                                row.archived = Some(false);
+                            }
                         }
                         traceln!(
                             "[driver] resume {} -> instance {} (reused: {})",
@@ -8741,8 +8894,8 @@ impl Driver {
                         // (a ~12-20s wait) the toast carries the failure —
                         // otherwise the click just silently never lands.
                         let msg = describe_resume_error(&e);
-                        match resuming {
-                            Some(err) => *err = Some(msg),
+                        match self.history.selected.as_mut() {
+                            Some(sel) => sel.error = Some(msg),
                             None => {
                                 self.toast.notify(now, &msg);
                             }
@@ -8872,6 +9025,142 @@ impl Driver {
                         };
                         if let Some(sel) = self.history.selected.as_mut() {
                             sel.error = Some(msg.clone());
+                        }
+                        self.toast.notify(now, &msg);
+                    }
+                }
+            }
+            LoopEvent::SessionDeleted {
+                instance_id,
+                session_id,
+                result,
+            } => match result {
+                Ok(()) => {
+                    if let Some(sel) = self.history.selected.as_mut() {
+                        sel.rows.retain(|r| r.session_id != session_id);
+                    }
+                    self.retire_session_locally(&instance_id, &session_id, now);
+                    self.toast
+                        .notify(now, &rust_i18n::t!("notice.sessionDeleted"));
+                }
+                Err(e) => {
+                    let msg = if e.status == Some(409) {
+                        rust_i18n::t!("notice.sessionDeleteLive").into_owned()
+                    } else {
+                        format!("delete session failed: {e}")
+                    };
+                    self.toast.notify(now, &msg);
+                    self.spawn_discovery(false);
+                }
+            },
+            LoopEvent::ProjectDeleted {
+                workspace_path,
+                result,
+            } => {
+                self.history.deleting_project = None;
+                match result {
+                    Ok(()) => {
+                        if let Some(list) = self.history.projects.as_mut() {
+                            list.retain(|p| p.workspace_path != workspace_path);
+                        }
+                        if let Some(list) = self.new_session.projects.as_mut() {
+                            list.retain(|p| p.workspace_path != workspace_path);
+                        }
+                        if self
+                            .history
+                            .selected
+                            .as_ref()
+                            .is_some_and(|s| s.workspace_path == workspace_path)
+                        {
+                            self.history.seq += 1;
+                            self.history.selected = None;
+                        }
+                        // Drop discovery rows and open tabs for this workspace
+                        // and tombstone them briefly so a stale heartbeat does
+                        // not flash them back.
+                        let affected: Vec<(String, String)> = self
+                            .instances
+                            .iter()
+                            .filter(|i| i.workspace.as_deref() == Some(workspace_path.as_str()))
+                            .flat_map(|i| {
+                                i.sessions
+                                    .iter()
+                                    .map(|s| (i.id.clone(), s.session_id.clone()))
+                                    .collect::<Vec<_>>()
+                            })
+                            .collect();
+                        for (inst_id, sid) in &affected {
+                            self.readouts.remove(sid);
+                            self.retire_session_locally(inst_id, sid, now);
+                        }
+                        let open_tabs: Vec<u64> = self
+                            .tabs
+                            .iter()
+                            .filter(|t| t.cwd == workspace_path)
+                            .map(|t| t.id)
+                            .collect();
+                        for id in open_tabs {
+                            self.close_tab(id, now);
+                        }
+                        if !affected.is_empty() {
+                            if let Err(e) = self.readouts.save(&readouts_path()) {
+                                traceln!("[driver] readout store write failed: {e}");
+                            }
+                        }
+                        self.toast
+                            .notify(now, &rust_i18n::t!("notice.projectDeleted"));
+                        self.spawn_discovery(false);
+                    }
+                    Err(e) => {
+                        let msg = format!("delete project failed: {e}");
+                        self.history.projects_error = Some(msg.clone());
+                        self.toast.notify(now, &msg);
+                    }
+                }
+            }
+            LoopEvent::SessionArchived {
+                instance_id,
+                session_id,
+                archived,
+                from_history,
+                result,
+            } => {
+                if from_history {
+                    if let Some(sel) = self.history.selected.as_mut() {
+                        sel.archiving = None;
+                    }
+                }
+                match result {
+                    Ok(()) => {
+                        if let Some(sel) = self.history.selected.as_mut() {
+                            sel.error = None;
+                            if let Some(row) =
+                                sel.rows.iter_mut().find(|r| r.session_id == session_id)
+                            {
+                                row.archived = Some(archived);
+                                if archived {
+                                    row.live = Some(false);
+                                }
+                            }
+                        }
+                        if archived {
+                            self.retire_session_locally(&instance_id, &session_id, now);
+                        }
+                        let label = if archived {
+                            rust_i18n::t!("chat.archiveSession")
+                        } else {
+                            rust_i18n::t!("chat.unarchiveSession")
+                        };
+                        self.toast.notify(now, &label);
+                        self.spawn_discovery(false);
+                    }
+                    Err(e) => {
+                        let verb = if archived { "archive" } else { "unarchive" };
+                        let msg = format!("{verb} failed: {e}");
+                        if from_history {
+                            if let Some(sel) = self.history.selected.as_mut() {
+                                sel.error = Some(msg.clone());
+                            }
                         }
                         self.toast.notify(now, &msg);
                     }
@@ -10233,14 +10522,23 @@ impl Driver {
                 workspace_path,
                 session_id,
             } => {
+                let mut unarchive_instance = None;
                 if let Some(sel) = self.history.selected.as_mut() {
                     if sel.resuming.is_some() {
                         return Flow::Continue;
                     }
+                    if sel
+                        .rows
+                        .iter()
+                        .any(|r| r.session_id == session_id && r.archived == Some(true))
+                        && !sel.instance_id.is_empty()
+                    {
+                        unarchive_instance = Some(sel.instance_id.clone());
+                    }
                     sel.resuming = Some(session_id.clone());
                     sel.error = None;
                 }
-                self.spawn_resume(workspace_path, session_id);
+                self.spawn_resume(workspace_path, session_id, unarchive_instance);
             }
             UiCommand::HistoryToggle => {
                 self.history.open = !self.history.open;
@@ -10329,6 +10627,47 @@ impl Driver {
                 }
                 let instance = sel.instance_id.clone();
                 self.spawn_history_delete(instance, session_id);
+            }
+            UiCommand::DeleteSession {
+                instance_id,
+                session_id,
+                workspace_path,
+            } => {
+                self.readouts.remove(&session_id);
+                if let Err(e) = self.readouts.save(&readouts_path()) {
+                    traceln!("[driver] readout store write failed: {e}");
+                }
+                self.spawn_session_delete(instance_id, session_id, workspace_path);
+            }
+            UiCommand::DeleteProject { workspace_path } => {
+                if self.history.deleting_project.is_some() {
+                    return Flow::Continue;
+                }
+                self.history.deleting_project = Some(workspace_path.clone());
+                self.history.projects_error = None;
+                self.spawn_project_delete(workspace_path);
+            }
+            UiCommand::ArchiveSession {
+                instance_id,
+                session_id,
+                archived,
+            } => {
+                self.spawn_session_archive(instance_id, session_id, archived, false);
+            }
+            UiCommand::ArchiveHistorySession {
+                session_id,
+                archived,
+            } => {
+                let Some(sel) = self.history.selected.as_mut() else {
+                    return Flow::Continue;
+                };
+                if sel.archiving.is_some() || sel.instance_id.is_empty() {
+                    return Flow::Continue;
+                }
+                sel.archiving = Some(session_id.clone());
+                sel.error = None;
+                let instance = sel.instance_id.clone();
+                self.spawn_session_archive(instance, session_id, archived, true);
             }
             UiCommand::AnswerPermission {
                 request_id,
@@ -12320,6 +12659,7 @@ impl Driver {
                     .collect()
             }),
             projects_error: self.history.projects_error.clone(),
+            deleting_project: self.history.deleting_project.clone(),
             selected: self.history.selected.as_ref().map(|sel| HistorySelected {
                 workspace_path: sel.workspace_path.clone(),
                 rows: sel
@@ -12330,6 +12670,7 @@ impl Driver {
                         title: r.title.clone(),
                         updated_at: r.updated_at.clone(),
                         live: r.live.unwrap_or(false),
+                        archived: r.archived.unwrap_or(false),
                     })
                     .collect(),
                 next_cursor: sel.next_cursor.clone(),
@@ -12338,6 +12679,7 @@ impl Driver {
                 error: sel.error.clone(),
                 resuming: sel.resuming.clone(),
                 deleting: sel.deleting.clone(),
+                archiving: sel.archiving.clone(),
             }),
         };
         let new_session = self.new_session.open.then(|| NewSessionView {
@@ -13335,6 +13677,7 @@ mod tests {
             title: None,
             updated_at,
             status: None,
+            archived: None,
         }
     }
 
@@ -13927,6 +14270,7 @@ mod tests {
                         updated_at: None,
                         live: None,
                         running: None,
+                        archived: None,
                         workflow_activity: None,
                         extra: Default::default(),
                     }],
@@ -13988,6 +14332,143 @@ mod tests {
             0,
         );
         assert!(d.history.projects.as_ref().is_some_and(|l| l.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn project_deleted_removes_project_closes_tabs_and_clears_selected_history() {
+        let (mut d, _loop_rx) = driver_with_loop().await;
+        d.instances = vec![
+            instance("i1", Some("/w/gone"), vec![session("s1", Some(10))]),
+            instance("i2", Some("/w/keep"), vec![session("s2", Some(20))]),
+        ];
+        d.open_tab("i1".to_string(), Some("s1".to_string()), "/w/gone".to_string());
+        d.open_tab("i2".to_string(), Some("s2".to_string()), "/w/keep".to_string());
+        d.history.open = true;
+        d.history.projects = Some(vec![
+            protocol::hub::HubProject {
+                workspace_path: "/w/gone".to_string(),
+                sessions: 1,
+                last_active: 10,
+            },
+            protocol::hub::HubProject {
+                workspace_path: "/w/keep".to_string(),
+                sessions: 1,
+                last_active: 20,
+            },
+        ]);
+        d.history.selected = Some(super::HistorySelectedInner {
+            workspace_path: "/w/gone".to_string(),
+            instance_id: "i1".to_string(),
+            ..Default::default()
+        });
+        d.history.deleting_project = Some("/w/gone".to_string());
+
+        d.handle_loop_event(
+            LoopEvent::ProjectDeleted {
+                workspace_path: "/w/gone".to_string(),
+                result: Ok(()),
+            },
+            500,
+        );
+
+        assert!(d.history.deleting_project.is_none());
+        assert!(d.history.selected.is_none());
+        assert_eq!(
+            d.history.projects.as_ref().map(|p| p.len()),
+            Some(1),
+            "deleted project removed from history list"
+        );
+        assert_eq!(d.tabs.len(), 1);
+        assert_eq!(d.tabs[0].cwd, "/w/keep");
+        assert!(d.instances.iter().all(|i| i.sessions.iter().all(|s| s.session_id != "s1")));
+        assert!(d.closed_sessions.contains_key(&("i1".to_string(), "s1".to_string())));
+    }
+
+    #[tokio::test]
+    async fn session_deleted_and_archived_retire_live_tabs_and_update_history_rows() {
+        let (mut d, _loop_rx) = driver_with_loop().await;
+        d.instances = vec![instance(
+            "i1",
+            Some("/w"),
+            vec![session("s1", Some(10)), session("s2", Some(20))],
+        )];
+        d.open_tab("i1".to_string(), Some("s1".to_string()), "/w".to_string());
+        d.open_tab("i1".to_string(), Some("s2".to_string()), "/w".to_string());
+        d.history.selected = Some(super::HistorySelectedInner {
+            workspace_path: "/w".to_string(),
+            instance_id: "i1".to_string(),
+            rows: vec![
+                protocol::hub::HubHistorySession {
+                    session_id: "s1".to_string(),
+                    title: Some("First".to_string()),
+                    cwd: Some("/w".to_string()),
+                    updated_at: None,
+                    live: Some(true),
+                    running: None,
+                    archived: Some(false),
+                    workflow_activity: None,
+                    extra: Default::default(),
+                },
+                protocol::hub::HubHistorySession {
+                    session_id: "s2".to_string(),
+                    title: Some("Second".to_string()),
+                    cwd: Some("/w".to_string()),
+                    updated_at: None,
+                    live: Some(true),
+                    running: None,
+                    archived: Some(false),
+                    workflow_activity: None,
+                    extra: Default::default(),
+                },
+            ],
+            ..Default::default()
+        });
+
+        // Archive s1: retires tab + sidebar row, marks history row archived.
+        d.handle_loop_event(
+            LoopEvent::SessionArchived {
+                instance_id: "i1".to_string(),
+                session_id: "s1".to_string(),
+                archived: true,
+                from_history: true,
+                result: Ok(()),
+            },
+            100,
+        );
+        assert_eq!(d.tabs.len(), 1);
+        assert_eq!(d.tabs[0].target.as_deref(), Some("s2"));
+        assert!(d.instances[0].sessions.iter().all(|s| s.session_id != "s1"));
+        let sel = d.history.selected.as_ref().unwrap();
+        assert_eq!(sel.rows[0].archived, Some(true));
+        assert_eq!(sel.rows[0].live, Some(false));
+
+        // Unarchive s1: flips history row flag back to false.
+        d.handle_loop_event(
+            LoopEvent::SessionArchived {
+                instance_id: "i1".to_string(),
+                session_id: "s1".to_string(),
+                archived: false,
+                from_history: true,
+                result: Ok(()),
+            },
+            200,
+        );
+        assert_eq!(d.history.selected.as_ref().unwrap().rows[0].archived, Some(false));
+
+        // Delete s2 from sidebar: retires tab + sidebar row + history row.
+        d.handle_loop_event(
+            LoopEvent::SessionDeleted {
+                instance_id: "i1".to_string(),
+                session_id: "s2".to_string(),
+                result: Ok(()),
+            },
+            300,
+        );
+        assert!(d.tabs.is_empty());
+        assert!(d.instances[0].sessions.is_empty());
+        let rows = &d.history.selected.as_ref().unwrap().rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session_id, "s1");
     }
 
     /// The new-session chooser's cache contract: the cached list paints but
@@ -16666,6 +17147,7 @@ mod remote_terminal_driver_tests {
             title: None,
             updated_at: None,
             status: None,
+            archived: None,
         }
     }
 
