@@ -6318,7 +6318,11 @@ impl Workbench {
                     } else if deleting {
                         "deleting…".to_string()
                     } else if archiving {
-                        "archiving…".to_string()
+                        if row.archived {
+                            "unarchiving…".to_string()
+                        } else {
+                            "archiving…".to_string()
+                        }
                     } else if row.live {
                         "live".to_string()
                     } else {

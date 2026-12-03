@@ -8872,6 +8872,7 @@ impl Driver {
                 }
                 match result {
                     Ok(created) => {
+                        self.closed_sessions.retain(|(_, sid), _| sid != &session_id);
                         if let Some(sel) = self.history.selected.as_mut() {
                             sel.error = None;
                             if let Some(row) = sel.rows.iter_mut().find(|r| r.session_id == session_id)
@@ -9148,7 +9149,23 @@ impl Driver {
                             }
                         }
                         if archived {
-                            self.retire_session_locally(&instance_id, &session_id, now);
+                            let mut holders: Vec<String> = self
+                                .instances
+                                .iter()
+                                .filter(|i| i.sessions.iter().any(|s| s.session_id == session_id))
+                                .map(|i| i.id.clone())
+                                .collect();
+                            if !holders.iter().any(|id| id == &instance_id) {
+                                holders.push(instance_id.clone());
+                            }
+                            for inst_id in holders {
+                                self.retire_session_locally(&inst_id, &session_id, now);
+                            }
+                        } else {
+                            // Unarchiving re-opens the conversation: clear any
+                            // local close tombstone so the next discovery poll
+                            // does not hide it from the sidebar.
+                            self.closed_sessions.retain(|(_, sid), _| sid != &session_id);
                         }
                         let label = if archived {
                             rust_i18n::t!("chat.archiveSession")
@@ -12165,13 +12182,31 @@ impl Driver {
         mix(h.seq, &mut sig);
         mix(h.projects.as_ref().map(|p| p.len() as u64).unwrap_or(u64::MAX), &mut sig);
         mix((h.projects_error.is_some()) as u64, &mut sig);
+        mix(
+            h.deleting_project
+                .as_deref()
+                .map(fold_str)
+                .unwrap_or(u64::MAX),
+            &mut sig,
+        );
         if let Some(sel) = &h.selected {
             mix(sel.rows.len() as u64, &mut sig);
+            for row in &sel.rows {
+                mix(
+                    (row.archived.unwrap_or(false) as u64)
+                        | ((row.live.unwrap_or(false) as u64) << 1),
+                    &mut sig,
+                );
+            }
             mix(sel.loading_page as u64, &mut sig);
             mix(sel.loading_more as u64, &mut sig);
             mix(sel.error.is_some() as u64, &mut sig);
             mix(sel.resuming.is_some() as u64, &mut sig);
             mix(sel.deleting.is_some() as u64, &mut sig);
+            mix(
+                sel.archiving.as_deref().map(fold_str).unwrap_or(u64::MAX),
+                &mut sig,
+            );
             mix(sel.next_cursor.is_some() as u64, &mut sig);
         }
         // The new-session chooser: open/close plus the fields the sheet
@@ -14492,6 +14527,94 @@ mod tests {
         let rows = &d.history.selected.as_ref().unwrap().rows;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].session_id, "s1");
+    }
+
+    #[tokio::test]
+    async fn archive_unarchive_tombstone_cross_instance_and_history_fingerprint() {
+        let (mut d, _loop_rx) = driver_with_loop().await;
+        // Session s1 lives on editor instance i_editor while history is served
+        // by a separate bridge i_hist.
+        d.instances = vec![
+            instance("i_editor", Some("/w"), vec![session("s1", Some(10))]),
+            instance("i_hist", Some("/w"), vec![session("s_other", Some(20))]),
+        ];
+        d.open_tab("i_editor".to_string(), Some("s1".to_string()), "/w".to_string());
+        d.history.open = true;
+        d.history.selected = Some(super::HistorySelectedInner {
+            workspace_path: "/w".to_string(),
+            instance_id: "i_hist".to_string(),
+            rows: vec![protocol::hub::HubHistorySession {
+                session_id: "s1".to_string(),
+                title: Some("Cross".to_string()),
+                cwd: Some("/w".to_string()),
+                updated_at: None,
+                live: Some(true),
+                running: None,
+                archived: Some(false),
+                workflow_activity: None,
+                extra: Default::default(),
+            }],
+            ..Default::default()
+        });
+
+        // 1. Fingerprint changes for deleting_project, archiving, and row.archived.
+        let sig0 = d.fingerprint();
+        d.history.deleting_project = Some("/w".to_string());
+        let sig1 = d.fingerprint();
+        assert_ne!(sig0, sig1, "deleting_project must change fingerprint");
+        d.history.deleting_project = None;
+        d.history.selected.as_mut().unwrap().archiving = Some("s1".to_string());
+        let sig2 = d.fingerprint();
+        assert_ne!(sig0, sig2, "history archiving must change fingerprint");
+        d.history.selected.as_mut().unwrap().archiving = None;
+        d.history.selected.as_mut().unwrap().rows[0].archived = Some(true);
+        let sig3 = d.fingerprint();
+        assert_ne!(sig0, sig3, "history row.archived must change fingerprint");
+        d.history.selected.as_mut().unwrap().rows[0].archived = Some(false);
+
+        // 2. Archiving via i_hist also retires s1 from i_editor and tombstones it.
+        d.handle_loop_event(
+            LoopEvent::SessionArchived {
+                instance_id: "i_hist".to_string(),
+                session_id: "s1".to_string(),
+                archived: true,
+                from_history: true,
+                result: Ok(()),
+            },
+            100,
+        );
+        assert!(d.tabs.is_empty());
+        assert!(d.instances.iter().all(|i| i.sessions.iter().all(|s| s.session_id != "s1")));
+        assert!(d.closed_sessions.contains_key(&("i_editor".to_string(), "s1".to_string())));
+
+        // 3. Unarchiving clears the tombstone across instances so discovery sees s1 again.
+        d.handle_loop_event(
+            LoopEvent::SessionArchived {
+                instance_id: "i_hist".to_string(),
+                session_id: "s1".to_string(),
+                archived: false,
+                from_history: true,
+                result: Ok(()),
+            },
+            200,
+        );
+        assert!(d.closed_sessions.keys().all(|(_, sid)| sid != "s1"));
+
+        // 4. ResumeReady (opening an archived session) also clears any tombstone for s1.
+        d.closed_sessions
+            .insert(("i_editor".to_string(), "s1".to_string()), 250);
+        d.handle_loop_event(
+            LoopEvent::ResumeReady {
+                workspace_path: "/w".to_string(),
+                session_id: "s1".to_string(),
+                result: Ok(protocol::hub::HubCreateInstanceResult {
+                    id: "i_editor".to_string(),
+                    reused: true,
+                }),
+            },
+            300,
+        );
+        assert!(d.closed_sessions.keys().all(|(_, sid)| sid != "s1"));
     }
 
     /// The new-session chooser's cache contract: the cached list paints but
