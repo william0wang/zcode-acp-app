@@ -3,9 +3,11 @@ import { useTranslation } from "react-i18next";
 import {
   ChevronRight,
   FolderOpen,
+  ListOrdered,
   SquareTerminal,
   Workflow,
 } from "lucide-react";
+import { useBackHandler } from "../lib/backNav";
 import { useTerminalLive } from "../lib/terminalSession";
 import { bareModelIdFromConfigValue, currentChoice } from "../lib/modelValue";
 import { useAppStore } from "../store/appStore";
@@ -16,15 +18,94 @@ import { QuotaSection, SectionLabel } from "./QuotaSection";
 import { ConfigToggle } from "./config/ConfigFormSheet";
 
 // The panel's density unit: a flat full-width entry row at the compact 36px
-// (py-2) — tight enough that a session's tools, config and queue share one
-// screen, still a comfortable touch target at full panel width.
+// (py-2) — tight enough that a session's tools, config and queue entry share
+// one screen, still a comfortable touch target at full panel width.
 const ROW =
   "flex w-full items-center justify-between gap-3 px-4 py-2 text-left hover:bg-hover active:bg-active";
 
+// Bottom sheet holding the session's prompt-queue settings (ADR-0011 R6):
+// upstream's own settings, read from the queue view and changed through it —
+// whether a queued follow-up goes out by itself, and how one sent during a
+// turn is delivered. Rarely touched, so the panel spends one row on the
+// entry and the pair lives here.
+function QueueSheet({
+  sessionId,
+  onClose,
+}: {
+  sessionId: string;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation();
+  const queueView = useAppStore((s) => s.serverQueues[sessionId]);
+  const queueSetAutoDrain = useAppStore((s) => s.queueSetAutoDrain);
+  const queueSetFollowupMode = useAppStore((s) => s.queueSetFollowupMode);
+
+  useBackHandler(() => {
+    onClose();
+    return true;
+  });
+
+  if (!queueView) return null;
+  const mode = queueView.followupMode ?? "queue";
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-end bg-black/50"
+      onClick={onClose}
+    >
+      <div
+        className="max-h-[65%] w-full overflow-y-auto rounded-t-2xl border-t border-hairline bg-surface px-2 pb-[max(var(--safe-bottom),1rem)] pt-3"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="px-3 pb-2 text-sm font-medium text-ink">
+          {t("panel.queue")}
+        </div>
+        <div className="flex items-center gap-3 px-3 py-2">
+          <span className="flex-1 text-sm text-dim">{t("panel.queueAutoDrain")}</span>
+          <ConfigToggle
+            checked={queueView.queue.autoDrain}
+            label={t("panel.queueAutoDrain")}
+            onChange={(next) => void queueSetAutoDrain(sessionId, next)}
+          />
+        </div>
+        <div className="px-3 pb-1 pt-1.5">
+          <div className="flex items-center gap-3">
+            <span className="flex-1 text-sm text-dim">{t("panel.followupMode")}</span>
+            <div
+              role="radiogroup"
+              aria-label={t("panel.followupMode")}
+              className="flex shrink-0 rounded-full bg-active p-0.5"
+            >
+              {(["queue", "guide"] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  role="radio"
+                  aria-checked={mode === m}
+                  disabled={!queueAllows(queueView, "setFollowupMode")}
+                  onClick={() => void queueSetFollowupMode(sessionId, m)}
+                  className={`rounded-full px-3 py-1 text-xs transition disabled:opacity-40 ${
+                    mode === m
+                      ? "bg-raised text-ink shadow-sm"
+                      : "text-faint active:text-ink"
+                  }`}
+                >
+                  {t(m === "queue" ? "panel.followupQueue" : "panel.followupGuide")}
+                </button>
+              ))}
+            </div>
+          </div>
+          <p className="mt-1 text-xs text-faint">{t("panel.followupHint")}</p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // Session-scoped right panel shown in chat: the session's tools (terminal,
-// files, workflows), config options (model / mode / thought), the prompt
-// queue, plus the shared account quota card. Global settings live in
-// SettingsPanel.
+// files, workflows), config options (model / mode / thought), the shared
+// account quota card, and — last, behind a single row — the prompt-queue
+// settings. Global settings live in SettingsPanel.
 export function SessionPanel({
   onClose,
   onOpenFiles,
@@ -47,9 +128,8 @@ export function SessionPanel({
   const queueView = useAppStore((s) =>
     s.activeSessionId != null ? s.serverQueues[s.activeSessionId] : undefined,
   );
-  const queueSetAutoDrain = useAppStore((s) => s.queueSetAutoDrain);
-  const queueSetFollowupMode = useAppStore((s) => s.queueSetFollowupMode);
   const [configOpen, setConfigOpen] = useState<string | null>(null);
+  const [queueOpen, setQueueOpen] = useState(false);
 
   // The workflows entry's visibility rides the per-instance gate verdict (the
   // same fail-closed rule the config screen applies), so the panel probes it
@@ -160,57 +240,22 @@ export function SessionPanel({
         </>
       )}
 
-      {/* The session's prompt queue (ADR-0011 R6) — upstream's own settings,
-          read from the queue view and changed through it: whether a queued
-          follow-up goes out by itself, and how one sent during a turn is
-          delivered. */}
+      <QuotaSection />
+
+      {/* Rarely touched, so the prompt-queue settings sit last and cost one
+          row; the sheet behind it holds both controls and their hint. */}
       {activeSessionId != null && queueView && (
         <>
-          <SectionLabel title={t("panel.queue")} />
-          {/* One block, not two padded rows: the second setting opens right
-              under the first, and only the block's own foot pads the hint
-              off the next section. */}
-          <div className="flex items-center gap-3 px-4 py-2">
-            <span className="flex-1 text-sm text-dim">{t("panel.queueAutoDrain")}</span>
-            <ConfigToggle
-              checked={queueView.queue.autoDrain}
-              label={t("panel.queueAutoDrain")}
-              onChange={(next) => void queueSetAutoDrain(activeSessionId, next)}
-            />
-          </div>
-          <div className="px-4 pb-2 pt-1.5">
-            <div className="flex items-center gap-3">
-              <span className="flex-1 text-sm text-dim">{t("panel.followupMode")}</span>
-              <div
-                role="radiogroup"
-                aria-label={t("panel.followupMode")}
-                className="flex shrink-0 rounded-full bg-active p-0.5"
-              >
-                {(["queue", "guide"] as const).map((mode) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    role="radio"
-                    aria-checked={(queueView.followupMode ?? "queue") === mode}
-                    disabled={!queueAllows(queueView, "setFollowupMode")}
-                    onClick={() => void queueSetFollowupMode(activeSessionId, mode)}
-                    className={`rounded-full px-3 py-1 text-xs transition disabled:opacity-40 ${
-                      (queueView.followupMode ?? "queue") === mode
-                        ? "bg-raised text-ink shadow-sm"
-                        : "text-faint active:text-ink"
-                    }`}
-                  >
-                    {t(mode === "queue" ? "panel.followupQueue" : "panel.followupGuide")}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <p className="mt-1 text-xs text-faint">{t("panel.followupHint")}</p>
-          </div>
+          <div className="mt-1 border-t border-hairline" />
+          <button onClick={() => setQueueOpen(true)} className={ROW}>
+            <span className="flex items-center gap-2 text-sm text-dim">
+              <ListOrdered className="size-3.5 shrink-0 text-faint" />
+              {t("panel.queue")}
+            </span>
+            <ChevronRight className="size-4 shrink-0 text-faint" />
+          </button>
         </>
       )}
-
-      <QuotaSection />
 
       {activeSessionId == null && !usageStats && !quotaUnavailable && (
         <p className="px-4 py-2 text-xs text-faint">{t("chat.noSession")}</p>
@@ -220,6 +265,13 @@ export function SessionPanel({
         <ConfigSheet
           optionId={configOpen}
           onClose={() => setConfigOpen(null)}
+        />
+      )}
+
+      {queueOpen && activeSessionId != null && (
+        <QueueSheet
+          sessionId={activeSessionId}
+          onClose={() => setQueueOpen(false)}
         />
       )}
     </PanelShell>
