@@ -3993,6 +3993,17 @@ impl Workbench {
             cx,
         ));
         rail = rail.child(self.render_rail_settings(cx));
+        // The workflows door rides the settings gear (both open the overlay)
+        // and is built only while the gate verdict is ON — the config pane's
+        // gate entry is the OFF state's only way in.
+        if self
+            .snap
+            .workflow_gate
+            .as_ref()
+            .is_some_and(|g| g.enabled)
+        {
+            rail = rail.child(self.render_rail_workflows(cx));
+        }
         rail = rail.child(self.render_rail_quota(cx));
         // The terminal's visible door: the ⌃` binding alone left the dock
         // undiscoverable. Painted as selected while the ACTIVE tab's
@@ -4452,6 +4463,47 @@ impl Workbench {
             .test_support()
             .on_click(move |_, _, cx| {
                 wb.update(cx, |wb, cx| wb.toggle_settings(cx));
+            })
+    }
+
+    /// The rail's workflows door: opens/closes the settings overlay at the
+    /// Workflows section. The machine-level page needs no live session —
+    /// unlike the tab-strip entry this replaces (that one only ever sent
+    /// `OpenWorkflows`, which loaded the data but no surface showed it once
+    /// the overlay refactor moved the page's hosting under `settings`).
+    /// Selected while the overlay hosts the section; a second click closes.
+    fn render_rail_workflows(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let wb = cx.entity();
+        let section = crate::settings_overlay::SettingsSection::Workflows;
+        let active = self.settings == Some(section);
+        let color = if active {
+            theme.foreground
+        } else {
+            theme.muted_foreground
+        };
+        let label = t!("panel.workflowManage").into_owned();
+        div()
+            .id("dock-rail-workflows")
+            .flex()
+            .items_center()
+            .justify_center()
+            .size_8()
+            .rounded_md()
+            .cursor_pointer()
+            .when(active, |this| this.bg(theme.secondary))
+            .hover(|this| this.bg(crate::ui_tokens::hover_bg()))
+            .child(Icon::new(KitIconName::Workflow).size_4().text_color(color))
+            .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+            .test_support()
+            .on_click(move |_, _, cx| {
+                wb.update(cx, |wb, cx| {
+                    if wb.settings == Some(section) {
+                        wb.close_settings(cx);
+                    } else {
+                        wb.open_settings(section, cx);
+                    }
+                });
             })
     }
 
@@ -6400,28 +6452,9 @@ impl Workbench {
 
         // The tab strip stays global (sessions only): the model/mode/thought
         // chips moved down to the composer (batch S — the TUI keeps its
-        // switchers at the input). The manage-workflows entry (batch M, the
-        // TS SessionPanel's single workflow row) rides the trailing group:
-        // shown when the gate verdict is ON and a session is attached; opens
-        // the Workflows page.
-        let session_live = self
-            .snap
-            .active
-            .as_ref()
-            .and_then(|t| t.session_id.clone())
-            .is_some();
-        let manage_row = (session_live
-            && self.snap.workflow_gate.as_ref().is_some_and(|g| g.enabled))
-        .then(|| {
-            let runtime = self.runtime.clone();
-            Button::new("session-manage-workflows")
-                .ghost()
-                .xsmall()
-                .icon(Icon::new(KitIconName::Workflow))
-                .tooltip(t!("panel.workflowManage").into_owned())
-                .on_click(move |_, _, _| runtime.send(UiCommand::OpenWorkflows))
-                .into_any_element()
-        });
+        // switchers at the input), and the manage-workflows entry moved to
+        // the left rail (2026-12-03) — the machine-level page belongs with
+        // the rail's global doors, not a session-bound strip slot.
         // The right side panel's toggle (TS ChatScreen's files button): the
         // panel is the session's file browser, so it needs a session.
         let wb_toggle = cx.entity();
@@ -6442,7 +6475,6 @@ impl Workbench {
                 .gap_1()
                 .min_w_0()
                 .pr_1()
-                .children(manage_row)
                 .child(toggle),
         );
         strip.into_any_element()
@@ -14507,6 +14539,79 @@ mod ui_tests {
 
             // Restore default Medium scale for subsequent tests.
             wb.update(cx, |wb, cx| wb.set_font_scale(FontScale::Medium, cx));
+        })
+        .unwrap();
+    }
+
+    /// The rail's workflows door must actually open the page: the tab-strip
+    /// entry it replaces only ever sent `OpenWorkflows` to the runtime, and
+    /// since the overlay refactor (37d1eec) the page renders only under
+    /// `settings` — clicks loaded data no surface showed. The door opens the
+    /// overlay AT the section (the section's open command seeds the reads),
+    /// and is absent while the gate verdict is OFF (the config pane's gate
+    /// entry stays the only way in).
+    #[gpui_kit::test]
+    fn rail_workflows_door_opens_the_overlay_at_the_section(cx: &mut TestAppContext) {
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut snap = connected_snapshot();
+        snap.workflow_gate = Some(protocol::settings::WorkflowGateBlock {
+            enabled: true,
+            mode: "alwaysOn".to_string(),
+            source: "remote".to_string(),
+            r#override: None,
+        });
+        let (handle, wb, runtime) = cx.update(|cx| open(cx, snap, 1000.));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            // The door sits on the rail next to the settings gear; the old
+            // tab-strip entry is gone.
+            assert!(window.find("dock-rail-workflows").visible());
+            assert!(window.try_find("session-manage-workflows").is_none());
+            window.click("dock-rail-workflows", cx);
+            window.draw(cx).clear(cx);
+            assert!(window.find("settings-overlay").visible());
+            // Straight to the section: its rail row is selected and the
+            // section's open command seeded the page's reads.
+            assert!(window.find("settings-nav-workflows").visible());
+            assert!(
+                runtime
+                    .recorded_commands()
+                    .iter()
+                    .any(|c| matches!(c, UiCommand::OpenWorkflows)),
+                "opening the door sends the section's OpenWorkflows seed"
+            );
+            wb.update(cx, |wb, cx| wb.on_stop_turn(&super::StopTurn, window, cx));
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(
+                window.try_find("settings-overlay").is_none(),
+                "the overlay closes again"
+            );
+            assert!(window.find("composer").visible());
+        })
+        .unwrap();
+
+        // Gate OFF: the door is not painted at all.
+        let mut off = connected_snapshot();
+        off.workflow_gate = Some(protocol::settings::WorkflowGateBlock {
+            enabled: false,
+            mode: "disabled".to_string(),
+            source: "remote".to_string(),
+            r#override: None,
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            wb.update(cx, |wb, cx| {
+                wb.on_runtime_event(RuntimeEvent::Snapshot(off.clone()), cx)
+            });
+            window.draw(cx).clear(cx);
+            assert!(window.try_find("dock-rail-workflows").is_none());
+            assert!(window.find("composer").visible());
         })
         .unwrap();
     }
