@@ -120,6 +120,19 @@ fn apply_quiet_dark(cx: &mut App) {
         .install(cx);
 }
 
+/// Sync gpui-component's root `rem` size (`Theme::font_size` -> `window.set_rem_size`)
+/// with the active font ladder so kit controls (buttons, inputs, sidebar tabs,
+/// icons) scale alongside `ui_text` and `chat_px`. Re-installs the quiet-dark
+/// `TextViewDefaults` afterward because `Theme::update` re-derives defaults.
+pub(crate) fn apply_font_scale_theme(scale: ui_prefs::FontScale, cx: &mut App) {
+    Theme::update(cx, |theme| {
+        theme.font_size = scale.rem_px();
+    });
+    TextViewDefaults::global(cx)
+        .with_style(chat_text_view_style(Theme::global(cx)))
+        .install(cx);
+}
+
 /// The chat's rich-text style: the kit's own theme mapping
 /// (`base_text_view_style`) with ONE change — the inline-code chip moves
 /// off the accent onto the hairline gray, the quiet "gray over black" lift
@@ -210,12 +223,12 @@ fn main() {
             // with no stored preference the system decides (the shared
             // rust-i18n global also drives gpui-kit's own strings).
             rust_i18n::set_locale(ui_prefs::load_locale().unwrap_or_else(i18n::detect_locale));
-            // Font scale: the persisted pick seeds the paint-time chrome
-            // factor (ui_prefs::ui_text); the settings panel's pick
-            // republishes it live.
-            ui_prefs::set_current_ui_scale(
-                ui_prefs::load_font_size().unwrap_or(ui_prefs::FontScale::Medium),
-            );
+            // Font scale: the persisted pick seeds both the paint-time chrome
+            // factor (`ui_prefs::ui_text`) and the kit's root `rem` size; the
+            // settings panel's pick republishes both live.
+            let initial_font_scale =
+                ui_prefs::load_font_size().unwrap_or(ui_prefs::FontScale::Medium);
+            ui_prefs::set_current_ui_scale(initial_font_scale);
             // OSC 52 clipboard reads: fail-closed (off) until the settings
             // panel's pick says otherwise; pane spawns seed from this.
             ui_prefs::set_terminal_osc52_read(ui_prefs::load_terminal_osc52_read());
@@ -223,6 +236,7 @@ fn main() {
             // product's quiet-dark palette (see apply_quiet_dark).
             Theme::change(ThemeMode::Dark, None, cx);
             apply_quiet_dark(cx);
+            apply_font_scale_theme(initial_font_scale, cx);
 
             // ⌘Q / Ctrl-Q dispatch the QuitApp action, which the workbench
             // handles through the quit guard. The menu item gives macOS its

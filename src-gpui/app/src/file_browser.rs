@@ -1004,6 +1004,8 @@ pub(crate) fn render_file_viewer(
                                 .id("file-viewer-markdown")
                                 .test_support()
                                 .px_1()
+                                .text_size(px(crate::ui_prefs::current_chat_px().1))
+                                .line_height(relative(1.55))
                                 .child(TextView::markdown(
                                     "file-viewer-markdown",
                                     text.clone(),

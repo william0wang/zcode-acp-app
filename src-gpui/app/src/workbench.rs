@@ -1641,6 +1641,7 @@ impl Workbench {
     ) -> Self {
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
+                .auto_grow(1, 4)
                 .placeholder("Message the agent — Enter to send, Shift+Enter for a newline")
                 .submit_on_enter(true)
         });
@@ -4786,6 +4787,7 @@ impl Workbench {
         self.font_scale = scale;
         crate::ui_prefs::store_font_size(scale.key());
         crate::ui_prefs::set_current_ui_scale(scale);
+        crate::apply_font_scale_theme(scale, cx);
         cx.notify();
     }
 
@@ -5241,7 +5243,7 @@ impl Workbench {
                     div()
                         .min_w_0()
                         .truncate()
-                        .text_size(ui_text(12.))
+                        .text_size(ui_text(13.))
                         .text_color(theme.foreground)
                         .child(title),
                 )
@@ -5294,7 +5296,7 @@ impl Workbench {
                         .pb_1p5()
                         .min_w_0()
                         .truncate()
-                        .text_size(ui_text(10.))
+                        .text_size(ui_text(12.))
                         .font_family(theme.mono_font_family.clone())
                         .text_color(theme.muted_foreground)
                         .child(preview),
@@ -5564,9 +5566,7 @@ impl Workbench {
         let wb = cx.entity();
         let menu_instance = sess.instance_id.clone();
         let menu_session = sess.session_id.clone();
-        let menu_workspace = sess.workspace.clone();
         let menu_prefill = sess.title.clone();
-        let menu_display_title = title.clone();
         let menu_pinned = sess.pinned;
         let menu_runtime = self.runtime.clone();
         let actions = div()
@@ -5646,30 +5646,6 @@ impl Workbench {
                             session_id: sid.clone(),
                         });
                     }));
-                    let (wb_del, inst, sid, ws, display_title) = (
-                        wb.clone(),
-                        menu_instance.clone(),
-                        menu_session.clone(),
-                        menu_workspace.clone(),
-                        menu_display_title.clone(),
-                    );
-                    m = m.item(
-                        PopupMenuItem::new(t!("chat.deleteSession").into_owned()).on_click(
-                            move |_, _, cx| {
-                                wb_del.update(cx, |wb, cx| {
-                                    wb.open_confirm(
-                                        ConfirmAction::DeleteSession {
-                                            instance_id: Some(inst.clone()),
-                                            session_id: sid.clone(),
-                                            workspace_path: ws.clone(),
-                                            title: display_title.clone(),
-                                        },
-                                        cx,
-                                    )
-                                });
-                            },
-                        ),
-                    );
                     m
                 }),
             );
@@ -7611,14 +7587,12 @@ impl Workbench {
                     }
                 }),
         );
-        // Auto-grow (TS ChatView:830-846 — rows=1, min 36px, max 128px):
-        // the height tracks the draft's logical lines; wrapped-long-line
-        // overflow keeps scrolling internally inside the 128px cap.
-        let composer_lines = self.composer.read(cx).value().lines().count().max(1);
-        let composer_h = px((36. + (composer_lines.saturating_sub(1) as f32) * 18.).min(128.));
+        // Auto-grow (1..=4 visual rows via TextareaState::auto_grow):
+        // tracks both soft-wrapped lines and explicit newlines, then scrolls
+        // internally once the draft exceeds 4 rows.
         controls = controls.child(
             Textarea::new(&self.composer)
-                .h(composer_h)
+                .min_h(px(36.))
                 .flex_1()
                 // min_w_0: the area's intrinsic width otherwise floors the
                 // controls row (and with it the composer) in a narrow chat.
@@ -7646,23 +7620,27 @@ impl Workbench {
                     .tooltip(t!("chat.cancelTurn"))
                     .on_click(move |_, _, _| runtime.send(UiCommand::CancelTurn)),
             );
-        } else if let Some(count) = self.tab.as_ref().map(|t| {
-            t.background.iter().filter(|task| task.is_live()).count()
-        }) {
+        } else if let Some(count) = self
+            .tab
+            .as_ref()
+            .map(|t| t.background.iter().filter(|task| task.is_live()).count())
+            .filter(|&count| count > 0)
+        {
             // Idle foreground, work still going in the background (V2): no
-            // stop button — the count leads to the background page instead.
+            // stop button — a compact count badge leads to the background page.
             let wb = cx.entity();
+            let tip = crate::i18n::fill(
+                &t!("chat.activityBackgroundCount"),
+                &[("count", &count.to_string())],
+            );
             controls = controls.child(
                 Button::new("composer-background")
                     .ghost()
                     .small()
+                    .compact()
                     .icon(KitIconName::Terminal)
-                    .label(
-                        crate::i18n::fill(
-                            &t!("chat.activityBackgroundCount"),
-                            &[("count", &count.to_string())],
-                        ),
-                    )
+                    .label(count.to_string())
+                    .tooltip(tip)
                     .on_click(move |_, _, cx| {
                         wb.update(cx, |this, cx| this.open_background_panel(cx));
                     }),
@@ -14074,6 +14052,283 @@ mod ui_tests {
                 .recorded_commands()
                 .iter()
                 .any(|cmd| matches!(cmd, UiCommand::ApplyFileRewind)));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn composer_auto_grows_across_wrapped_lines_and_caps_at_four_rows(cx: &mut TestAppContext) {
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut snap = connected_snapshot();
+        snap.active = Some(active_view(TabPhase::Connected));
+        let (handle, wb, _rt) = cx.update(|cx| open(cx, snap, 900.));
+        cx.update_window(handle.into(), |_, window, cx| {
+            let composer = wb.read(cx).composer.clone();
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            let h1 = composer.read(cx).input_bounds().size.height;
+
+            // A single long line with NO hard newlines wraps across multiple rows
+            // and must grow the textarea beyond its 1-row resting height.
+            let wrapped = "word ".repeat(80);
+            composer.update(cx, |state, cx| {
+                state.set_value(&wrapped, window, cx);
+            });
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            let h_wrap = composer.read(cx).input_bounds().size.height;
+            assert!(
+                h_wrap > h1,
+                "wrapped text without newlines should grow composer height: h1={h1:?}, h_wrap={h_wrap:?}"
+            );
+
+            // More than 4 lines caps at 4 rows and scrolls internally rather than
+            // expanding unboundedly.
+            let many = (1..=10)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            composer.update(cx, |state, cx| {
+                state.set_value(&many, window, cx);
+            });
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            let h_cap = composer.read(cx).input_bounds().size.height;
+            let four_rows = (1..=4)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            composer.update(cx, |state, cx| {
+                state.set_value(&four_rows, window, cx);
+            });
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            let h_four = composer.read(cx).input_bounds().size.height;
+            assert!(
+                h_four > h1,
+                "4-line draft should be taller than 1-line: h1={h1:?}, h_four={h_four:?}"
+            );
+            assert_eq!(
+                h_cap, h_four,
+                "10-line draft must cap at the 4-row max height"
+            );
+
+            // Clearing the draft shrinks the composer back to its 1-row height.
+            composer.update(cx, |state, cx| {
+                state.set_value("", window, cx);
+            });
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            let h_cleared = composer.read(cx).input_bounds().size.height;
+            assert_eq!(
+                h_cleared, h1,
+                "clearing composer should shrink back to 1-row height"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn composer_background_hides_at_zero_and_is_compact_when_live(cx: &mut TestAppContext) {
+        use protocol::background::{BackgroundTask, TaskStatus, TerminalTask};
+
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut snap = connected_snapshot();
+        let mut view = active_view(TabPhase::Connected);
+        // Idle foreground with 0 background tasks -> no composer-background button.
+        snap.active = Some(view.clone());
+        let (handle, wb, _rt) = cx.update(|cx| open(cx, snap.clone(), 900.));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert!(
+                window.try_find("composer-background").is_none(),
+                "composer-background must stay hidden when background list is empty"
+            );
+
+            // Only completed tasks (0 live) -> still hidden.
+            view.background = vec![BackgroundTask::Terminal(TerminalTask {
+                terminal_id: "t_done".to_string(),
+                title: "echo hi".to_string(),
+                output: "hi\n".to_string(),
+                status: TaskStatus::Completed,
+                exit_code: Some(0),
+                cancellable: false,
+                task_id: None,
+            })];
+            let mut next = snap.clone();
+            next.active = Some(view.clone());
+            wb.update(cx, |wb, cx| {
+                wb.tab = next.active.clone();
+                wb.snap = next;
+                wb.apply_snapshot_inner(cx);
+            });
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert!(
+                window.try_find("composer-background").is_none(),
+                "composer-background must stay hidden when no tasks are live"
+            );
+
+            // Live tasks present -> compact button appears right next to composer.
+            view.background.push(BackgroundTask::Terminal(TerminalTask {
+                terminal_id: "t_live".to_string(),
+                title: "cargo test".to_string(),
+                output: String::new(),
+                status: TaskStatus::Running,
+                exit_code: None,
+                cancellable: true,
+                task_id: None,
+            }));
+            let mut live_snap = snap.clone();
+            live_snap.active = Some(view);
+            wb.update(cx, |wb, cx| {
+                wb.tab = live_snap.active.clone();
+                wb.snap = live_snap;
+                wb.apply_snapshot_inner(cx);
+            });
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            let btn = window.find("composer-background");
+            assert!(btn.visible());
+            assert!(
+                btn.bounds().size.width < px(72.),
+                "compact count badge should stay narrow, got {:?}",
+                btn.bounds().size.width
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn font_scale_updates_theme_rem_and_scales_right_sidebar(cx: &mut TestAppContext) {
+        use crate::runtime::FilesPanelView;
+        use crate::ui_prefs::FontScale;
+        use protocol::background::{BackgroundTask, TaskStatus, TerminalTask};
+        use protocol::hub::{FsEntry, FsEntryKind, FsListing};
+
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+            crate::apply_quiet_dark(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut snap = connected_snapshot();
+        let mut view = active_view(TabPhase::Connected);
+        view.fs_capable = true;
+        view.background = vec![BackgroundTask::Terminal(TerminalTask {
+            terminal_id: "t_1".to_string(),
+            title: "cargo check".to_string(),
+            output: "Compiling app v0.48.0\n".to_string(),
+            status: TaskStatus::Running,
+            exit_code: None,
+            cancellable: true,
+            task_id: None,
+        })];
+        snap.active = Some(view);
+        snap.files = FilesPanelView {
+            path: String::new(),
+            listing: Some(FsListing {
+                root: "/tmp/demo".to_string(),
+                entries: vec![FsEntry {
+                    name: "README.md".to_string(),
+                    kind: FsEntryKind::File,
+                    size: 1024,
+                    mtime: None,
+                }],
+                truncated: false,
+            }),
+            loading: false,
+            error: None,
+            viewing: None,
+        };
+        let (handle, wb, _rt) = cx.update(|cx| open(cx, snap, 1000.));
+        let label = |name: &str| gpui_kit::SharedString::from(name.to_string());
+        cx.update_window(handle.into(), |_, window, cx| {
+            wb.update(cx, |wb, cx| {
+                wb.session_panel_open = true;
+                wb.session_panel_page = super::SessionPanelPage::Files;
+                wb.set_font_scale(FontScale::Small, cx);
+            });
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                gpui_kit::component::Theme::global(cx).font_size,
+                FontScale::Small.rem_px()
+            );
+            let files_tab_small = window
+                .find(label("session-panel-page-files"))
+                .bounds()
+                .size
+                .height;
+            let file_row_small = window
+                .find(label("files-entry-README.md"))
+                .bounds()
+                .size
+                .height;
+
+            wb.update(cx, |wb, cx| {
+                wb.session_panel_page = super::SessionPanelPage::Background;
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            let bg_row_small = window.find(label("background-row-0")).bounds().size.height;
+
+            // Switch to Large: Theme rem_size, sidebar tabs, file rows, and
+            // background rows must all grow.
+            wb.update(cx, |wb, cx| {
+                wb.set_font_scale(FontScale::Large, cx);
+                wb.session_panel_page = super::SessionPanelPage::Files;
+            });
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert_eq!(
+                gpui_kit::component::Theme::global(cx).font_size,
+                FontScale::Large.rem_px()
+            );
+            let files_tab_large = window
+                .find(label("session-panel-page-files"))
+                .bounds()
+                .size
+                .height;
+            let file_row_large = window
+                .find(label("files-entry-README.md"))
+                .bounds()
+                .size
+                .height;
+            assert!(
+                files_tab_large > files_tab_small,
+                "right sidebar page tab should scale: small={files_tab_small:?}, large={files_tab_large:?}"
+            );
+            assert!(
+                file_row_large > file_row_small,
+                "file browser row should scale: small={file_row_small:?}, large={file_row_large:?}"
+            );
+
+            wb.update(cx, |wb, cx| {
+                wb.session_panel_page = super::SessionPanelPage::Background;
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            let bg_row_large = window.find(label("background-row-0")).bounds().size.height;
+            assert!(
+                bg_row_large > bg_row_small,
+                "background task row should scale: small={bg_row_small:?}, large={bg_row_large:?}"
+            );
+
+            // Restore default Medium scale for subsequent tests.
+            wb.update(cx, |wb, cx| wb.set_font_scale(FontScale::Medium, cx));
         })
         .unwrap();
     }

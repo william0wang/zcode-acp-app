@@ -58,15 +58,25 @@ impl FontScale {
     }
 
     /// The chrome text factor — everything outside the chat reading text:
-    /// the ladder's relative steps applied to the fixed 9..15px UI roles.
-    /// Small is exactly today's sizes (compact), the default Medium lifts
-    /// the workbench density a step. Kit-internal control text (Button and
-    /// Input labels) keeps its own sizes — that seam is accepted.
+    /// the ladder's relative steps applied to the fixed 10..14px UI roles.
+    /// Small is compact (1.0x), the default Medium lifts workbench density a
+    /// step, and Large steps clearly above Medium across sidebars and lists.
     pub(crate) fn ui_factor(self) -> f32 {
         match self {
             FontScale::Small => 1.00,
             FontScale::Medium => 1.10,
-            FontScale::Large => 1.20,
+            FontScale::Large => 1.25,
+        }
+    }
+
+    /// Root `rem` size for gpui-component (`Theme::font_size` -> `window.set_rem_size`).
+    /// Scales kit controls (`Button`, `Input`, `Textarea`, icons) alongside
+    /// `ui_text`; Medium stays at the 16px default.
+    pub(crate) fn rem_px(self) -> Pixels {
+        match self {
+            FontScale::Small => px(14.5),
+            FontScale::Medium => px(16.0),
+            FontScale::Large => px(18.0),
         }
     }
 }
@@ -120,6 +130,13 @@ fn current_scale() -> FontScale {
 /// republishes the step and the next paint rescales every role at once.
 pub(crate) fn ui_text(base: f32) -> Pixels {
     px(base * current_scale().ui_factor())
+}
+
+/// Current reading-text pair `(user, agent)` from the active font ladder, for
+/// standalone renderers (like the file viewer's markdown preview) that do not
+/// carry the workbench handle.
+pub(crate) fn current_chat_px() -> (f32, f32) {
+    current_scale().chat_px()
 }
 
 /// A stored font size, normalized onto the ladder — anything else reads as
@@ -301,6 +318,8 @@ mod tests {
         assert_eq!(FontScale::Small.ui_factor(), 1.0);
         assert!(FontScale::Small.ui_factor() < FontScale::Medium.ui_factor());
         assert!(FontScale::Medium.ui_factor() < FontScale::Large.ui_factor());
+        assert!(FontScale::Small.rem_px() < FontScale::Medium.rem_px());
+        assert!(FontScale::Medium.rem_px() < FontScale::Large.rem_px());
     }
 
     #[test]
