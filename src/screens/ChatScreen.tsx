@@ -10,7 +10,7 @@ import {
   TriangleAlert,
 } from "lucide-react";
 import { ChatView } from "../chat/ChatView";
-import { BackgroundBar } from "../chat/BackgroundBar";
+import { BackgroundBar, BackgroundSheet } from "../chat/BackgroundBar";
 import { Drawer } from "../components/Drawer";
 import { ProjectCreateDialog } from "../components/ProjectCreateDialog";
 import { ProjectHistoryDialog } from "../components/ProjectHistoryDialog";
@@ -291,6 +291,7 @@ export function ChatScreen() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [panelOpen, setPanelOpen] = useState(false);
   const [filesOpen, setFilesOpen] = useState(false);
+  const [backgroundOpen, setBackgroundOpen] = useState(false);
   // Session-independent overlays reachable from the drawer: they live here,
   // not in the drawer, which unmounts (and would take them down) on close.
   const [createOpen, setCreateOpen] = useState(false);
@@ -523,6 +524,7 @@ export function ChatScreen() {
         <SessionPanel
           onClose={() => setPanelOpen(false)}
           onOpenFiles={() => setFilesOpen(true)}
+          onOpenBackground={() => setBackgroundOpen(true)}
         />
       )}
       {createOpen && (
@@ -544,6 +546,9 @@ export function ChatScreen() {
       <PermissionDialog />
       <ElicitationDialog />
       <HeldQueueDialog />
+      {backgroundOpen && (
+        <BackgroundSheet onClose={() => setBackgroundOpen(false)} />
+      )}
       <SubagentSheet />
 
       {connState === "connecting" && <ConnectingOverlay />}

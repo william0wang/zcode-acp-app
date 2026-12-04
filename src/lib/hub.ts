@@ -1,9 +1,11 @@
+import { isDefaultEngine } from "./engines";
 import type {
   AgentUpsert,
   ConversationRunsResponse,
   FsBrowseResult,
   FsListing,
   HookEntryPatch,
+  HubBackendsResponse,
   HubCreateInstanceResult,
   HubHistoryCursor,
   HubHistoryPage,
@@ -245,11 +247,17 @@ export class HubClient {
    * (the dead-bridge revive) — the hub refuses it with 409 "session closed"
    * when the conversation was closed remotely from another surface; absent
    * (or "user") is a human re-launch and always passes, clearing the stone.
+   *
+   * `backendKind` (server ADR-0040) names the engine the bridge runs. It is
+   * sent only for another engine than the default one: the hub reads an
+   * absent kind as ZCode, and an older hub never sees a field it has no
+   * notion of.
    */
   async createInstance(
     workspacePath: string,
     sessionId?: string,
     intent?: SessionIntent,
+    backendKind?: string,
   ): Promise<HubCreateInstanceResult> {
     const res = await this.fetch(
       "/api/instances",
@@ -258,6 +266,7 @@ export class HubClient {
         workspacePath,
         ...(sessionId ? { sessionId } : {}),
         ...(intent === "auto" ? { intent } : {}),
+        ...(!isDefaultEngine(backendKind) ? { backendKind } : {}),
       },
       { timeoutMs: null },
     );
@@ -271,12 +280,16 @@ export class HubClient {
    * the composite `{before, beforeId}` names the exact last row, so
    * timestamps tied across a page boundary never skip rows. A cold project's
    * first page incubates its serve bridge (~12s budget) — let it run.
+   * `backendKind` lists another engine's history than the default one's
+   * (server ADR-0040).
    */
   async projectSessions(
     workspacePath: string,
     cursor?: HubHistoryCursor,
+    backendKind?: string,
   ): Promise<HubHistoryPage> {
     const q = new URLSearchParams({ workspacePath });
+    if (!isDefaultEngine(backendKind)) q.set("backendKind", backendKind!);
     if (cursor) {
       q.set("before", String(cursor.before));
       q.set("beforeId", cursor.beforeId);
@@ -464,6 +477,33 @@ export class HubClient {
   async settingsAll(): Promise<SettingsAll> {
     const res = await this.fetch("/api/settings/all");
     return (await res.json()) as SettingsAll;
+  }
+
+  /**
+   * The hub machine's engine registry, each engine with its probe verdict
+   * (server ADR-0040); `force` asks the hub to probe every engine again.
+   * The answer waits for the probes — cached hub-side, so a repeat read is
+   * instant, while a cold agent can take as long as the hub's own 45s
+   * handshake timeout. Bounded all the same: a read that hangs must not hold
+   * the store's single loading flag forever.
+   * `null` = the hub predates the route: no engine UI anywhere.
+   */
+  async settingsBackends(force = false): Promise<HubBackendsResponse | null> {
+    const res = await this.fetch(
+      `/api/settings/backends${force ? "/refresh" : ""}`,
+      force ? "POST" : "GET",
+      undefined,
+      { timeoutMs: 60_000, passthrough: [404] },
+    );
+    if (res.status === 404) return null;
+    const data: unknown = await res.json();
+    if (
+      !data ||
+      typeof data !== "object" ||
+      !Array.isArray((data as { engines?: unknown }).engines)
+    )
+      throw new HubApiError("unexpected /api/settings/backends payload");
+    return data as HubBackendsResponse;
   }
 
   async settingsModels(): Promise<unknown> {

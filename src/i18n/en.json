@@ -96,6 +96,7 @@
     "renameSessionHint": "The title shows here, in the editor, and in the ZCode app.",
     "deleteSession": "Delete from history",
     "deleteSessionHint": "Hides this conversation from every list — this app, the desktop app, and the CLI. Nothing is purged.",
+    "archiveOnlyHint": "This engine's sessions can be archived here; deleting them from history is not available for it.",
     "renamePlaceholder": "Session name",
     "save": "Save",
     "activityAwaiting": "Waiting for you",
@@ -231,6 +232,7 @@
     "upgradeLatest": "Hub is up to date ({{version}})",
     "upgradeRestarted": "Hub restarted onto {{version}}",
     "workflowManage": "Manage workflows…",
+    "background": "Background tasks",
     "queue": "Prompt queue",
     "queueAutoDrain": "Send queued messages automatically",
     "followupMode": "Follow-ups sent during a turn",
@@ -949,5 +951,10 @@
     "apply_other": "Restore {{n}} files",
     "applying": "Restoring…",
     "nothingToRestore": "Nothing to restore"
+  },
+  "engines": {
+    "label": "Engine",
+    "refresh": "Re-check engines",
+    "statusWarning": "Needs attention"
   }
 }

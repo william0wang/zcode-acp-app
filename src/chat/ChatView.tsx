@@ -70,6 +70,10 @@ import {
   queueBusyKey,
   queueItemText,
 } from "../store/serverQueue";
+import {
+  useActiveEngineLabel,
+  useActiveSessionOp,
+} from "../store/engineSelectors";
 import { MarkdownText } from "../components/Markdown";
 import { ChangeDetailSheet } from "../components/ChangeDetailSheet";
 import { CollapseFooter } from "../components/CollapseFooter";
@@ -685,6 +689,10 @@ const UserMessage = memo(function UserMessage({
   const activeSessionId = useAppStore((s) => s.activeSessionId);
   const openChangeDetail = useAppStore((s) => s.openChangeDetail);
   const forkFrom = useAppStore((s) => s.forkFrom);
+  // The fork cursor is announced per message, but whether forking is offered
+  // is the bridge's to say (server ADR-0040): an engine without it shows no
+  // entry even where a cursor landed.
+  const canFork = useActiveSessionOp("fork");
   const [zoom, setZoom] = useState<number | null>(null);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
@@ -879,7 +887,7 @@ const UserMessage = memo(function UserMessage({
             >
               {t("chat.copy")}
             </button>
-            {cursorId && activeSessionId && (
+            {cursorId && activeSessionId && canFork && (
               <button
                 onClick={() => {
                   haptic();
@@ -2113,6 +2121,8 @@ function Thread({
   const rewindCapable = useAppStore((s) => s.rewindCapable);
   const rewindMark = useAppStore((s) => s.rewindMark);
   const retryTurn = useAppStore((s) => s.retryTurn);
+  // The empty-session heading names the engine behind the active bridge.
+  const engineLabel = useActiveEngineLabel();
 
   // Per user message: the turn's file changes with its query handle, and the
   // fork cursor announced after it (V2). Same stable-identity pattern as the
@@ -2266,7 +2276,7 @@ function Thread({
         <AuiIf condition={(s) => s.thread.isEmpty}>
           <div className="mt-[22vh] flex flex-col items-center gap-3 text-center">
             <h1 className="text-2xl font-semibold tracking-tight text-ink">
-              ZCode
+              {engineLabel}
             </h1>
             <p className="max-w-64 text-sm text-faint">
               {loadingSession

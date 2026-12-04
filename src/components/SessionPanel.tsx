@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import {
   ChevronRight,
   FolderOpen,
+  ListChecks,
   ListOrdered,
   SquareTerminal,
   Workflow,
@@ -103,21 +104,29 @@ function QueueSheet({
 }
 
 // Session-scoped right panel shown in chat: the session's tools (terminal,
-// files, workflows), config options (model / mode / thought), the shared
-// account quota card, and — last, behind a single row — the prompt-queue
-// settings. Global settings live in SettingsPanel.
+// files, workflows, background tasks), config options (model / mode /
+// thought), the shared account quota card, and — last, behind a single row —
+// the prompt-queue settings. Global settings live in SettingsPanel.
 export function SessionPanel({
   onClose,
   onOpenFiles,
+  onOpenBackground,
 }: {
   onClose: () => void;
   onOpenFiles: () => void;
+  onOpenBackground: () => void;
 }) {
   const { t } = useTranslation();
   const activeSessionId = useAppStore((s) => s.activeSessionId);
   const fsCapable = useAppStore((s) => s.fsCapable);
   const openTerminal = useAppStore((s) => s.openTerminal);
   const terminalLive = useTerminalLive();
+  // How much the background list holds — the finished tasks included: they
+  // are the history the strip above the transcript cannot show.
+  const backgroundCount = useAppStore(
+    (s) =>
+      (activeSessionId ? s.background[activeSessionId]?.tasks.length : undefined) ?? 0,
+  );
   const configOptions = useAppStore((s) => s.configOptions);
   const usageStats = useAppStore((s) => s.usageStats);
   const quotaUnavailable = useAppStore((s) => s.quotaUnavailable);
@@ -202,9 +211,34 @@ export function SessionPanel({
             <button onClick={() => openConfig("workflows")} className={ROW}>
               <span className="flex items-center gap-2 text-sm text-dim">
                 <Workflow className="size-3.5 shrink-0 text-faint" />
-                {t("panel.workflowManage")}
+              {t("panel.workflowManage")}
+            </span>
+            <ChevronRight className="size-4 shrink-0 text-faint" />
+          </button>
+          )}
+          {/* The session's background work as one list. The strip above the
+              transcript scrolls sideways through cards; the finished tasks —
+              the history — are read here. */}
+          {activeSessionId != null && (
+            <button
+              onClick={() => {
+                onClose();
+                onOpenBackground();
+              }}
+              className={ROW}
+            >
+              <span className="flex items-center gap-2 text-sm text-dim">
+                <ListChecks className="size-3.5 shrink-0 text-faint" />
+                {t("panel.background")}
               </span>
-              <ChevronRight className="size-4 shrink-0 text-faint" />
+              <span className="flex shrink-0 items-center gap-2">
+                {backgroundCount > 0 && (
+                  <span className="text-xs text-faint tabular-nums">
+                    {backgroundCount}
+                  </span>
+                )}
+                <ChevronRight className="size-4 shrink-0 text-faint" />
+              </span>
             </button>
           )}
         </>

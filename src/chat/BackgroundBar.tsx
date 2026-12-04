@@ -4,6 +4,9 @@
 // its own stop. The bar lists each task as a tap target into its detail sheet
 // (shell output, subagent transcript, or workflow run details), where stop and
 // dismiss controls live to prevent accidental dismissal from the compact bar.
+// The strip shows a card or two, so the session's whole list is read in
+// `BackgroundSheet` (the desktop session panel's Background page): finished
+// tasks linger until dismissed, and that is the task history.
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
@@ -20,6 +23,7 @@ import {
 } from "lucide-react";
 import { useAppStore } from "../store/appStore";
 import { isTaskLive, taskItemId } from "../store/background";
+import { useBackHandler } from "../lib/backNav";
 import { Sheet } from "../ui";
 import { haptic } from "../lib/haptic";
 import { Spinner } from "../components/Spinner";
@@ -84,6 +88,48 @@ function useWorkflowTitle(toolCallId: string | null): string | null {
   });
 }
 
+// What a task is called: its own title, else its kind's placeholder.
+function useTaskTitle(task: BackgroundTask): string {
+  const { t } = useTranslation();
+  const workflowTitle = useWorkflowTitle(
+    task.type === "tool_call" ? task.toolCallId : null,
+  );
+  if (task.type === "terminal") return task.title || t("chat.backgroundShell");
+  if (task.type === "subagent") return task.title || t("chat.backgroundSubagent");
+  return workflowTitle || t("chat.backgroundWorkflow");
+}
+
+function taskIcon(task: BackgroundTask) {
+  return task.type === "terminal" ? (
+    <Terminal className="size-4 shrink-0 text-warning" />
+  ) : task.type === "subagent" ? (
+    <Bot className="size-4 shrink-0 text-info" />
+  ) : (
+    <Workflow className="size-4 shrink-0 text-chart-6" />
+  );
+}
+
+// A live item's state line.
+function liveLabel(task: BackgroundTask, t: TFunction): string {
+  return !task.cancellable
+    ? t("chat.backgroundStopping")
+    : task.type === "subagent" && task.state === "idle"
+      ? t("chat.subagentIdle")
+      : `${t("chat.activityRunning")}…`;
+}
+
+// Opening a task's detail: a subagent's transcript sheet is the store's
+// `subagentSheet` (the chat screen renders it); a shell's or a workflow's is
+// the caller's own sheet. Stop and dismiss live inside either.
+function useOpenTask(openOwn: (task: TerminalTask | WorkflowTask) => void) {
+  const openSubagent = useAppStore((s) => s.openSubagent);
+  return (task: BackgroundTask) => {
+    haptic();
+    if (task.type === "subagent") openSubagent(task.sessionId);
+    else openOwn(task);
+  };
+}
+
 function TaskCardBody({
   task,
   title,
@@ -97,12 +143,7 @@ function TaskCardBody({
   const live = isTaskLive(task);
   const final = verdict(task, t);
   const tail = live && task.type === "terminal" ? lastLine(task.output) : "";
-  const liveLabel = !task.cancellable
-    ? t("chat.backgroundStopping")
-    : task.type === "subagent" && task.state === "idle"
-      ? t("chat.subagentIdle")
-      : `${t("chat.activityRunning")}…`;
-  const preview = tail || liveLabel;
+  const preview = tail || liveLabel(task, t);
   return (
     <>
       {icon}
@@ -325,61 +366,48 @@ function WorkflowTaskSheet({
 }
 
 function TaskCard({ task }: { task: BackgroundTask }) {
-  const { t } = useTranslation();
-  const openSubagent = useAppStore((s) => s.openSubagent);
   const [detailOpen, setDetailOpen] = useState(false);
-  const workflowTitle = useWorkflowTitle(
-    task.type === "tool_call" ? task.toolCallId : null,
-  );
-  const icon =
-    task.type === "terminal" ? (
-      <Terminal className="size-4 shrink-0 text-warning" />
-    ) : task.type === "subagent" ? (
-      <Bot className="size-4 shrink-0 text-info" />
-    ) : (
-      <Workflow className="size-4 shrink-0 text-chart-6" />
-    );
-  const title =
-    task.type === "terminal"
-      ? task.title || t("chat.backgroundShell")
-      : task.type === "subagent"
-        ? task.title || t("chat.backgroundSubagent")
-        : workflowTitle || t("chat.backgroundWorkflow");
+  const title = useTaskTitle(task);
+  const icon = taskIcon(task);
   // Every task opens its detail sheet on tap (subagent transcript, shell
   // output, or workflow run details); stop and dismiss live inside the sheet.
-  const openDetail = () => {
-    haptic();
-    if (task.type === "subagent") {
-      openSubagent(task.sessionId);
-    } else {
-      setDetailOpen(true);
-    }
-  };
+  const openDetail = useOpenTask(() => setDetailOpen(true));
   return (
     <>
       <button
-        onClick={openDetail}
+        onClick={() => openDetail(task)}
         className="flex w-52 shrink-0 items-center gap-2 rounded-xl bg-raised py-1.5 pl-2.5 pr-2 text-left ring-1 ring-inset ring-hairline hover:bg-hover active:opacity-70"
       >
         <TaskCardBody task={task} title={title} icon={icon} />
         <ChevronRight className="size-3.5 shrink-0 text-faint" />
       </button>
-      {task.type === "terminal" && (
-        <TerminalOutputSheet
+      {task.type !== "subagent" && (
+        <TaskDetailSheets
           task={task}
-          open={detailOpen}
-          onClose={() => setDetailOpen(false)}
-        />
-      )}
-      {task.type === "tool_call" && (
-        <WorkflowTaskSheet
-          task={task}
-          title={title}
           open={detailOpen}
           onClose={() => setDetailOpen(false)}
         />
       )}
     </>
+  );
+}
+
+// The detail sheets of one task that is not a subagent (that one is the
+// store's own sheet, rendered by the chat screen).
+function TaskDetailSheets({
+  task,
+  open,
+  onClose,
+}: {
+  task: TerminalTask | WorkflowTask;
+  open: boolean;
+  onClose: () => void;
+}) {
+  const title = useTaskTitle(task);
+  return task.type === "terminal" ? (
+    <TerminalOutputSheet task={task} open={open} onClose={onClose} />
+  ) : (
+    <WorkflowTaskSheet task={task} title={title} open={open} onClose={onClose} />
   );
 }
 
@@ -391,9 +419,110 @@ export function BackgroundBar() {
   if (tasks.length === 0) return null;
   return (
     <div className="flex shrink-0 gap-2 overflow-x-auto border-b border-hairline bg-surface/60 px-3 py-1.5">
-      {tasks.map((task) => (
+      {/* Newest first: finished tasks linger until dismissed, so in arrival
+          order the newest card sat past the right edge of the strip. */}
+      {[...tasks].reverse().map((task) => (
         <TaskCard key={taskItemId(task)} task={task} />
       ))}
     </div>
+  );
+}
+
+// One row of the list: icon, title, state, and a shell's last output line
+// (the full tail opens in the detail).
+function TaskRow({ task, onOpen }: { task: BackgroundTask; onOpen: () => void }) {
+  const { t } = useTranslation();
+  const title = useTaskTitle(task);
+  const live = isTaskLive(task);
+  const final = verdict(task, t);
+  const preview = task.type === "terminal" ? lastLine(task.output) : "";
+  return (
+    <button
+      onClick={onOpen}
+      className="flex w-full items-center gap-2 px-4 py-2 text-left hover:bg-hover active:bg-active"
+    >
+      {taskIcon(task)}
+      <span className="flex min-w-0 flex-1 flex-col">
+        <span className="truncate text-sm text-ink">{title}</span>
+        <span
+          className={`flex items-center gap-1.5 text-2xs ${final ? final.tone : "text-faint"}`}
+        >
+          {live && <Spinner className="size-3 shrink-0" />}
+          <span className="truncate">{final ? final.text : liveLabel(task, t)}</span>
+        </span>
+        {preview && (
+          <span className="truncate font-mono text-2xs text-faint">{preview}</span>
+        )}
+      </span>
+      <ChevronRight className="size-4 shrink-0 text-faint" />
+    </button>
+  );
+}
+
+// The session's background tasks as one vertical list, newest first — the
+// desktop session panel's Background page, and the way to the finished work
+// (the task history): the bar above the transcript scrolls sideways through
+// cards and shows the first one or two. A row opens the task's detail sheet,
+// the same the bar's cards open.
+export function BackgroundSheet({ onClose }: { onClose: () => void }) {
+  const { t } = useTranslation();
+  const activeSessionId = useAppStore((s) => s.activeSessionId);
+  const tasks = useAppStore(
+    (s) => (activeSessionId ? s.background[activeSessionId]?.tasks : undefined) ?? NO_TASKS,
+  );
+  // The row's detail sheet. Its task is looked up by key on every render —
+  // status and output move while the sheet is open — and the key outlives
+  // `open` so the close animation plays out.
+  const [detail, setDetail] = useState<{ key: string; open: boolean } | null>(null);
+  const detailTask = detail
+    ? tasks.find((task) => taskItemId(task) === detail.key)
+    : undefined;
+  const openDetail = useOpenTask((task) =>
+    setDetail({ key: taskItemId(task), open: true }),
+  );
+  useBackHandler(() => {
+    // A detail sheet stacks above this one and closes first.
+    const s = useAppStore.getState();
+    if (s.subagentSheet != null) {
+      s.openSubagent(null);
+      return true;
+    }
+    if (detail?.open) {
+      setDetail({ ...detail, open: false });
+      return true;
+    }
+    onClose();
+    return true;
+  });
+
+  return (
+    <>
+      <Sheet
+        open
+        onClose={onClose}
+        title={t("panel.background")}
+        className="flex max-h-[80vh] w-full flex-col overflow-hidden"
+      >
+        <div className="-mx-4 min-h-0 flex-1 overflow-y-auto pb-2">
+          {tasks.length === 0 ? (
+            <p className="px-4 py-8 text-center text-xs text-faint">
+              {t("chat.backgroundNone")}
+            </p>
+          ) : (
+            // Newest first, like the bar and the desktop page.
+            [...tasks].reverse().map((task) => (
+              <TaskRow key={taskItemId(task)} task={task} onOpen={() => openDetail(task)} />
+            ))
+          )}
+        </div>
+      </Sheet>
+      {detail && detailTask && detailTask.type !== "subagent" && (
+        <TaskDetailSheets
+          task={detailTask}
+          open={detail.open}
+          onClose={() => setDetail({ ...detail, open: false })}
+        />
+      )}
+    </>
   );
 }

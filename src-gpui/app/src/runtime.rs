@@ -71,6 +71,11 @@ use protocol::config_store::{
     NOTICE_NEEDS_RESTART, NOTICE_RESET_SPEND_FAILED, NOTICE_RESET_SPENT, NOTICE_RESET_STALE,
     NOTICE_RESTARTED, NOTICE_RESTART_FAILED, new_idempotency_key,
 };
+use protocol::engines::DEFAULT_ENGINE;
+use protocol::engines::{
+    engine_label, instance_caps_of, is_default_engine, offered_engines, session_ops,
+    AnnouncedEngine, InstanceCaps, SessionOps,
+};
 use protocol::quota::{AccountUsageStats, QuotaItem};
 use protocol::settings::{
     AgentUpsert, Effect, HookEntryPatch, HookUpsert, McpServerUpsert, McpStatusSnapshot,
@@ -80,8 +85,9 @@ use protocol::settings::{
     WorkflowGateSetResponse,
 };
 use protocol::hub::{
-    FsBrowseResult, FsEntryKind, FsListing, HubCreateInstanceResult, HubHistoryCursor,
-    HubHistoryPage, HubHistorySession, HubInstance, HubProject, HubUpgradeResult, InstanceOrigin,
+    EngineProbe, FsBrowseResult, FsEntryKind, FsListing, HubBackendsResponse,
+    HubCreateInstanceResult, HubHistoryCursor, HubHistoryPage, HubHistorySession, HubInstance,
+    HubProject, HubUpgradeResult, InstanceOrigin,
 };
 use protocol::hub_client::{HubApiError, HubClient};
 use protocol::replay::NoticeInfo;
@@ -468,10 +474,23 @@ pub enum UiCommand {
     HistoryToggle,
     /// Drill into one project's paged history.
     HistoryOpenProject { workspace_path: String },
+    /// List another engine's history for the open project (server ADR-0040):
+    /// the same project under the engine named, default engine when `None`.
+    HistorySwitchEngine {
+        workspace_path: String,
+        engine: Option<String>,
+    },
     /// Back to the project chooser.
     HistoryBack,
     /// Next page of the selected project (cursor verbatim).
     HistoryLoadMore,
+    /// Pick the engine a new session will run on (server ADR-0040); `None`
+    /// is the default engine.
+    NewSessionPickEngine {
+        engine: Option<String>,
+    },
+    /// Ask the hub to probe every engine again (the pickers' re-check).
+    EnginesRefresh,
     /// Manual sidebar refresh (probe=1 — an honest list).
     RefreshSessions,
     // ---- session row actions (batch G-light) ----
@@ -1106,6 +1125,13 @@ pub struct SessionRow {
     /// Locally pinned (req 0.4): the row floats to the top of its
     /// workspace group.
     pub pinned: bool,
+    /// The engine behind the row's instance (server ADR-0040) — its display
+    /// name, and only for another engine than the default one (untagged).
+    pub engine: Option<String>,
+    /// Which of the session ops the row's menu may offer (server ADR-0040):
+    /// the default engine keeps them all, another engine only what its
+    /// bridge advertised.
+    pub ops: SessionOps,
 }
 
 /// Tab-strip entry.
@@ -1153,6 +1179,21 @@ pub struct NewSessionView {
     /// The workspace a create is incubating for (row/busy state; navigates
     /// are swallowed while set — the TS `creating` guard).
     pub creating: Option<String>,
+    /// The engine a create will ask for (server ADR-0040); `None` is the
+    /// default engine.
+    pub engine: Option<String>,
+    /// The engines this release offers and may pick — the picker shows only
+    /// while there is more than one.
+    pub offered: Vec<EngineProbe>,
+    /// A catalog read is in flight (the re-check control's spinner).
+    pub engines_loading: bool,
+}
+
+impl NewSessionView {
+    /// The kind a create will ask for: the picked engine, or the default one.
+    pub fn picked_kind(&self) -> &str {
+        self.engine.as_deref().unwrap_or(DEFAULT_ENGINE)
+    }
 }
 
 /// One walked directory of the browse mode (`GET /api/fs/list`).
@@ -1385,6 +1426,30 @@ pub struct HistorySelected {
     pub deleting: Option<String>,
     /// The row whose archive/unarchive POST is in flight.
     pub archiving: Option<String>,
+    /// The engine whose history the open project is listing (server
+    /// ADR-0040); `None` is the default engine.
+    pub engine: Option<String>,
+    /// Which of the session ops a row may offer: the listing holds no
+    /// connection, so another engine than the default one offers nothing
+    /// but what the default keeps.
+    pub ops: SessionOps,
+}
+
+impl HistorySelected {
+    /// The kind whose history the open project is listing.
+    pub fn picked_kind(&self) -> &str {
+        self.engine.as_deref().unwrap_or(DEFAULT_ENGINE)
+    }
+}
+
+/// The engine catalog as the pickers read it (server ADR-0040).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EnginesView {
+    /// The engines this release offers and may pick, the default engine
+    /// first. Empty (or the default engine alone) = no picker anywhere.
+    pub offered: Vec<EngineProbe>,
+    /// A catalog read is in flight (the re-check control's spinner).
+    pub loading: bool,
 }
 
 /// The sidebar's Session History browser (ProjectHistoryDialog port).
@@ -1757,6 +1822,7 @@ pub struct WorkbenchSnapshot {
     pub active_tab: Option<u64>,
     pub active: Option<TabView>,
     pub history: HistoryPanelView,
+    pub engines: EnginesView,
     /// Distinct sessions whose Session Activity reads `running` across all
     /// tabs — the status bar's number.
     pub running_session_count: usize,
@@ -1860,6 +1926,7 @@ impl WorkbenchSnapshot {
             active_tab: None,
             active: None,
             history: HistoryPanelView::default(),
+            engines: EnginesView::default(),
             running_session_count: 0,
             own_running_session_count: 0,
             background_count: 0,
@@ -1922,6 +1989,13 @@ enum LoopEvent {
     TabReincubated {
         tab: u64,
         result: Result<HubCreateInstanceResult, HubApiError>,
+    },
+    /// An engine-catalog read settled (`GET /api/settings/backends`, server
+    /// ADR-0040). `gen` names the hub lifecycle it was started in; `Ok(None)`
+    /// = the hub predates the route.
+    EnginesLoaded {
+        gen: u64,
+        result: Result<Option<HubBackendsResponse>, HubApiError>,
     },
     Update {
         tab: u64,
@@ -2614,6 +2688,11 @@ struct Tab {
     /// The rewind extensions capability on the last `initialize`
     /// (`_meta.zcode.rewind`, TS `rewindCapable`).
     rewind_capable: bool,
+    /// What the tab's bridge advertised on the last `initialize` (server
+    /// ADR-0040): the session ops its rows may offer, and the engine it runs.
+    /// Seeded with the engine a create/resume asked for, so a bridge that
+    /// announces none keeps it.
+    caps: InstanceCaps,
     /// Epoch-ms of the last inbound wire event for this tab (stamped in
     /// `handle_loop_event` for every tab-tagged event) — the freshness the
     /// liveness probe reads.
@@ -2769,6 +2848,9 @@ struct HistorySelectedInner {
     deleting: Option<String>,
     /// The row whose archive/unarchive POST is in flight.
     archiving: Option<String>,
+    /// The engine whose history the open project is listing (server
+    /// ADR-0040); `None` is the default engine.
+    engine: Option<String>,
 }
 
 /// The new-session chooser state (TS ProjectCreateDialog): driver-owned
@@ -2783,11 +2865,41 @@ struct NewSessionPanel {
     browse: Option<FsBrowseView>,
     /// The workspace a create is incubating for (dialog `creating`).
     creating: Option<String>,
+    /// The engine a create will ask for (server ADR-0040); `None` is the
+    /// default engine.
+    engine: Option<String>,
     /// Invalidates in-flight project reads across close/reopen; browse
     /// reads carry their own staleness via `browse.loading` (a late
     /// directory answers into the field the user navigated to, keyed by
     /// the resolved path — a stale one just paints and is navigated away).
     seq: u64,
+}
+
+/// The hub machine's engine catalog (server ADR-0040) with each engine's
+/// probe verdict — what the engine pickers are built from. Driver-owned
+/// because the read is wire I/O; the data survives until the next hub
+/// lifecycle (a repeat read refreshes it, a failed one leaves it standing).
+#[derive(Default)]
+struct EnginesState {
+    /// `None` until the hub answered.
+    catalog: Option<Vec<EngineProbe>>,
+    /// The hub predates the engine routes: no engine UI anywhere.
+    unsupported: bool,
+    loading: bool,
+    /// Identifies the read that owns `loading` — dropped on a hub switch,
+    /// so the previous hub's read landing late clears nothing.
+    gen: u64,
+}
+
+impl EnginesState {
+    /// The connection-reset patch (TS `connectionResetPatch`): the catalog
+    /// describes ONE machine — the next hub's discovery re-reads it.
+    fn reset_data(&mut self) {
+        self.catalog = None;
+        self.unsupported = false;
+        self.loading = false;
+        self.gen += 1;
+    }
 }
 
 /// The System Status page state (the TS configSlice `configSystemStats*`
@@ -3442,6 +3554,10 @@ struct Driver {
     /// history panel's seq plays for its listings.
     new_session: NewSessionPanel,
 
+    /// The hub machine's engine catalog (server ADR-0040, see
+    /// [`EnginesState`]).
+    engines: EnginesState,
+
     /// The Session Files browser (batch F, see [`FilesPanel`]).
     files: FilesPanel,
 
@@ -3584,6 +3700,7 @@ impl Driver {
             mentions: HashMap::new(),
             mention_pending: None,
             new_session: NewSessionPanel::default(),
+            engines: EnginesState::default(),
             files: FilesPanel::default(),
             system: SystemStatusPanel {
                 supported: true,
@@ -3671,6 +3788,24 @@ impl Driver {
         }
         let id = self.next_tab_id;
         self.next_tab_id += 1;
+        // The tab knows its bridge's engine from the start (server ADR-0040):
+        // a re-incubation before the first handshake must still ask for the
+        // same one, whatever gesture opened the tab. An instance not in
+        // discovery yet (a create or resume answer) seeds nothing here —
+        // `open_tab_as` names it.
+        let caps = self
+            .instances
+            .iter()
+            .find(|i| i.id == instance_id)
+            .and_then(|i| i.backend_kind.clone())
+            .map(|kind| InstanceCaps {
+                ops: SessionOps::NONE,
+                engine: Some(AnnouncedEngine {
+                    kind,
+                    label: String::new(),
+                }),
+            })
+            .unwrap_or(InstanceCaps::UNKNOWN);
         self.tabs.push(Tab {
             id,
             instance_id,
@@ -3686,6 +3821,7 @@ impl Driver {
             reincubated_at: None,
             fs_capable: false,
             rewind_capable: false,
+            caps,
             // 0 is safe: the probe arms only while Connected, and reaching
             // Connected means a loop event already stamped a real timestamp.
             last_wire_activity: 0,
@@ -3704,6 +3840,31 @@ impl Driver {
         self.active_tab = Some(id);
         traceln!("[driver] tab {id} opened (instance {})", self.tabs.last().unwrap().instance_id);
         self.spawn_connect(id);
+        id
+    }
+
+    /// [`Self::open_tab`] for a bridge that was asked for as another engine
+    /// than the default one (server ADR-0040). The tab knows that engine from
+    /// the start — a re-incubation before the first handshake must still ask
+    /// for the same one — and the handshake confirms or corrects it.
+    fn open_tab_as(
+        &mut self,
+        instance_id: String,
+        target: Option<String>,
+        cwd: String,
+        engine: Option<String>,
+    ) -> u64 {
+        let id = self.open_tab(instance_id, target, cwd);
+        if let Some(kind) = engine {
+            if let Some(t) = self.tab_mut(id) {
+                if t.caps.engine.is_none() {
+                    t.caps.engine = Some(AnnouncedEngine {
+                        kind,
+                        label: String::new(),
+                    });
+                }
+            }
+        }
         id
     }
 
@@ -3846,14 +4007,26 @@ impl Driver {
     /// session-bearing revive rides `intent: "auto"` — the hub's close
     /// tombstone may answer 409 (session closed remotely).
     fn spawn_reincubate(&mut self, tab: u64, workspace_path: String, session_id: Option<String>) {
+        // The respawn must run the SAME engine (server ADR-0040): the store
+        // id belongs to the engine the dead bridge announced at attach — a
+        // default bridge could not load it.
+        let backend_kind = self
+            .tab(tab)
+            .and_then(|t| t.caps.engine.as_ref().map(|e| e.kind.clone()));
         let hub = self.hub_client();
         let tx = self.loop_tx.clone();
         tokio::spawn(async move {
             // No client-side deadline: incubation is slow by design (the
             // resume flow's contract).
             let result = match session_id.as_deref() {
-                Some(sid) => hub.reincubate_instance(&workspace_path, sid).await,
-                None => hub.create_instance(&workspace_path, None).await,
+                Some(sid) => {
+                    hub.reincubate_instance(&workspace_path, sid, backend_kind.as_deref())
+                        .await
+                }
+                None => {
+                    hub.create_instance(&workspace_path, None, backend_kind.as_deref())
+                        .await
+                }
             };
             let _ = tx.send(LoopEvent::TabReincubated { tab, result });
         });
@@ -4057,6 +4230,12 @@ impl Driver {
                 if self.quota_dock.is_none() {
                     self.spawn_quota_dock();
                 }
+                // …and read the engine catalog (server ADR-0040) once per
+                // hub, before any picker asks for it. One that answered 404
+                // is not asked again by this tick.
+                if self.engines.catalog.is_none() && !self.engines.unsupported {
+                    self.spawn_engines_load(false);
+                }
                 // Tabs otherwise come only from explicit gestures (+,
                 // sidebar row, history) — the 2026-10-22 rule minus the
                 // remote-open exception above. The landing note still covers
@@ -4157,13 +4336,20 @@ impl Driver {
         });
     }
 
-    fn spawn_history_page(&mut self, workspace_path: String, cursor: Option<HubHistoryCursor>) {
+    fn spawn_history_page(
+        &mut self,
+        workspace_path: String,
+        cursor: Option<HubHistoryCursor>,
+        backend_kind: Option<String>,
+    ) {
         let seq = self.history.seq;
         let hub = self.hub_client();
         let tx = self.loop_tx.clone();
         let more = cursor.is_some();
         tokio::spawn(async move {
-            let result = hub.project_sessions(&workspace_path, cursor.as_ref()).await;
+            let result = hub
+                .project_sessions(&workspace_path, cursor.as_ref(), backend_kind.as_deref())
+                .await;
             let _ = tx.send(LoopEvent::HistoryPage { seq, more, result });
         });
     }
@@ -4173,6 +4359,7 @@ impl Driver {
         workspace_path: String,
         session_id: String,
         unarchive_instance: Option<String>,
+        backend_kind: Option<String>,
     ) {
         let hub = self.hub_client();
         let tx = self.loop_tx.clone();
@@ -4191,8 +4378,11 @@ impl Driver {
                 }
             }
             // No client-side deadline: instance incubation is slow by design
-            // (~12-20s); the resuming row state owns the wait.
-            let result = hub.create_instance(&workspace_path, Some(&session_id)).await;
+            // (~12-20s); the resuming row state owns the wait. The engine is
+            // the one the listing was read from (server ADR-0040).
+            let result = hub
+                .create_instance(&workspace_path, Some(&session_id), backend_kind.as_deref())
+                .await;
             let _ = tx.send(LoopEvent::ResumeReady {
                 workspace_path,
                 session_id,
@@ -4258,6 +4448,13 @@ impl Driver {
         session_id: String,
         workspace_path: String,
     ) {
+        // The finishing bridge must be the session's own engine (server
+        // ADR-0040): another engine's tombstone route cannot serve it.
+        let backend_kind = self
+            .instances
+            .iter()
+            .find(|i| i.id == instance_id)
+            .and_then(|i| i.backend_kind.clone());
         let hub = self.hub_client();
         let tx = self.loop_tx.clone();
         tokio::spawn(async move {
@@ -4279,7 +4476,10 @@ impl Driver {
                     if (err.status == Some(404) || err.status == Some(502) || err.instance_dead)
                         && !workspace_path.is_empty() =>
                 {
-                    match hub.create_instance(&workspace_path, None).await {
+                    match hub
+                        .create_instance(&workspace_path, None, backend_kind.as_deref())
+                        .await
+                    {
                         Ok(created) => hub.delete_session(&created.id, &session_id).await,
                         Err(spawn_err) => Err(spawn_err),
                     }
@@ -4359,17 +4559,96 @@ impl Driver {
 
     fn spawn_new_session_create(&mut self, workspace_path: String) {
         self.new_session.creating = Some(workspace_path.clone());
+        // The engine picked in the chooser (server ADR-0040).
+        let backend_kind = self.new_session.engine.clone();
         let hub = self.hub_client();
         let tx = self.loop_tx.clone();
         tokio::spawn(async move {
             // No client-side deadline: incubation is slow by design (the
             // resume flow's contract); the creating row owns the wait.
             let result = hub
-                .create_instance(&workspace_path, None)
+                .create_instance(&workspace_path, None, backend_kind.as_deref())
                 .await
                 .map(|created| (workspace_path, created));
             let _ = tx.send(LoopEvent::NewSessionCreated { result });
         });
+    }
+
+    // ---- engines (server ADR-0040) ----
+
+    /// Read the engine catalog; `force` asks the hub to probe every engine
+    /// again. One read at a time — a picker opening over a running read
+    /// simply misses it and asks again on its next open. The read is bounded
+    /// (hub_client's catalog deadline): a cold probe spawns the real agent,
+    /// and a read that hangs must not hold the single slot forever.
+    fn spawn_engines_load(&mut self, force: bool) {
+        // The quota-dock read's gate (below): nothing is asked of a hub the
+        // lifecycle is still booting or has given up on — the first discovery
+        // answer reads the catalog instead.
+        if !matches!(
+            self.phase,
+            Phase::Discovering | Phase::Connected | Phase::Reconnecting
+        ) {
+            return;
+        }
+        if self.engines.loading {
+            return;
+        }
+        self.engines.loading = true;
+        let gen = self.engines.gen;
+        let hub = self.hub_client();
+        let tx = self.loop_tx.clone();
+        tokio::spawn(async move {
+            let result = hub.settings_backends(force).await;
+            let _ = tx.send(LoopEvent::EnginesLoaded { gen, result });
+        });
+    }
+
+    fn on_engines_loaded(
+        &mut self,
+        gen: u64,
+        result: Result<Option<HubBackendsResponse>, HubApiError>,
+    ) {
+        // A read of the previous hub lifecycle clears nothing (the switch
+        // reset the flag and may have started its own).
+        if gen != self.engines.gen {
+            return;
+        }
+        self.engines.loading = false;
+        match result {
+            // The hub predates the route: no engine UI anywhere.
+            Ok(None) => {
+                self.engines.unsupported = true;
+                self.engines.catalog = None;
+            }
+            Ok(Some(catalog)) => {
+                self.engines.catalog = Some(catalog.engines);
+                self.engines.unsupported = false;
+                // A refresh can withdraw the engine the chooser had picked
+                // (its agent was uninstalled): fall back to the default one
+                // instead of creating on a kind that is gone.
+                let picked = self.new_session.engine.clone();
+                if !self.engine_offered(picked.as_deref()) {
+                    self.new_session.engine = None;
+                }
+            }
+            // Offline or timed out: unknown, not unsupported — the last
+            // catalog stands and the next open asks again.
+            Err(_) => {}
+        }
+    }
+
+    /// The engines this release offers and may pick, the default engine first.
+    fn offered_engines(&self) -> Vec<EngineProbe> {
+        offered_engines(self.engines.catalog.as_deref().unwrap_or(&[]))
+    }
+
+    /// Whether `kind` may be picked right now; the default engine always may.
+    fn engine_offered(&self, kind: Option<&str>) -> bool {
+        match kind {
+            None => true,
+            Some(kind) => self.offered_engines().iter().any(|e| e.kind == kind),
+        }
     }
 
     // ---- Session Files (batch F) ----
@@ -8808,6 +9087,7 @@ impl Driver {
             }
             // ---- hub REST ----
             LoopEvent::Discovery(result) => self.on_discovery(result, now),
+            LoopEvent::EnginesLoaded { gen, result } => self.on_engines_loaded(gen, result),
             LoopEvent::HubRespawn(result) => self.on_hub_respawn(result),
             LoopEvent::TerminalControlUp { stream } => {
                 self.terminal_wire = Some(stream);
@@ -8886,9 +9166,16 @@ impl Driver {
                             created.id,
                             created.reused
                         );
+                        // The tab remembers the engine the listing was read
+                        // from (server ADR-0040).
+                        let engine = self
+                            .history
+                            .selected
+                            .as_ref()
+                            .and_then(|sel| sel.engine.clone());
                         // Attach the same id on the (new or reused) instance
                         // — one more independent ACP context.
-                        self.open_tab(created.id, Some(session_id), workspace_path);
+                        self.open_tab_as(created.id, Some(session_id), workspace_path, engine);
                         // Discovery refresh (best-effort) so the new instance
                         // shows in the sidebar.
                         self.spawn_discovery(false);
@@ -9254,10 +9541,13 @@ impl Driver {
                             created.id,
                             created.reused
                         );
+                        // The tab knows the engine it was created for (server
+                        // ADR-0040) before the first handshake.
+                        let engine = self.new_session.engine.clone();
                         self.new_session.open = false;
                         // target None = a FRESH session/new on connect, cwd
                         // = the picked workspace (the tab's identity).
-                        self.open_tab(created.id, None, workspace_path);
+                        self.open_tab_as(created.id, None, workspace_path, engine);
                         self.spawn_discovery(false);
                     }
                     Err(e) => {
@@ -9460,6 +9750,12 @@ impl Driver {
             .and_then(|sid| {
                 self.pending.queue(&sid).map(|q| (sid, q.to_vec()))
             });
+        // The tab's discovery row names the engine for a bridge that
+        // announces none (server ADR-0040).
+        let row_kind = self
+            .tab(tab)
+            .and_then(|t| self.instances.iter().find(|i| i.id == t.instance_id))
+            .and_then(|i| i.backend_kind.clone());
         if let Some(t) = self.tab_mut(tab) {
             match result {
                 Ok(init) => {
@@ -9470,6 +9766,14 @@ impl Driver {
                     t.core.on_initialize(init.agent_version());
                     t.fs_capable = init.fs_capability();
                     t.rewind_capable = init.rewind_capability();
+                    // Remembered per tab: a list row gates its entries on what
+                    // the row's own bridge advertised. A bridge that announces
+                    // no engine keeps the one the tab was opened for.
+                    let mut caps = instance_caps_of(&init, row_kind.as_deref());
+                    if caps.engine.is_none() {
+                        caps.engine = t.caps.engine.clone();
+                    }
+                    t.caps = caps;
                     t.core.conn_open = true;
                     t.reconnect_attempts = 0;
                     // A fresh socket generation gets a fresh load-retry
@@ -10516,14 +10820,28 @@ impl Driver {
                     // projects), and a create aimed at a stale row is the
                     // hub's 502/403.
                     self.spawn_new_session_projects();
+                    // The engine picker never waits for the catalog: the
+                    // default engine is creatable at once and the picker
+                    // appears when the answer lands.
+                    self.spawn_engines_load(false);
                 } else {
                     // In-flight reads belong to the closed sheet; the browse
-                    // sub-view dies with it (the TS dialog unmounts).
+                    // sub-view dies with it (the TS dialog unmounts), and so
+                    // does the engine picked in it — the next sheet opens on
+                    // the default engine.
                     self.new_session.seq += 1;
                     self.new_session.creating = None;
                     self.new_session.browse = None;
+                    self.new_session.engine = None;
                 }
             }
+            UiCommand::NewSessionPickEngine { engine } => {
+                // Mid-create the pick stays what the create asked for.
+                if self.new_session.creating.is_none() && self.engine_offered(engine.as_deref()) {
+                    self.new_session.engine = engine;
+                }
+            }
+            UiCommand::EnginesRefresh => self.spawn_engines_load(true),
             UiCommand::NewSessionBrowse { path } => {
                 if self.new_session.browse.is_none() {
                     self.new_session.browse = Some(FsBrowseView::default());
@@ -10544,6 +10862,7 @@ impl Driver {
                 session_id,
             } => {
                 let mut unarchive_instance = None;
+                let mut engine = None;
                 if let Some(sel) = self.history.selected.as_mut() {
                     if sel.resuming.is_some() {
                         return Flow::Continue;
@@ -10558,8 +10877,9 @@ impl Driver {
                     }
                     sel.resuming = Some(session_id.clone());
                     sel.error = None;
+                    engine = sel.engine.clone();
                 }
-                self.spawn_resume(workspace_path, session_id, unarchive_instance);
+                self.spawn_resume(workspace_path, session_id, unarchive_instance, engine);
             }
             UiCommand::HistoryToggle => {
                 self.history.open = !self.history.open;
@@ -10568,6 +10888,9 @@ impl Driver {
                     // chooser paints at once and EVERY open re-reads it —
                     // the known list moves between visits.
                     self.spawn_history_projects();
+                    // The engine switch rides on the catalog: read it with
+                    // the chooser, never blocking the default listing.
+                    self.spawn_engines_load(false);
                 } else {
                     // A load-more still in flight belongs to the view we are
                     // leaving (the TS back() invalidation), and the open
@@ -10585,7 +10908,36 @@ impl Driver {
                     loading_page: true,
                     ..Default::default()
                 });
-                self.spawn_history_page(workspace_path, None);
+                // A project opens on the default engine's listing.
+                self.spawn_history_page(workspace_path, None, None);
+            }
+            UiCommand::HistorySwitchEngine {
+                workspace_path,
+                engine,
+            } => {
+                // Another engine is reachable only while it may be picked.
+                if !self.engine_offered(engine.as_deref()) {
+                    return Flow::Continue;
+                }
+                let same = self
+                    .history
+                    .selected
+                    .as_ref()
+                    .is_some_and(|s| s.workspace_path == workspace_path && s.engine == engine);
+                if same {
+                    return Flow::Continue;
+                }
+                // Replaces the view even while a page is still waking: the
+                // sequence bump retires the old load, the new one owns the
+                // spinner from here (the TS `switchEngine`).
+                self.history.seq += 1;
+                self.history.selected = Some(HistorySelectedInner {
+                    workspace_path: workspace_path.clone(),
+                    engine: engine.clone(),
+                    loading_page: true,
+                    ..Default::default()
+                });
+                self.spawn_history_page(workspace_path, None, engine);
             }
             UiCommand::HistoryBack => {
                 self.history.seq += 1;
@@ -10598,12 +10950,13 @@ impl Driver {
                 }
                 let cursor = sel.next_cursor.clone();
                 let workspace_path = sel.workspace_path.clone();
+                let engine = sel.engine.clone();
                 if let Some(sel) = self.history.selected.as_mut() {
                     sel.loading_more = true;
                 }
                 // seq NOT bumped: this view owns the sequence until
                 // back/openProject (the TS loadMore contract).
-                self.spawn_history_page(workspace_path, cursor);
+                self.spawn_history_page(workspace_path, cursor, engine);
             }
             UiCommand::RefreshSessions => {
                 self.spawn_discovery(true);
@@ -11689,6 +12042,24 @@ impl Driver {
             }
         }
         for inst in &self.instances {
+            // What a tab on this instance's bridge saw it advertise; an
+            // instance nothing attached to advertised nothing — the default
+            // engine keeps its entries all the same (server ADR-0040).
+            let caps = self
+                .tabs
+                .iter()
+                .find(|t| t.instance_id == inst.id)
+                .map(|t| &t.caps);
+            let kind = inst.backend_kind.as_deref();
+            let ops = session_ops(kind, caps.map(|c| c.ops).unwrap_or(SessionOps::NONE));
+            // The tag names only another engine than the default one.
+            let engine = (!is_default_engine(kind)).then(|| {
+                engine_label(
+                    kind,
+                    self.engines.catalog.as_deref().unwrap_or(&[]),
+                    caps.and_then(|c| c.engine.as_ref()),
+                )
+            });
             for sess in &inst.sessions {
                 rows.push(SessionRow {
                     instance_id: inst.id.clone(),
@@ -11708,6 +12079,8 @@ impl Driver {
                     }),
                     unread: unread.get(sess.session_id.as_str()).copied().unwrap_or(0),
                     pinned: self.pinned.0.contains(&sess.session_id),
+                    engine: engine.clone(),
+                    ops,
                 });
             }
         }
@@ -12705,6 +13078,10 @@ impl Driver {
             view.approval_queue = queue;
             view
         });
+        let engines = EnginesView {
+            offered: self.offered_engines(),
+            loading: self.engines.loading,
+        };
         let history = HistoryPanelView {
             open: self.history.open,
             projects: self.history.projects.as_ref().map(|list| {
@@ -12738,6 +13115,10 @@ impl Driver {
                 resuming: sel.resuming.clone(),
                 deleting: sel.deleting.clone(),
                 archiving: sel.archiving.clone(),
+                engine: sel.engine.clone(),
+                // The listing holds no connection: another engine than the
+                // default one offers nothing beyond what every row keeps.
+                ops: session_ops(sel.engine.as_deref(), SessionOps::NONE),
             }),
         };
         let new_session = self.new_session.open.then(|| NewSessionView {
@@ -12753,6 +13134,9 @@ impl Driver {
             error: self.new_session.projects_error.clone(),
             browse: self.new_session.browse.clone(),
             creating: self.new_session.creating.clone(),
+            engine: self.new_session.engine.clone(),
+            offered: engines.offered.clone(),
+            engines_loading: engines.loading,
         });
         let _ = self.ev_tx.send(RuntimeEvent::Snapshot(WorkbenchSnapshot {
             phase: self.phase.clone(),
@@ -12768,6 +13152,7 @@ impl Driver {
             active_tab: self.active_tab,
             active,
             history,
+            engines,
             running_session_count,
             own_running_session_count,
             background_count,
@@ -13413,6 +13798,9 @@ async fn driver(cmd_rx: UnboundedReceiver<UiCommand>, ev_tx: UnboundedSender<Run
         // re-reads it (a stale read in flight has nowhere to land — the
         // handler only ever sets, and the next spawn re-reads anyway).
         d.hub_version = None;
+        // The engine catalog names the OLD hub too (server ADR-0040); the
+        // generation bump drops a read still in flight for it.
+        d.engines.reset_data();
         // Session Files belong to a (hub, instance, session) triple — a new
         // lifecycle means a new machine's paths; nothing survives.
         d.files.reset();
@@ -13747,6 +14135,7 @@ mod tests {
             started_at: Some(1),
             workspace: workspace.map(str::to_string),
             origin: InstanceOrigin::Editor,
+            backend_kind: None,
             sessions,
             extra: Default::default(),
         }
@@ -14615,6 +15004,570 @@ mod tests {
             300,
         );
         assert!(d.closed_sessions.keys().all(|(_, sid)| sid != "s1"));
+    }
+
+    // ---- engines (server ADR-0040) ----
+
+    /// A catalog as `/api/settings/backends` answers it: the named engines
+    /// with their probe verdicts.
+    fn engine_catalog(
+        kinds: &[(&str, protocol::hub::EngineProbeStatus)],
+    ) -> protocol::hub::HubBackendsResponse {
+        protocol::hub::HubBackendsResponse {
+            ok: true,
+            engines: kinds
+                .iter()
+                .map(|(kind, status)| protocol::hub::EngineProbe {
+                    kind: kind.to_string(),
+                    label: if *kind == "zcode" {
+                        "ZCode"
+                    } else {
+                        "Antigravity"
+                    }
+                    .to_string(),
+                    builtin: *kind == "zcode",
+                    probe: protocol::hub::EngineProbeVerdict {
+                        status: *status,
+                        version: None,
+                        message: None,
+                        checked_at: Some(1),
+                    },
+                })
+                .collect(),
+            rejected: Vec::new(),
+        }
+    }
+
+    /// The answer to the driver's CURRENT engine read.
+    fn engines_loaded(
+        d: &mut super::Driver,
+        result: Result<Option<protocol::hub::HubBackendsResponse>, HubApiError>,
+    ) {
+        let gen = d.engines.gen;
+        engines_loaded_as(d, gen, result);
+    }
+
+    /// The same for a read started under another lifecycle generation.
+    fn engines_loaded_as(
+        d: &mut super::Driver,
+        gen: u64,
+        result: Result<Option<protocol::hub::HubBackendsResponse>, HubApiError>,
+    ) {
+        d.handle_loop_event(LoopEvent::EnginesLoaded { gen, result }, 0);
+    }
+
+    fn offered_kinds(d: &super::Driver) -> Vec<String> {
+        d.offered_engines().into_iter().map(|e| e.kind).collect()
+    }
+
+    fn offline() -> HubApiError {
+        HubApiError {
+            message: "refused".to_string(),
+            status: None,
+            network: true,
+            instance_dead: false,
+        }
+    }
+
+    /// The picker offers an engine only once the hub's catalog named it AND
+    /// its probe lets it be picked. A failed read is not a verdict, and a hub
+    /// predating the route (404) offers the default engine alone.
+    #[test]
+    fn an_engine_is_offered_only_after_the_hub_said_so() {
+        use protocol::hub::EngineProbeStatus::{Error, Ready, Warning};
+        let mut d = driver();
+        assert!(d.offered_engines().is_empty(), "nothing read yet");
+        assert!(!d.engine_offered(Some("antigravity")));
+
+        engines_loaded(
+            &mut d,
+            Ok(Some(engine_catalog(&[
+                ("antigravity", Error),
+                ("zcode", Ready),
+            ]))),
+        );
+        assert!(
+            !d.engine_offered(Some("antigravity")),
+            "a failed probe keeps it off"
+        );
+
+        // A warning is still pickable, and the default engine leads whatever
+        // the catalog's order.
+        engines_loaded(
+            &mut d,
+            Ok(Some(engine_catalog(&[
+                ("antigravity", Warning),
+                ("zcode", Ready),
+            ]))),
+        );
+        assert_eq!(offered_kinds(&d), ["zcode", "antigravity"]);
+
+        // Offline or timed out: unknown, not unsupported — the catalog stands.
+        engines_loaded(&mut d, Err(offline()));
+        assert!(!d.engines.unsupported);
+        assert_eq!(offered_kinds(&d), ["zcode", "antigravity"]);
+
+        // A hub predating the route: no engine UI anywhere.
+        engines_loaded(&mut d, Ok(None));
+        assert!(d.engines.unsupported);
+        assert!(d.offered_engines().is_empty());
+        assert!(!d.engine_offered(Some("antigravity")));
+    }
+
+    /// A read of the PREVIOUS hub lifecycle clears nothing: the switch reset
+    /// the state and may have started its own read, which the old answer must
+    /// neither end nor fill.
+    #[test]
+    fn a_stale_engine_read_clears_nothing() {
+        use protocol::hub::EngineProbeStatus::Ready;
+        let mut d = driver();
+        let stale = d.engines.gen;
+        d.engines.reset_data();
+        d.engines.loading = true;
+
+        engines_loaded_as(&mut d, stale, Ok(None));
+        assert!(!d.engines.unsupported);
+        assert!(
+            d.engines.loading,
+            "the old hub's 404 does not end the new hub's read"
+        );
+        engines_loaded_as(
+            &mut d,
+            stale,
+            Ok(Some(engine_catalog(&[
+                ("antigravity", Ready),
+                ("zcode", Ready),
+            ]))),
+        );
+        assert!(
+            d.offered_engines().is_empty(),
+            "the old hub's catalog does not land"
+        );
+
+        // The current lifecycle's answer does both.
+        engines_loaded(
+            &mut d,
+            Ok(Some(engine_catalog(&[
+                ("antigravity", Ready),
+                ("zcode", Ready),
+            ]))),
+        );
+        assert!(!d.engines.loading);
+        assert_eq!(offered_kinds(&d), ["zcode", "antigravity"]);
+    }
+
+    /// A refresh can withdraw the engine the chooser had picked (its agent
+    /// was uninstalled): the pick falls back to the default engine instead of
+    /// creating on a kind that is gone.
+    #[test]
+    fn a_withdrawn_engine_drops_the_new_session_choosers_pick() {
+        use protocol::hub::EngineProbeStatus::{Error, Ready};
+        let mut d = driver();
+        let pick = |d: &mut super::Driver, kind: Option<&str>| {
+            d.handle_cmd(
+                super::UiCommand::NewSessionPickEngine {
+                    engine: kind.map(str::to_string),
+                },
+                0,
+            )
+        };
+        engines_loaded(
+            &mut d,
+            Ok(Some(engine_catalog(&[
+                ("antigravity", Ready),
+                ("zcode", Ready),
+            ]))),
+        );
+        pick(&mut d, Some("antigravity"));
+        assert_eq!(d.new_session.engine.as_deref(), Some("antigravity"));
+
+        // A failed read is not a withdrawal.
+        engines_loaded(&mut d, Err(offline()));
+        assert_eq!(d.new_session.engine.as_deref(), Some("antigravity"));
+
+        engines_loaded(
+            &mut d,
+            Ok(Some(engine_catalog(&[
+                ("antigravity", Error),
+                ("zcode", Ready),
+            ]))),
+        );
+        assert_eq!(
+            d.new_session.engine, None,
+            "a withdrawn engine is not created on"
+        );
+    }
+
+    /// The chooser picks only an engine that may be picked right now, the
+    /// pick stays what a create asked for while that create is in flight, and
+    /// the default engine is the reset.
+    #[test]
+    fn the_new_session_chooser_picks_only_an_offered_engine() {
+        use protocol::hub::EngineProbeStatus::Ready;
+        let mut d = driver();
+        let pick = |d: &mut super::Driver, kind: Option<&str>| {
+            d.handle_cmd(
+                super::UiCommand::NewSessionPickEngine {
+                    engine: kind.map(str::to_string),
+                },
+                0,
+            )
+        };
+        pick(&mut d, Some("antigravity"));
+        assert_eq!(d.new_session.engine, None, "nothing offered the engine yet");
+
+        engines_loaded(
+            &mut d,
+            Ok(Some(engine_catalog(&[
+                ("antigravity", Ready),
+                ("zcode", Ready),
+            ]))),
+        );
+        pick(&mut d, Some("antigravity"));
+        assert_eq!(d.new_session.engine.as_deref(), Some("antigravity"));
+
+        // Mid-create the pick stays what the create asked for.
+        d.new_session.creating = Some("/w".to_string());
+        pick(&mut d, None);
+        assert_eq!(d.new_session.engine.as_deref(), Some("antigravity"));
+        d.new_session.creating = None;
+
+        // An engine the catalog never named is refused.
+        pick(&mut d, Some("custom:mine"));
+        assert_eq!(d.new_session.engine.as_deref(), Some("antigravity"));
+        pick(&mut d, None);
+        assert_eq!(d.new_session.engine, None, "the default engine is a reset");
+    }
+
+    /// A sidebar row's entries follow its engine (server ADR-0040): the
+    /// default engine keeps rename and delete — its bridge serves both over
+    /// HTTP and declares neither — and any other engine gets an entry only
+    /// after ITS bridge advertised the capability. Another engine than the
+    /// default one is tagged on the row.
+    #[tokio::test]
+    async fn a_sidebar_rows_entries_follow_its_engine() {
+        use protocol::engines::SessionOps;
+        use protocol::hub::EngineProbeStatus::Ready;
+        let mut d = driver();
+        let mut zcode = instance("i-z", Some("/w"), vec![session("s1", None)]);
+        zcode.backend_kind = Some("zcode".to_string());
+        let mut relay = instance("i-ag", Some("/w"), vec![session("s2", None)]);
+        relay.backend_kind = Some("antigravity".to_string());
+        d.instances = vec![zcode, relay];
+        let row = |d: &super::Driver, sid: &str| {
+            let none = std::collections::HashSet::<String>::new();
+            let rows = d.session_rows(&none, &none);
+            rows.into_iter().find(|r| r.session_id == sid)
+        };
+
+        let s1 = row(&d, "s1").expect("the default engine's row");
+        assert_eq!((s1.engine.clone(), s1.ops), (None, SessionOps::ALL));
+        let s2 = row(&d, "s2").expect("the relay's row");
+        assert_eq!(
+            s2.engine.as_deref(),
+            Some("antigravity"),
+            "no label known yet: the kind itself"
+        );
+        assert_eq!(s2.ops, SessionOps::NONE, "nothing advertised: no entry");
+
+        // The catalog's label names the engine on the row.
+        engines_loaded(
+            &mut d,
+            Ok(Some(engine_catalog(&[
+                ("antigravity", Ready),
+                ("zcode", Ready),
+            ]))),
+        );
+        assert_eq!(
+            row(&d, "s2").unwrap().engine.as_deref(),
+            Some("Antigravity")
+        );
+
+        // A tab that saw its bridge advertise a capability opens that entry.
+        let tab = d.open_tab_as(
+            "i-ag".to_string(),
+            Some("s2".to_string()),
+            "/w".to_string(),
+            Some("antigravity".to_string()),
+        );
+        d.tabs.iter_mut().find(|t| t.id == tab).unwrap().caps.ops = SessionOps {
+            fork: false,
+            title: true,
+            delete: false,
+        };
+        assert_eq!(
+            row(&d, "s2").unwrap().ops,
+            SessionOps {
+                fork: false,
+                title: true,
+                delete: false
+            }
+        );
+
+        // The default engine keeps every entry whatever a bridge advertised.
+        let ztab = d.open_tab("i-z".to_string(), Some("s1".to_string()), "/w".to_string());
+        d.tabs.iter_mut().find(|t| t.id == ztab).unwrap().caps.ops = SessionOps::NONE;
+        assert_eq!(row(&d, "s1").unwrap().ops, SessionOps::ALL);
+    }
+
+    /// The history switch reaches another engine only while it may be picked,
+    /// and the switch is a FRESH page: never the other engine's rows, cursor
+    /// or delete target, and the sequence bump retires the listing's late
+    /// pages.
+    #[tokio::test]
+    async fn history_switches_engine_only_while_offered_and_starts_a_fresh_page() {
+        use protocol::hub::{EngineProbeStatus::Ready, HubHistoryCursor, HubHistorySession};
+        let mut d = driver();
+        d.history.seq = 5;
+        d.history.selected = Some(super::HistorySelectedInner {
+            workspace_path: "/w".to_string(),
+            instance_id: "i-z".to_string(),
+            rows: vec![HubHistorySession {
+                session_id: "s1".to_string(),
+                title: None,
+                cwd: None,
+                updated_at: None,
+                live: None,
+                running: None,
+                archived: None,
+                workflow_activity: None,
+                extra: Default::default(),
+            }],
+            next_cursor: Some(HubHistoryCursor {
+                before: 9,
+                before_id: "s1".to_string(),
+            }),
+            loading_more: true,
+            ..Default::default()
+        });
+        let switch = |d: &mut super::Driver| {
+            d.handle_cmd(
+                super::UiCommand::HistorySwitchEngine {
+                    workspace_path: "/w".to_string(),
+                    engine: Some("antigravity".to_string()),
+                },
+                0,
+            )
+        };
+
+        // Not offered: the listing stands as it is.
+        switch(&mut d);
+        assert_eq!(
+            d.history.seq, 5,
+            "an engine that may not be picked switches nothing"
+        );
+        assert_eq!(d.history.selected.as_ref().map(|s| s.rows.len()), Some(1));
+
+        engines_loaded(
+            &mut d,
+            Ok(Some(engine_catalog(&[
+                ("antigravity", Ready),
+                ("zcode", Ready),
+            ]))),
+        );
+        switch(&mut d);
+        let sel = d.history.selected.as_ref().expect("a listing");
+        assert_eq!(d.history.seq, 6);
+        assert_eq!(sel.engine.as_deref(), Some("antigravity"));
+        assert!(sel.loading_page, "the new listing owns the spinner");
+        assert!(
+            sel.rows.is_empty() && sel.next_cursor.is_none() && sel.instance_id.is_empty(),
+            "a fresh page, not the other engine's"
+        );
+
+        // The engine already listed changes nothing.
+        switch(&mut d);
+        assert_eq!(d.history.seq, 6);
+    }
+
+    /// A resumed or newly created session knows its engine BEFORE the first
+    /// handshake (server ADR-0040): a re-incubation in that window must still
+    /// ask the hub for the same engine — the store id belongs to it.
+    #[tokio::test]
+    async fn a_resumed_or_created_session_remembers_its_engine_before_the_handshake() {
+        use protocol::engines::SessionOps;
+        use protocol::hub::HubCreateInstanceResult;
+        let created = |id: &str| HubCreateInstanceResult {
+            id: id.to_string(),
+            reused: false,
+        };
+        let mut d = driver();
+        let last_tab = |d: &super::Driver| d.tabs.last().map(|t| t.id).unwrap();
+        let announced = |d: &super::Driver, tab: u64| {
+            d.tab(tab)
+                .and_then(|t| t.caps.engine.as_ref())
+                .map(|e| (e.kind.clone(), e.label.clone()))
+        };
+
+        // Resumed from the other engine's listing.
+        d.history.selected = Some(super::HistorySelectedInner {
+            workspace_path: "/w".to_string(),
+            engine: Some("antigravity".to_string()),
+            ..Default::default()
+        });
+        d.handle_loop_event(
+            LoopEvent::ResumeReady {
+                workspace_path: "/w".to_string(),
+                session_id: "s1".to_string(),
+                result: Ok(created("i-ag")),
+            },
+            0,
+        );
+        let resumed = last_tab(&d);
+        assert_eq!(
+            announced(&d, resumed),
+            Some(("antigravity".to_string(), String::new())),
+            "the kind the listing was read under; no label until the handshake"
+        );
+        assert_eq!(d.tab(resumed).unwrap().caps.ops, SessionOps::NONE);
+
+        // Created with the engine picked in the chooser.
+        d.new_session.engine = Some("antigravity".to_string());
+        d.handle_loop_event(
+            LoopEvent::NewSessionCreated {
+                result: Ok(("/w".to_string(), created("i-ag2"))),
+            },
+            0,
+        );
+        let fresh = announced(&d, last_tab(&d)).map(|(kind, _)| kind);
+        assert_eq!(fresh, Some("antigravity".to_string()));
+
+        // The default engine names none.
+        d.history.selected = Some(super::HistorySelectedInner {
+            workspace_path: "/w".to_string(),
+            ..Default::default()
+        });
+        d.handle_loop_event(
+            LoopEvent::ResumeReady {
+                workspace_path: "/w".to_string(),
+                session_id: "s9".to_string(),
+                result: Ok(created("i-z")),
+            },
+            0,
+        );
+        assert_eq!(announced(&d, last_tab(&d)), None);
+    }
+
+    /// …and so does a tab opened by any other gesture (a sidebar row): the
+    /// tab takes its engine from the hub's instance row at open, so a
+    /// re-incubation before the first handshake still asks for it.
+    #[tokio::test]
+    async fn a_tab_takes_its_engine_from_the_instance_row_at_open() {
+        let mut d = driver();
+        let mut relay = instance("i-ag", Some("/w"), vec![session("s2", None)]);
+        relay.backend_kind = Some("antigravity".to_string());
+        d.instances = vec![
+            relay,
+            instance("i-z", Some("/w"), vec![session("s1", None)]),
+        ];
+        let kind_of = |d: &super::Driver, tab: u64| {
+            d.tab(tab)
+                .and_then(|t| t.caps.engine.as_ref())
+                .map(|e| e.kind.clone())
+        };
+        let relay_tab = d.open_tab("i-ag".to_string(), Some("s2".to_string()), "/w".to_string());
+        assert_eq!(kind_of(&d, relay_tab), Some("antigravity".to_string()));
+        // A row that names no engine is the default one: nothing to remember.
+        let z_tab = d.open_tab("i-z".to_string(), Some("s1".to_string()), "/w".to_string());
+        assert_eq!(kind_of(&d, z_tab), None);
+    }
+
+    /// A bridge's `initialize` answer names its engine and the entries its
+    /// sessions get; a bridge that announces no engine keeps the one its tab
+    /// was opened for.
+    #[tokio::test]
+    async fn a_bridges_handshake_names_its_engine_and_its_entries() {
+        use protocol::acp_client::AcpInitializeResult;
+        use protocol::engines::{AnnouncedEngine, InstanceCaps, SessionOps};
+        use serde_json::json;
+        let mut d = driver();
+        let mut relay = instance("i-ag", Some("/w"), vec![session("s2", None)]);
+        relay.backend_kind = Some("antigravity".to_string());
+        d.instances = vec![
+            instance("i-z", Some("/w"), vec![session("s1", None)]),
+            relay,
+        ];
+        let handshake = |d: &mut super::Driver, tab: u64, raw: serde_json::Value| {
+            d.handle_loop_event(
+                LoopEvent::ConnectResult {
+                    tab,
+                    result: Ok(AcpInitializeResult { raw }),
+                },
+                0,
+            )
+        };
+
+        // The default engine's bridge: fork over ACP, rename and delete over
+        // HTTP — every entry all the same.
+        let z = d.open_tab("i-z".to_string(), Some("s1".to_string()), "/w".to_string());
+        handshake(
+            &mut d,
+            z,
+            json!({ "protocolVersion": 2, "capabilities": { "session": { "fork": {} } } }),
+        );
+        assert_eq!(
+            d.tab(z).unwrap().caps,
+            InstanceCaps {
+                ops: SessionOps {
+                    fork: true,
+                    title: false,
+                    delete: false
+                },
+                engine: None,
+            }
+        );
+        let none = std::collections::HashSet::<String>::new();
+        assert_eq!(d.session_rows(&none, &none)[0].ops, SessionOps::ALL);
+
+        // A relay announces its engine, and only what it provides.
+        let a = d.open_tab("i-ag".to_string(), Some("s2".to_string()), "/w".to_string());
+        handshake(
+            &mut d,
+            a,
+            json!({
+                "protocolVersion": 2,
+                "capabilities": { "session": { "fork": false, "title": {} } },
+                "info": { "_meta": { "engine": { "kind": "antigravity", "label": "Antigravity" } } }
+            }),
+        );
+        assert_eq!(
+            d.tab(a).unwrap().caps,
+            InstanceCaps {
+                ops: SessionOps {
+                    fork: false,
+                    title: true,
+                    delete: false
+                },
+                engine: Some(AnnouncedEngine {
+                    kind: "antigravity".to_string(),
+                    label: "Antigravity".to_string(),
+                }),
+            }
+        );
+
+        // A bridge that announces no engine keeps the one its tab was opened
+        // for.
+        let early = d.open_tab_as(
+            "i-early".to_string(),
+            Some("s3".to_string()),
+            "/w".to_string(),
+            Some("antigravity".to_string()),
+        );
+        handshake(
+            &mut d,
+            early,
+            json!({ "protocolVersion": 2, "capabilities": { "session": {} } }),
+        );
+        assert_eq!(
+            d.tab(early).unwrap().caps,
+            InstanceCaps {
+                ops: SessionOps::NONE,
+                engine: Some(AnnouncedEngine {
+                    kind: "antigravity".to_string(),
+                    label: String::new(),
+                }),
+            }
+        );
     }
 
     /// The new-session chooser's cache contract: the cached list paints but
@@ -17305,6 +18258,7 @@ mod remote_terminal_driver_tests {
             started_at: Some(1),
             workspace: Some(workspace.to_string()),
             origin: InstanceOrigin::Serve,
+            backend_kind: None,
             sessions,
             extra: Default::default(),
         }

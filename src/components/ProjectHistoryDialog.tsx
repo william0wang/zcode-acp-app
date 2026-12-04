@@ -10,7 +10,9 @@ import type {
   HubProject,
 } from "../lib/types";
 import { fmtRelative } from "../lib/time";
+import { DEFAULT_ENGINE, offeredEngines } from "../lib/engines";
 import { useAppStore } from "../store/appStore";
+import { Badge } from "../ui/Badge";
 import { SessionList, useLongPress, type SessionRowItem } from "./SessionList";
 import { projectName } from "./ProjectCreateDialog";
 
@@ -35,13 +37,26 @@ interface CachedFirstPage {
 const FIRST_PAGE_CACHE_LIMIT = 16;
 const firstPageCache = new Map<string, CachedFirstPage>();
 
-function cacheFirstPage(workspacePath: string, page: CachedFirstPage): void {
-  firstPageCache.delete(workspacePath);
-  firstPageCache.set(workspacePath, page);
+// Pages are per engine (server ADR-0040): one project's ZCode history and
+// its Antigravity history are different listings, served by different bridges.
+function pageKey(workspacePath: string, engine: string): string {
+  return `${engine}\n${workspacePath}`;
+}
+
+function cacheFirstPage(key: string, page: CachedFirstPage): void {
+  firstPageCache.delete(key);
+  firstPageCache.set(key, page);
   while (firstPageCache.size > FIRST_PAGE_CACHE_LIMIT) {
     const oldest = firstPageCache.keys().next().value;
     if (oldest === undefined) break;
     firstPageCache.delete(oldest);
+  }
+}
+
+/** A deleted project has no history left to remember — under any engine. */
+function forgetProject(workspacePath: string): void {
+  for (const key of firstPageCache.keys()) {
+    if (key.endsWith(`\n${workspacePath}`)) firstPageCache.delete(key);
   }
 }
 
@@ -52,6 +67,12 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
   const deleteSession = useAppStore((s) => s.deleteSession);
   const archiveSession = useAppStore((s) => s.archiveSession);
   const deleteProject = useAppStore((s) => s.deleteProject);
+  // The engine switch (server ADR-0040): another engine's history is
+  // reachable only while that engine may be picked. The default engine's
+  // view is the listing this dialog always showed.
+  const engines = useAppStore((s) => s.engines);
+  const loadEngines = useAppStore((s) => s.loadEngines);
+  const offered = useMemo(() => offeredEngines(engines), [engines]);
 
   // Project chooser state.
   const [projects, setProjects] = useState<HubProject[] | null>(null);
@@ -71,6 +92,8 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
   // The archive filter (V2 archive, ADR-0039 B9): archived conversations stay
   // in the store and in this listing, out of the default view.
   const [archivedOnly, setArchivedOnly] = useState(false);
+  // The engine whose history the open project is listing.
+  const [engine, setEngine] = useState<string>(DEFAULT_ENGINE);
 
   // Project-level delete (server ADR-0031): the chooser row's long-press
   // target + its in-flight guard.
@@ -93,6 +116,12 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
       mounted.current = false;
     };
   }, []);
+
+  // The switch appears when the catalog lands; the default engine's listing
+  // never waits for it.
+  useEffect(() => {
+    void loadEngines();
+  }, [loadEngines]);
 
   useEffect(() => {
     if (!profile) return;
@@ -127,15 +156,28 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
     return `history: ${e instanceof Error ? e.message : String(e)}`;
   };
 
-  const openProject = async (workspacePath: string) => {
-    if (!profile || loadingPage) return;
+  // `replace` is the engine switch: it takes the view over even while a page
+  // is still waking — the sequence bump retires that load, and this one owns
+  // the spinner from here.
+  const openProject = async (
+    workspacePath: string,
+    engine: string = DEFAULT_ENGINE,
+    replace = false,
+  ) => {
+    if (!profile || (loadingPage && !replace)) return;
     const mySeq = ++listSeq.current;
+    // Any load-more still in flight belongs to the view being replaced: it
+    // can no longer clear its own flag.
+    setLoadingMore(false);
     setSelected(workspacePath);
     setListError(null);
     // A remembered first page paints at once — the fresh fetch only runs on
     // a first open (its ~12s incubation is exactly what the cache skips).
-    const hit = firstPageCache.get(workspacePath);
+    const key = pageKey(workspacePath, engine);
+    const hit = firstPageCache.get(key);
     if (hit) {
+      // Same for a first page this view just retired.
+      setLoadingPage(false);
       setRows(hit.rows);
       setInstanceId(hit.instanceId);
       setCursor(hit.cursor);
@@ -148,12 +190,16 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
     try {
       // A cold project blocks ~12s while the hub incubates its serve bridge
       // — no client-side timeout, the spinner owns the wait.
-      const page = await client.projectSessions(workspacePath);
+      const page = await client.projectSessions(
+        workspacePath,
+        undefined,
+        engine,
+      );
       if (listSeq.current !== mySeq) return;
       setRows(page.sessions);
       setInstanceId(page.instance.id);
       setCursor(page.nextCursor);
-      cacheFirstPage(workspacePath, {
+      cacheFirstPage(key, {
         rows: page.sessions,
         instanceId: page.instance.id,
         cursor: page.nextCursor,
@@ -176,7 +222,7 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
     try {
       // The cursor rides verbatim — recomputing it from the last row's
       // updatedAt (an ISO string) would drop rows tied across the boundary.
-      const page = await client.projectSessions(selected, cursor);
+      const page = await client.projectSessions(selected, cursor, engine);
       if (listSeq.current !== mySeq) return;
       setRows((prev) => [...(prev ?? []), ...page.sessions]);
       setCursor(page.nextCursor);
@@ -208,7 +254,7 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
     // The action reports success itself: this sheet can open from the entry
     // screen (route swap unmounts it) OR from the in-session drawer, where
     // nothing unmounts and a route-swap heuristic would misread the result.
-    const ok = await resumeProjectSession(selected, sessionId);
+    const ok = await resumeProjectSession(selected, sessionId, engine);
     if (ok) {
       onClose();
       return;
@@ -234,6 +280,19 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
     setCursor(null);
     setListError(null);
     setArchivedOnly(false);
+    setEngine(DEFAULT_ENGINE);
+    // A first page still waking was retired above and never clears this: the
+    // chooser's rows stay clickable.
+    setLoadingPage(false);
+  };
+
+  // Switching replaces the view even while a page is still waking: the
+  // sequence bump retires the old load, the new one owns the spinner.
+  const switchEngine = (next: string) => {
+    if (!selected || next === engine) return;
+    setArchivedOnly(false);
+    setEngine(next);
+    void openProject(selected, next, true);
   };
 
   // ADR-0031 delete: tombstones the row from every listing. This dialog
@@ -252,9 +311,10 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
       // Keep the remembered first page in lockstep so a re-open does not
       // resurrect the tombstoned row.
       if (selected) {
-        const cached = firstPageCache.get(selected);
+        const key = pageKey(selected, engine);
+        const cached = firstPageCache.get(key);
         if (cached)
-          cacheFirstPage(selected, {
+          cacheFirstPage(key, {
             ...cached,
             rows: cached.rows.filter((r) => r.sessionId !== sessionId),
           });
@@ -281,7 +341,7 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
     setProjDeleting(false);
     if (ok) {
       setProjAction(null);
-      firstPageCache.delete(workspacePath);
+      forgetProject(workspacePath);
       const next = projects
         ? projects.filter((p) => p.workspacePath !== workspacePath)
         : null;
@@ -321,6 +381,8 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
         .map((s) => ({
           sessionId: s.sessionId,
           instanceId,
+          // The listing is one engine's (server ADR-0040): its rows carry it.
+          backendKind: engine,
           title: s.title,
           // The listing's updatedAt is an ISO string; rows render epoch ms.
           updatedAt: s.updatedAt
@@ -331,7 +393,7 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
           workflowActive: s.workflowActivity?.active,
           archived: s.archived === true,
         })),
-    [rows, instanceId, archivedOnly],
+    [rows, instanceId, archivedOnly, engine],
   );
 
   // Archive from a row the sheet owns: the flag is the bridge's (any bridge
@@ -348,6 +410,37 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
   const visible = (projects ?? []).filter((p) =>
     p.workspacePath.toLowerCase().includes(filter.trim().toLowerCase()),
   );
+  // The engine switch rides above the list in every state of an open project:
+  // a page still waking (or one that failed) is exactly when the other engine
+  // is the way out.
+  const engineSwitch =
+    offered.length > 1 ? (
+      <div className="shrink-0 px-4 pb-2">
+        <div className="flex items-center gap-1.5">
+          <span className="shrink-0 text-2xs text-faint">
+            {t("engines.label")}
+          </span>
+          <div className="flex min-w-0 flex-1 flex-wrap gap-1.5">
+            {offered.map((e) => (
+              <button
+                key={e.kind}
+                onClick={() => switchEngine(e.kind)}
+                disabled={resuming !== null || deleting !== null}
+                aria-pressed={engine === e.kind}
+                className={`flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium ring-1 ring-inset disabled:opacity-50 ${
+                  engine === e.kind
+                    ? "bg-ink text-canvas ring-ink"
+                    : "bg-raised text-dim ring-hairline hover:bg-hover active:bg-active"
+                }`}
+              >
+                {e.label}
+                {e.probe.status === "warning" && <Badge tone="warning" dot />}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+    ) : null;
 
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-3 pb-[max(var(--safe-bottom),1rem)]">
@@ -384,28 +477,32 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
 
         {selected ? (
           rows === null ? (
-            <div className="min-h-0 flex-1 px-4 py-8">
-              {listError ? (
-                <div className="flex flex-col items-center gap-3">
-                  <p className="rounded-lg bg-warning-wash px-3 py-2 text-xs text-warning ring-1 ring-warning/30">
-                    {listError}
-                  </p>
-                  <button
-                    onClick={() => void openProject(selected)}
-                    className="rounded-xl bg-raised px-4 py-2 text-xs font-medium text-ink ring-1 ring-inset ring-hairline hover:bg-hover active:bg-active"
-                  >
-                    {t("historyDialog.retry")}
-                  </button>
-                </div>
-              ) : (
-                <div className="flex flex-col items-center gap-2 text-xs text-faint">
-                  <Loader2 className="size-4 animate-spin" />
-                  {t("historyDialog.waking")}
-                </div>
-              )}
-            </div>
+            <>
+              {engineSwitch}
+              <div className="min-h-0 flex-1 px-4 py-8">
+                {listError ? (
+                  <div className="flex flex-col items-center gap-3">
+                    <p className="rounded-lg bg-warning-wash px-3 py-2 text-xs text-warning ring-1 ring-warning/30">
+                      {listError}
+                    </p>
+                    <button
+                      onClick={() => void openProject(selected, engine)}
+                      className="rounded-xl bg-raised px-4 py-2 text-xs font-medium text-ink ring-1 ring-inset ring-hairline hover:bg-hover active:bg-active"
+                    >
+                      {t("historyDialog.retry")}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex flex-col items-center gap-2 text-xs text-faint">
+                    <Loader2 className="size-4 animate-spin" />
+                    {t("historyDialog.waking")}
+                  </div>
+                )}
+              </div>
+            </>
           ) : (
             <>
+              {engineSwitch}
               {listError && (
                 <p className="mx-4 mb-1 shrink-0 rounded-lg bg-warning-wash px-3 py-2 text-xs text-warning ring-1 ring-warning/30">
                   {listError}

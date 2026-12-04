@@ -5,6 +5,7 @@ import {
   BridgeTooOldError,
 } from "../lib/acp";
 import { HubApiError, HubClient } from "../lib/hub";
+import { instanceCapsOf } from "../lib/engines";
 import { describeHubError, notConnectedMessage } from "../lib/errors";
 import { closeTerminal as dropTerminalLink } from "../lib/terminalSession";
 import { rememberLaunch } from "../lib/workflow-launches";
@@ -29,9 +30,15 @@ import {
   type ConfigSlice,
 } from "./configSlice";
 import {
+  createEnginesSlice,
+  enginesSliceState,
+  type EnginesSlice,
+} from "./enginesSlice";
+import {
   applyBackgroundUpdate,
   BACKGROUND_KINDS,
   EMPTY_BACKGROUND,
+  isTaskLive,
   taskItemId,
 } from "./background";
 import {
@@ -87,6 +94,7 @@ import {
   type HubInstance,
   type HubSessionInfo,
   type HubUpgradeResult,
+  type InstanceCaps,
   type OcWindowEntry,
   type OllamaUsageStats,
   type PromptDraft,
@@ -486,7 +494,7 @@ export interface SessionActivity {
   finishedAt?: number;
 }
 
-export interface AppState extends ConfigSlice {
+export interface AppState extends ConfigSlice, EnginesSlice {
   profile: ConnectionProfile | null;
   // Multi-server book: every saved Hub URL + token pair and the active one.
   // `profile` mirrors the active entry (null when nothing is active).
@@ -494,6 +502,11 @@ export interface AppState extends ConfigSlice {
   activeServerId: string | null;
   fontSize: FontSize;
   instances: HubInstance[];
+  // What each instance's bridge advertised at `initialize` (server ADR-0040):
+  // the capabilities a list row gates its entries on, and the engine the
+  // bridge announced. A row's instance is seldom the one this app is
+  // attached to, so the answers are remembered per instance.
+  instanceCaps: Record<string, InstanceCaps>;
   instancesError: string | null;
   // True once the first discovery poll ANSWERED (success or failure). Before
   // it the list shows skeletons, not the "no sessions" empty state — at
@@ -749,16 +762,22 @@ export interface AppState extends ConfigSlice {
   // serve bridge for a known project and open a FRESH session in it.
   // Resolves true only when the session is actually the active one — callers
   // cannot infer it from a route swap (the sheet may open from inside a
-  // session too, where nothing unmounts).
-  createProjectSession: (workspacePath: string) => Promise<boolean>;
+  // session too, where nothing unmounts). `engine` names the engine the
+  // bridge runs (server ADR-0040); absent is the ZCode engine.
+  createProjectSession: (
+    workspacePath: string,
+    engine?: string,
+  ) => Promise<boolean>;
   // Resume a CLOSED session from the project history listing (bridge 0.19.0,
   // ADR-0015): create/reuse the workspace's serve bridge (usually reused:true
   // with the listing's instance), then attach and session/load the store id —
   // the normal connect path replays the history. Resolves true only on a
-  // successful attach (see createProjectSession).
+  // successful attach (see createProjectSession). `engine` is the engine the
+  // listing was read from.
   resumeProjectSession: (
     workspacePath: string,
     sessionId: string,
+    engine?: string,
   ) => Promise<boolean>;
   openSession: (instanceId: string, sessionId: string) => Promise<void>;
   // Foreground wake hook: proves the WS pipe is actually alive (Android deep
@@ -1132,7 +1151,13 @@ function stopReconnect(): void {
 // yet) so it renders before the first prompt promotes it.
 function mergeCreatedSession(
   instances: HubInstance[],
-  created: { instanceId: string; sessionId: string; workspace: string },
+  created: {
+    instanceId: string;
+    sessionId: string;
+    workspace: string;
+    // The instance's engine when discovery has not seen the row yet.
+    backendKind?: string;
+  },
 ): HubInstance[] {
   const session: HubSessionInfo = {
     sessionId: created.sessionId,
@@ -1146,6 +1171,7 @@ function mergeCreatedSession(
         id: created.instanceId,
         workspace: created.workspace,
         origin: "serve",
+        ...(created.backendKind ? { backendKind: created.backendKind } : {}),
         sessions: [session],
       },
     ];
@@ -1177,6 +1203,7 @@ function sameDiscoveryList(a: HubInstance[], b: HubInstance[]): boolean {
       inst.id !== other.id ||
       inst.workspace !== other.workspace ||
       inst.origin !== other.origin ||
+      inst.backendKind !== other.backendKind ||
       inst.startedAt !== other.startedAt
     )
       return false;
@@ -1206,7 +1233,8 @@ function activeProfile(
 
 // Background work belongs to the connection that reported it: a new socket
 // replays whatever is still live. Returns the patch and drops the child →
-// parent index with it.
+// parent index with it. For leaving the instance — a same-instance reconnect
+// keeps the finished tasks (`backgroundReconnectPatch`).
 function backgroundResetPatch(): Partial<AppState> {
   childParent.clear();
   return { background: {}, childTranscripts: {}, subagentSheet: null };
@@ -1344,6 +1372,10 @@ function connectionResetPatch(): Partial<AppState> {
     workflowHubLoading: false,
     workflowRunTarget: null,
     composerPrefill: null,
+    // Engine state describes the hub being left too: what its bridges
+    // announced, and which of its engines may be picked.
+    instanceCaps: {},
+    ...enginesSliceState,
   };
 }
 
@@ -2094,6 +2126,46 @@ export const useAppStore = create<AppState>((set, get) => {
     });
   }
 
+  // What a new socket to the SAME instance does with the background work: the
+  // live items go with the connection that reported them (the resume replays
+  // them), and nothing replays what FINISHED — this record is all a finished
+  // task is, so it stays. That record is the task history; it used to go with
+  // a full reset on every socket open, and a phone reconnects each time it
+  // wakes, so the history could only ever be read on the desktop (which keeps
+  // the view across a reload of the same session). Child transcripts, queued
+  // child frames and the child → parent index follow their task.
+  function backgroundReconnectPatch(): Partial<AppState> {
+    const { background, childTranscripts, subagentSheet } = get();
+    const kept: Record<string, BackgroundState> = {};
+    for (const [sessionId, state] of Object.entries(background)) {
+      const tasks = state.tasks.filter((t) => !isTaskLive(t));
+      if (tasks.length === 0) continue;
+      kept[sessionId] =
+        tasks.length === state.tasks.length ? state : { tasks, listed: null };
+    }
+    const keptChildren = new Set<string>();
+    childParent.clear();
+    for (const [sessionId, state] of Object.entries(kept)) {
+      for (const t of state.tasks) {
+        if (t.type === "subagent") {
+          childParent.set(t.sessionId, sessionId);
+          keptChildren.add(t.sessionId);
+        }
+      }
+    }
+    childQueue = childQueue.filter((c) => keptChildren.has(c.childId));
+    const transcripts: Record<string, ChatMessage[]> = {};
+    for (const [childId, rows] of Object.entries(childTranscripts)) {
+      if (keptChildren.has(childId)) transcripts[childId] = rows;
+    }
+    return {
+      background: kept,
+      childTranscripts: transcripts,
+      subagentSheet:
+        subagentSheet != null && keptChildren.has(subagentSheet) ? subagentSheet : null,
+    };
+  }
+
   // A turn ended while the local prompt was still being answered (V2).
   const turnEndedWhileLocal = new Set<string>();
 
@@ -2443,11 +2515,14 @@ export const useAppStore = create<AppState>((set, get) => {
    * takes the hub's 409 "session closed" as the answer — the conversation
    * was closed from another surface, so retire it locally instead of
    * failing or respawning it (the resurrection the stone exists to prevent).
+   * `engine` names the engine the session belongs to (server ADR-0040) — the
+   * hub then incubates, or reuses, that engine's bridge for the workspace.
    */
   async function resumeSession(
     workspacePath: string,
     sessionId: string,
     intent: SessionIntent,
+    engine?: string,
   ): Promise<boolean> {
     const client = hub();
     if (!client) return false;
@@ -2458,7 +2533,12 @@ export const useAppStore = create<AppState>((set, get) => {
     }
     let created: HubCreateInstanceResult;
     try {
-      created = await client.createInstance(workspacePath, sessionId, intent);
+      created = await client.createInstance(
+        workspacePath,
+        sessionId,
+        intent,
+        engine,
+      );
     } catch (e) {
       if (intent === "auto" && e instanceof HubApiError && e.status === 409) {
         retireSessionLocally(sessionId);
@@ -2511,11 +2591,18 @@ export const useAppStore = create<AppState>((set, get) => {
   async function reviveDeadInstance(): Promise<string | null> {
     if (reviveInFlight) return reviveInFlight;
     const s = get();
-    if (!s.profile || !s.activeSessionId) return null;
-    const workspace = s.instances.find((i) => i.id === s.instanceId)?.workspace;
+    if (!s.profile || !s.activeSessionId || !s.instanceId) return null;
+    const instanceId = s.instanceId;
+    const current = s.instances.find((i) => i.id === instanceId);
+    const workspace = current?.workspace;
     if (!workspace) return null;
     const sessionId = s.activeSessionId;
-    reviveInFlight = resumeSession(workspace, sessionId, "auto")
+    // The respawn must run the SAME engine (server ADR-0040): the store id
+    // belongs to the engine the dead bridge announced at attach — a default
+    // bridge could not load it.
+    const engine =
+      s.instanceCaps[instanceId]?.engine?.kind ?? current?.backendKind;
+    reviveInFlight = resumeSession(workspace, sessionId, "auto", engine)
       .then((ok) => (ok ? get().instanceId : null))
       .catch(() => null);
     try {
@@ -2545,12 +2632,13 @@ export const useAppStore = create<AppState>((set, get) => {
           // loadSession's replay). Stale notices (e.g. from the dropped
           // connection's failed requests) die with it — the replay has
           // already superseded whatever they complained about. Background
-          // work and the queue view reset with it: the resume replays what
-          // is still live. A queue edit in progress stays (its lock is ours).
+          // work keeps its finished tasks and drops the live ones (the resume
+          // replays those); the queue view resets. A queue edit in progress
+          // stays (its lock is ours).
           set({
             connState: "open",
             sessionStates: {},
-            ...backgroundResetPatch(),
+            ...backgroundReconnectPatch(),
             ...queueViewResetPatch(),
             notice: null,
           });
@@ -2839,11 +2927,20 @@ export const useAppStore = create<AppState>((set, get) => {
       const init = await conn.connect();
       if (stale()) return;
       connectingSince = 0;
-      set({
+      set((s) => ({
         fsCapable: init.capabilities?._meta?.zcode?.fs === true,
         rewindCapable: init.capabilities?._meta?.zcode?.rewind === true,
         pageMarkerCapable: bridgeSupportsPageMarker(init.info?.version),
-      });
+        // Remembered per instance: a list row gates its entries on what the
+        // row's own bridge advertised, not on the active connection's.
+        instanceCaps: {
+          ...s.instanceCaps,
+          [instanceId]: instanceCapsOf(
+            init,
+            s.instances.find((i) => i.id === instanceId)?.backendKind,
+          ),
+        },
+      }));
       const active = get().activeSessionId;
       if (active) {
         // Replay is the catch-up mechanism after any disconnect. It is
@@ -2899,6 +2996,7 @@ export const useAppStore = create<AppState>((set, get) => {
     fileBrowserTarget: null,
     fontSize: "small" as FontSize,
     instances: [],
+    instanceCaps: {},
     instancesError: null,
     instancesLoaded: false,
     hubOffline: false,
@@ -2953,6 +3051,7 @@ export const useAppStore = create<AppState>((set, get) => {
     workflowRunTarget: null,
     composerPrefill: null,
     ...configSliceState,
+    ...enginesSliceState,
 
     init: () => {
       const book = loadServerBook();
@@ -3293,12 +3392,17 @@ export const useAppStore = create<AppState>((set, get) => {
     // and opens a fresh session whose cwd is the project directory. The new
     // conversation counts as "no activity" on the bridge until its first
     // prompt lands it in discovery — normal, not an error.
-    createProjectSession: async (workspacePath) => {
+    createProjectSession: async (workspacePath, engine) => {
       const client = hub();
       if (!client) return false;
       let created: HubCreateInstanceResult;
       try {
-        created = await client.createInstance(workspacePath);
+        created = await client.createInstance(
+          workspacePath,
+          undefined,
+          undefined,
+          engine,
+        );
       } catch (e) {
         set({
           notice:
@@ -3349,6 +3453,7 @@ export const useAppStore = create<AppState>((set, get) => {
             instanceId: created.id,
             sessionId: result.sessionId,
             workspace: workspacePath,
+            backendKind: engine,
           }),
         }));
         return true;
@@ -3368,8 +3473,8 @@ export const useAppStore = create<AppState>((set, get) => {
     // with the live bridge (`reused: true`) and no window opens. The attach
     // below session/loads the same id on whichever instance came back. A
     // human picked it: user intent (see resumeSession).
-    resumeProjectSession: (workspacePath, sessionId) =>
-      resumeSession(workspacePath, sessionId, "user"),
+    resumeProjectSession: (workspacePath, sessionId, engine) =>
+      resumeSession(workspacePath, sessionId, "user", engine),
 
     // One tap from the flat session list: may need to switch bridge instance
     // (new WS connection) before the session/load.
@@ -5077,6 +5182,7 @@ export const useAppStore = create<AppState>((set, get) => {
     // ---- ZCode configuration (ADR-0009) ----
     // Config-screen state and actions live in ./configSlice.
     ...createConfigSlice(set, get, hub),
+    ...createEnginesSlice(set, get, hub),
 
     // ---- dynamic workflows (bridge 0.48.0, server ADR-0029) ----
 

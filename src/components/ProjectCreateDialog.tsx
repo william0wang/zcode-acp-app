@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   ArrowLeft,
@@ -6,14 +6,21 @@ import {
   Folder,
   FolderPlus,
   Loader2,
+  RefreshCw,
   Search,
 } from "lucide-react";
 import { HubApiError, HubClient } from "../lib/hub";
+import {
+  DEFAULT_ENGINE,
+  isDefaultEngine,
+  offeredEngines,
+} from "../lib/engines";
 import { useBackHandler } from "../lib/backNav";
 import { loadCachedProjects, saveCachedProjects } from "../lib/storage";
 import type { FsBrowseResult, HubProject } from "../lib/types";
 import { fmtRelative } from "../lib/time";
 import { useAppStore } from "../store/appStore";
+import { Badge } from "../ui/Badge";
 
 // Remote session-create (bridge 0.17.0, ADR-0014): pick one of the machine's
 // known projects and start a NEW CLI session in it. The hub spawns (or
@@ -32,6 +39,14 @@ export function ProjectCreateDialog({ onClose }: { onClose: () => void }) {
   const { t, i18n } = useTranslation();
   const profile = useAppStore((s) => s.profile);
   const createProjectSession = useAppStore((s) => s.createProjectSession);
+  // The engine picker (server ADR-0040): only the engines this release
+  // supports AND whose probe lets them be picked. The default engine alone
+  // means no picker at all — the dialog then reads exactly as it did.
+  const engines = useAppStore((s) => s.engines);
+  const enginesLoading = useAppStore((s) => s.enginesLoading);
+  const loadEngines = useAppStore((s) => s.loadEngines);
+  const offered = useMemo(() => offeredEngines(engines), [engines]);
+  const [engine, setEngine] = useState<string>(DEFAULT_ENGINE);
   const [projects, setProjects] = useState<HubProject[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
@@ -67,6 +82,18 @@ export function ProjectCreateDialog({ onClose }: { onClose: () => void }) {
       mounted.current = false;
     };
   }, []);
+
+  // The catalog answers in its own time (a cold agent can take seconds), and
+  // the dialog never waits for it: the default engine is picked and creatable
+  // at once, and the picker appears when the answer lands.
+  useEffect(() => {
+    void loadEngines();
+  }, [loadEngines]);
+  // A refresh can withdraw the picked engine (its agent was uninstalled):
+  // fall back to the default one instead of creating on a kind that is gone.
+  useEffect(() => {
+    if (!offered.some((e) => e.kind === engine)) setEngine(DEFAULT_ENGINE);
+  }, [offered, engine]);
 
   useEffect(() => {
     if (!profile) return;
@@ -104,7 +131,7 @@ export function ProjectCreateDialog({ onClose }: { onClose: () => void }) {
     // The action reports success itself: this sheet can open from the entry
     // screen (route swap unmounts it) OR from the in-session drawer, where
     // nothing unmounts and a route-swap heuristic would misread the result.
-    const ok = await createProjectSession(workspacePath);
+    const ok = await createProjectSession(workspacePath, engine);
     if (ok) {
       onClose();
       return;
@@ -152,6 +179,19 @@ export function ProjectCreateDialog({ onClose }: { onClose: () => void }) {
   );
   // Hidden (`.`-prefixed) entries stay server-visible but off the picker.
   const subdirs = (dir?.entries ?? []).filter((e) => !e.name.startsWith("."));
+  // The picked engine's one line under the picker: a warning says what it
+  // wants, and the version rides along when the probe read one.
+  const picked = offered.find((e) => e.kind === engine) ?? null;
+  const pickedDetail =
+    picked && !isDefaultEngine(picked.kind)
+      ? [
+          picked.probe.status === "warning" ? t("engines.statusWarning") : null,
+          picked.probe.message,
+          picked.probe.version,
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : "";
 
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-3 pb-[max(var(--safe-bottom),1rem)]">
@@ -203,6 +243,51 @@ export function ProjectCreateDialog({ onClose }: { onClose: () => void }) {
               ? t("projectDialog.creatingHint")
               : t("projectDialog.hint")}
           </p>
+        )}
+
+        {offered.length > 1 && (
+          <div className="shrink-0 px-4 pb-2">
+            <div className="flex items-center gap-1.5">
+              <span className="shrink-0 text-2xs text-faint">
+                {t("engines.label")}
+              </span>
+              <div className="flex min-w-0 flex-1 flex-wrap gap-1.5">
+                {offered.map((e) => (
+                  <button
+                    key={e.kind}
+                    onClick={() => setEngine(e.kind)}
+                    disabled={creating !== null}
+                    aria-pressed={engine === e.kind}
+                    className={`flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium ring-1 ring-inset disabled:opacity-50 ${
+                      engine === e.kind
+                        ? "bg-ink text-canvas ring-ink"
+                        : "bg-raised text-dim ring-hairline hover:bg-hover active:bg-active"
+                    }`}
+                  >
+                    {e.label}
+                    {e.probe.status === "warning" && (
+                      <Badge tone="warning" dot />
+                    )}
+                  </button>
+                ))}
+              </div>
+              <button
+                onClick={() => void loadEngines({ force: true })}
+                disabled={enginesLoading || creating !== null}
+                aria-label={t("engines.refresh")}
+                className="flex size-7 shrink-0 items-center justify-center rounded-full text-dim hover:bg-hover active:bg-active disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`size-3.5 ${enginesLoading ? "animate-spin" : ""}`}
+                />
+              </button>
+            </div>
+            {pickedDetail && (
+              <p className="pt-1 text-2xs leading-snug text-faint">
+                {pickedDetail}
+              </p>
+            )}
+          </div>
         )}
 
         {browse ? (

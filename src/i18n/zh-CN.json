@@ -96,6 +96,7 @@
     "renameSessionHint": "标题会同步显示在列表、编辑器和 ZCode 应用中",
     "deleteSession": "从历史中删除",
     "deleteSessionHint": "在所有列表中隐藏此会话（本 App、桌面端、CLI）。不会清除对话内容。",
+    "archiveOnlyHint": "此引擎的会话在这里只能归档，暂不支持从历史中删除。",
     "renamePlaceholder": "会话名称",
     "save": "保存",
     "activityAwaiting": "等待确认",
@@ -231,6 +232,7 @@
     "upgradeLatest": "Hub 已是最新 ({{version}})",
     "upgradeRestarted": "Hub 已重启到 {{version}}",
     "workflowManage": "管理工作流…",
+    "background": "后台任务",
     "queue": "提示词队列",
     "queueAutoDrain": "自动发送排队消息",
     "followupMode": "回合进行中发来的跟进消息",
@@ -949,5 +951,10 @@
     "apply_other": "还原 {{n}} 个文件",
     "applying": "正在还原…",
     "nothingToRestore": "没有可还原的文件"
+  },
+  "engines": {
+    "label": "引擎",
+    "refresh": "重新检测引擎",
+    "statusWarning": "需要处理"
   }
 }

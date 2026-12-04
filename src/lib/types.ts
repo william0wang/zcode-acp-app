@@ -23,8 +23,45 @@ export interface HubInstance {
   // bridge an editor spawned over stdio; "serve" = a headless bridge created
   // via remote session-create. Absent on older bridges — treat as "editor".
   origin?: "editor" | "serve";
+  // The engine this bridge runs (server ADR-0040): "zcode" for the ZCode
+  // engine, another kind for a relay in front of an external ACP agent.
+  // Absent on older hubs — that is the ZCode engine.
+  backendKind?: string;
   sessions: HubSessionInfo[];
   [key: string]: unknown;
+}
+
+// One row of GET /api/settings/backends (server ADR-0040): an engine of the
+// hub machine's registry with its probe verdict. Older hubs answer 404.
+export type EngineProbeStatus = "ready" | "warning" | "error";
+
+export interface EngineProbe {
+  kind: string;
+  label: string;
+  builtin: boolean;
+  probe: {
+    status: EngineProbeStatus;
+    // The agent's version, when its handshake answered.
+    version?: string;
+    // The diagnostic behind a warning or an error, verbatim.
+    message?: string;
+    checkedAt: number;
+  };
+}
+
+export interface HubBackendsResponse {
+  engines: EngineProbe[];
+}
+
+// What one instance's bridge advertised at `initialize` (server ADR-0040):
+// the V2 session capabilities a list row gates its entries on, and the engine
+// the bridge announced. The default engine's bridge declares none of the three
+// — it serves rename and delete over HTTP all the same.
+export interface InstanceCaps {
+  fork: boolean;
+  title: boolean;
+  delete: boolean;
+  engine: { kind: string; label: string } | null;
 }
 
 // GET /api/projects (bridge 0.17.0, ADR-0014): one known project workspace —

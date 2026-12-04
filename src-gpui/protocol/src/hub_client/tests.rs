@@ -15,7 +15,7 @@ use crate::clock::{BoxFuture, MockClock};
 use crate::http::{
     parse_query, HttpBytesResponse, HttpError, HttpMethod, HttpRequest, HttpResponse, HttpTransport,
 };
-use crate::hub::HubHistoryCursor;
+use crate::hub::{EngineProbeStatus, HubHistoryCursor};
 
 // -- scripted fetch double ---------------------------------------------------
 
@@ -228,6 +228,7 @@ async fn project_sessions_passes_the_composite_cursor_verbatim() {
         .project_sessions(
             "/my proj",
             Some(&HubHistoryCursor { before: 1_700_000_000, before_id: "row9".into() }),
+            None,
         )
         .await
         .unwrap();
@@ -238,6 +239,44 @@ async fn project_sessions_passes_the_composite_cursor_verbatim() {
     assert_eq!(params.get("workspacePath").map(String::as_str), Some("/my proj"));
     assert_eq!(params.get("before").map(String::as_str), Some("1700000000"));
     assert_eq!(params.get("beforeId").map(String::as_str), Some("row9"));
+}
+
+#[tokio::test]
+async fn project_sessions_lists_another_engines_history_only_when_asked() {
+    let http = Arc::new(ScriptedHttp::default());
+    let clock = Arc::new(MockClock::new());
+    let page = || {
+        res_json(
+            200,
+            json!({ "workspacePath": "/w", "instance": { "id": "i" }, "sessions": [], "nextCursor": null }),
+        )
+    };
+    http.push(page());
+    client(http.clone(), clock.clone())
+        .project_sessions("/w", None, Some("antigravity"))
+        .await
+        .unwrap();
+    let urls = http.urls();
+    let (_, query) = urls[0].split_once('?').unwrap();
+    let params = parse_query(query)
+        .into_iter()
+        .collect::<std::collections::HashMap<_, _>>();
+    assert_eq!(
+        params.get("backendKind").map(String::as_str),
+        Some("antigravity")
+    );
+
+    // The default engine adds nothing: an older hub never sees a field it
+    // has no notion of.
+    http.push(page());
+    client(http.clone(), clock)
+        .project_sessions("/w", None, Some("zcode"))
+        .await
+        .unwrap();
+    assert_eq!(
+        http.urls()[1],
+        "http://hub/api/projects/sessions?workspacePath=%2Fw"
+    );
 }
 
 #[tokio::test]
@@ -315,7 +354,7 @@ async fn reincubate_carries_auto_intent_and_surfaces_the_close_tombstone() {
     let clock = Arc::new(MockClock::new());
     http.push(res_text(409, "session closed", &[("content-type", "text/plain")]));
     let err = client(http.clone(), clock)
-        .reincubate_instance("/w", "sess_1")
+        .reincubate_instance("/w", "sess_1", None)
         .await
         .unwrap_err();
     assert_eq!(err.status, Some(409));
@@ -332,7 +371,7 @@ async fn reincubate_carries_auto_intent_and_surfaces_the_close_tombstone() {
     let other_clock = Arc::new(MockClock::new());
     other_http.push(res_text(502, "bridge unreachable", &[]));
     let other = client(other_http, other_clock)
-        .reincubate_instance("/w", "sess_1")
+        .reincubate_instance("/w", "sess_1", None)
         .await
         .unwrap_err();
     assert!(!other.session_closed());
@@ -346,7 +385,7 @@ async fn create_instance_resume_keeps_the_default_user_intent() {
     let clock = Arc::new(MockClock::new());
     http.push(res_json(200, json!({ "id": "i1", "reused": false })));
     client(http.clone(), clock)
-        .create_instance("/w", Some("sess_1"))
+        .create_instance("/w", Some("sess_1"), None)
         .await
         .unwrap();
     let calls = http.requested.lock().unwrap().clone();
@@ -355,6 +394,95 @@ async fn create_instance_resume_keeps_the_default_user_intent() {
         serde_json::from_str::<Value>(&calls[0].body.clone().unwrap()).unwrap(),
         json!({ "workspacePath": "/w", "sessionId": "sess_1" })
     );
+}
+
+#[tokio::test]
+async fn create_instance_names_the_engine_only_for_another_engine_than_the_default() {
+    let http = Arc::new(ScriptedHttp::default());
+    let clock = Arc::new(MockClock::new());
+    http.push(res_json(200, json!({ "id": "i9", "reused": false })));
+    client(http.clone(), clock.clone())
+        .create_instance("/w", None, Some("antigravity"))
+        .await
+        .unwrap();
+    http.push(res_json(200, json!({ "id": "i9", "reused": false })));
+    client(http.clone(), clock)
+        .reincubate_instance("/w", "sess_1", Some("zcode"))
+        .await
+        .unwrap();
+    let calls = http.requested.lock().unwrap().clone();
+    let bodies: Vec<Value> = calls
+        .iter()
+        .map(|c| serde_json::from_str(c.body.as_deref().unwrap()).unwrap())
+        .collect();
+    // The hub reads an absent kind as ZCode, and an older hub never sees a
+    // field it has no notion of.
+    assert_eq!(
+        bodies,
+        [
+            json!({ "workspacePath": "/w", "backendKind": "antigravity" }),
+            json!({ "workspacePath": "/w", "sessionId": "sess_1", "intent": "auto" }),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn settings_backends_reads_the_catalog_and_a_404_hub_is_none() {
+    let http = Arc::new(ScriptedHttp::default());
+    let clock = Arc::new(MockClock::new());
+    http.push(res_json(
+        200,
+        json!({
+            "ok": true,
+            "engines": [{
+                "kind": "antigravity",
+                "label": "Antigravity",
+                "builtin": false,
+                "probe": { "status": "ready", "version": "1.2.3", "checkedAt": 1700000000000u64 }
+            }],
+            "rejected": []
+        }),
+    ));
+    let catalog = client(http.clone(), clock.clone())
+        .settings_backends(false)
+        .await
+        .unwrap()
+        .expect("a hub with the route answers the catalog");
+    assert_eq!(catalog.engines.len(), 1);
+    assert_eq!(catalog.engines[0].kind, "antigravity");
+    assert_eq!(catalog.engines[0].label, "Antigravity");
+    assert_eq!(catalog.engines[0].probe.status, EngineProbeStatus::Ready);
+    assert_eq!(catalog.engines[0].probe.version.as_deref(), Some("1.2.3"));
+    assert_eq!(http.urls()[0], "http://hub/api/settings/backends");
+
+    // A hub predating the route: None, not an error — the caller hides the UI.
+    http.push(res_text(404, "not found", &[]));
+    assert!(client(http.clone(), clock.clone())
+        .settings_backends(false)
+        .await
+        .unwrap()
+        .is_none());
+
+    http.push(res_json(200, json!({ "ok": true, "engines": {} })));
+    let err = client(http, clock)
+        .settings_backends(false)
+        .await
+        .unwrap_err();
+    assert_eq!(err.message, "unexpected /api/settings/backends payload");
+}
+
+#[tokio::test]
+async fn settings_backends_force_posts_the_reprobe_route() {
+    let http = Arc::new(ScriptedHttp::default());
+    let clock = Arc::new(MockClock::new());
+    http.push(res_json(200, json!({ "engines": [] })));
+    client(http.clone(), clock)
+        .settings_backends(true)
+        .await
+        .unwrap();
+    let calls = http.requested.lock().unwrap().clone();
+    assert_eq!(calls[0].url, "http://hub/api/settings/backends/refresh");
+    assert_eq!(calls[0].method, HttpMethod::Post);
 }
 
 #[tokio::test]
@@ -664,6 +792,44 @@ async fn a_hung_fetch_aborts_into_a_network_error_at_the_deadline() {
     assert!(err.message.contains("/api/instances"));
 }
 
+/// The engine catalog read (server ADR-0040) waits out a cold agent's probe —
+/// the hub's own 45s handshake budget — but a hung read ends at its deadline
+/// instead of holding the caller's single read slot forever.
+#[tokio::test]
+async fn the_engine_catalog_read_outlasts_a_cold_probe_but_never_hangs_forever() {
+    struct HangHttp;
+    impl HttpTransport for HangHttp {
+        fn fetch(
+            &self,
+            _req: HttpRequest,
+            abort: crate::http::AbortSignal,
+        ) -> BoxFuture<'static, Result<HttpResponse, HttpError>> {
+            Box::pin(async move {
+                abort.wait().await;
+                Err(HttpError::aborted())
+            })
+        }
+    }
+    let http: Arc<dyn HttpTransport> = Arc::new(HangHttp);
+    let clock = Arc::new(MockClock::new());
+    let hub = HubClient::new(
+        "http://hub",
+        "t",
+        http,
+        Arc::clone(&clock) as Arc<dyn crate::clock::Clock>,
+    );
+    let mut fut = Box::pin(hub.settings_backends(false));
+    assert_pending(&mut fut).await;
+    // Past the hub's whole probe budget — still waiting for the answer.
+    clock.advance(45_000).await;
+    assert_pending(&mut fut).await;
+    // …and a read that hangs anyway settles as a network-level failure, so
+    // the caller's loading flag clears and a later open asks again.
+    clock.advance(15_000).await;
+    let err: HubApiError = fut.await.unwrap_err();
+    assert!(err.network, "a hung catalog read must not hang forever");
+}
+
 /// A refused write answers with a REASON — the body becomes the message when
 /// it says something (message preferred over the error token).
 #[tokio::test]
@@ -731,7 +897,7 @@ async fn no_deadline_is_armed_for_the_incubation_route() {
         http,
         Arc::clone(&clock) as Arc<dyn crate::clock::Clock>,
     );
-    let mut fut = Box::pin(hub.create_instance("/w", None));
+    let mut fut = Box::pin(hub.create_instance("/w", None, None));
     assert_pending(&mut fut).await;
     clock.advance(60_000).await;
     // Far past every deadline — still waiting (no abort ever fired).

@@ -17,13 +17,14 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::clock::Clock;
+use crate::engines::is_default_engine;
 use crate::http::{
     encode_query_component, with_query, AbortSignal, HttpMethod, HttpRequest, HttpResponse,
     HttpTransport,
 };
 use crate::hub::{
-    FsBrowseResult, FsListing, HubCreateInstanceResult, HubHistoryCursor, HubHistoryPage,
-    HubInstance, HubProject,
+    FsBrowseResult, FsListing, HubBackendsResponse, HubCreateInstanceResult, HubHistoryCursor,
+    HubHistoryPage, HubInstance, HubProject,
 };
 use crate::settings::BackendRestartResult;
 use crate::system_stats::SystemStatsResponse;
@@ -273,19 +274,74 @@ impl HubClient {
             .map(str::to_string))
     }
 
+    /// The catalog read's budget: the hub probes a cold agent under a 45s
+    /// handshake timeout of its own (server `ENGINE_HANDSHAKE_TIMEOUT_MS`), so
+    /// this must outlast it — and a read that hangs anyway ends here instead
+    /// of holding the caller's single read slot forever.
+    const ENGINE_CATALOG_DEADLINE_MS: u64 = 60_000;
+
+    /// The hub machine's engine registry, each engine with its probe verdict
+    /// (server ADR-0040); `force` asks the hub to probe every engine again.
+    /// The answer waits for the probes — cached hub-side, so a repeat read is
+    /// instant, while a cold agent can take as long as its own handshake —
+    /// bounded by [`Self::ENGINE_CATALOG_DEADLINE_MS`].
+    /// `Ok(None)` = the hub predates the route: no engine UI anywhere.
+    pub async fn settings_backends(
+        &self,
+        force: bool,
+    ) -> Result<Option<HubBackendsResponse>, HubApiError> {
+        let (path, method) = if force {
+            ("/api/settings/backends/refresh", HttpMethod::Post)
+        } else {
+            ("/api/settings/backends", HttpMethod::Get)
+        };
+        let res = self
+            .fetch(
+                path,
+                method,
+                None,
+                &FetchOpts {
+                    deadline: Deadline::After(Self::ENGINE_CATALOG_DEADLINE_MS),
+                    passthrough: vec![404],
+                },
+            )
+            .await?;
+        if res.status == 404 {
+            return Ok(None);
+        }
+        let data = res
+            .json()
+            .map_err(|e| HubApiError::msg(e.to_string(), None))?;
+        if !data.get("engines").is_some_and(Value::is_array) {
+            return Err(HubApiError::msg(
+                "unexpected /api/settings/backends payload",
+                None,
+            ));
+        }
+        serde_json::from_value(data).map_err(|e| {
+            HubApiError::msg(
+                format!("unexpected /api/settings/backends payload: {e}"),
+                None,
+            )
+        })
+    }
+
     /// Create (or reuse) a serve bridge for a known project; since ADR-0016
     /// the spawn opens a visible terminal REPL (~20s registration budget) —
     /// no client-side deadline. `session_id` boots the spawned bridge
     /// straight into that session (resume); the answer is always the NEW
     /// instance. The resume rides the default `intent: "user"` channel — a
     /// human picked the session, so the hub's close tombstone never refuses
-    /// it (manual re-launch after a close stays open).
+    /// it (manual re-launch after a close stays open). `backend_kind` names
+    /// the engine the bridge runs (server ADR-0040).
     pub async fn create_instance(
         &self,
         workspace_path: &str,
         session_id: Option<&str>,
+        backend_kind: Option<&str>,
     ) -> Result<HubCreateInstanceResult, HubApiError> {
-        self.post_instance(workspace_path, session_id, false).await
+        self.post_instance(workspace_path, session_id, backend_kind, false)
+            .await
     }
 
     /// The reconnect-ladder form of [`Self::create_instance`]: the resume is
@@ -297,14 +353,17 @@ impl HubClient {
         &self,
         workspace_path: &str,
         session_id: &str,
+        backend_kind: Option<&str>,
     ) -> Result<HubCreateInstanceResult, HubApiError> {
-        self.post_instance(workspace_path, Some(session_id), true).await
+        self.post_instance(workspace_path, Some(session_id), backend_kind, true)
+            .await
     }
 
     async fn post_instance(
         &self,
         workspace_path: &str,
         session_id: Option<&str>,
+        backend_kind: Option<&str>,
         auto_intent: bool,
     ) -> Result<HubCreateInstanceResult, HubApiError> {
         let mut body = serde_json::json!({ "workspacePath": workspace_path });
@@ -313,6 +372,12 @@ impl HubClient {
         }
         if auto_intent {
             body["intent"] = Value::String("auto".to_string());
+        }
+        // `backendKind` goes on the wire only for another engine than the
+        // default one: the hub reads an absent kind as ZCode, and an older
+        // hub never sees a field it has no notion of.
+        if let Some(kind) = backend_kind.filter(|k| !is_default_engine(Some(k))) {
+            body["backendKind"] = Value::String(kind.to_string());
         }
         let res = self
             .fetch(
@@ -344,15 +409,21 @@ impl HubClient {
     /// response's `nextCursor` passed back VERBATIM — the composite
     /// `{before, beforeId}` names the exact last row. A cold project's
     /// first page incubates its serve bridge (~12s) — no deadline.
+    /// `backend_kind` lists another engine's history than the default one's
+    /// (server ADR-0040).
     pub async fn project_sessions(
         &self,
         workspace_path: &str,
         cursor: Option<&HubHistoryCursor>,
+        backend_kind: Option<&str>,
     ) -> Result<HubHistoryPage, HubApiError> {
         let mut params = vec![format!(
             "workspacePath={}",
             encode_query_component(workspace_path)
         )];
+        if let Some(kind) = backend_kind.filter(|k| !is_default_engine(Some(k))) {
+            params.push(format!("backendKind={}", encode_query_component(kind)));
+        }
         if let Some(c) = cursor {
             params.push(format!("before={}", c.before));
             params.push(format!("beforeId={}", encode_query_component(&c.before_id)));

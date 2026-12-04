@@ -52,6 +52,9 @@
 //! - [`config_decode`] — the config screens' pure decode/encode helpers
 //! - [`config_store`] — configuration screen state (reset-card session,
 //!   pending-restart flag, hub-switch reset)
+//! - [`engines`] — the Supported Engine rules (server ADR-0040): which engines
+//!   the picker offers, what a session of an engine may do, and how a bridge's
+//!   `initialize` answer is read (`src/lib/engines.ts`)
 //! - [`quota`] — `account/usage_stats` / `/api/quota` combined sections
 //! - [`workflow`] — dynamic-workflow management payloads
 //! - [`system_stats`] — `/api/system-stats` machine status
@@ -75,6 +78,7 @@ pub mod chat;
 pub mod clock;
 pub mod config_decode;
 pub mod config_store;
+pub mod engines;
 pub mod hub;
 pub mod hub_client;
 pub mod http;

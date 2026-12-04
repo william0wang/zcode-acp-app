@@ -106,6 +106,11 @@ pub struct HubInstance {
     pub workspace: Option<String>,
     #[serde(default)]
     pub origin: InstanceOrigin,
+    /// The engine this bridge runs (server ADR-0040): `"zcode"` for the ZCode
+    /// engine, another kind for a relay in front of an external ACP agent.
+    /// Absent on older hubs — that is the ZCode engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_kind: Option<String>,
     pub sessions: Vec<HubSessionInfo>,
     /// Unknown keys survive a round trip (REMOTE-CLIENTS.md: additive-only).
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -151,6 +156,59 @@ pub struct FsBrowseResult {
 pub struct HubCreateInstanceResult {
     pub id: String,
     pub reused: bool,
+}
+
+/// An engine's probe verdict (server ADR-0040 `EngineProbe`): `ready` and
+/// `warning` let it be picked, `error` keeps it off the picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EngineProbeStatus {
+    Ready,
+    Warning,
+    Error,
+}
+
+/// What the hub learned when it last started the engine's agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineProbeVerdict {
+    pub status: EngineProbeStatus,
+    /// The agent's version, when its handshake answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// The diagnostic behind a warning or an error, verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_epoch_ms_opt"
+    )]
+    pub checked_at: Option<u64>,
+}
+
+/// One row of GET /api/settings/backends (server ADR-0040): an engine of the
+/// hub machine's registry with its probe verdict. Older hubs answer 404.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineProbe {
+    pub kind: String,
+    pub label: String,
+    #[serde(default)]
+    pub builtin: bool,
+    pub probe: EngineProbeVerdict,
+}
+
+/// GET /api/settings/backends — the hub machine's engine registry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubBackendsResponse {
+    #[serde(default)]
+    pub ok: bool,
+    pub engines: Vec<EngineProbe>,
+    /// Engines the registry rejected (a bad profile); informational.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected: Vec<Value>,
 }
 
 /// Journal workflow activity joined bridge-side onto history rows (bridge

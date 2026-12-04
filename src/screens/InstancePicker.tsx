@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   FolderPlus,
@@ -34,6 +34,9 @@ export function InstancePicker() {
   const configOpen = useAppStore((s) => s.configOpen);
   const openConfig = useAppStore((s) => s.openConfig);
   const pendingRestart = useAppStore((s) => s.pendingRestart);
+  const engines = useAppStore((s) => s.engines);
+  const enginesUnsupported = useAppStore((s) => s.enginesUnsupported);
+  const loadEngines = useAppStore((s) => s.loadEngines);
   const [panelOpen, setPanelOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -49,11 +52,22 @@ export function InstancePicker() {
             instanceId: i.id,
             workspace: i.workspace,
             origin: i.origin,
+            backendKind: i.backendKind,
           })),
         )
         .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0)),
     [instances],
   );
+
+  // The engine catalog gives the list's rows their engine names (server
+  // ADR-0040). This screen asks once per hub, as soon as it is up — before
+  // any dialog asks for it. A hub without the route is marked unsupported and
+  // this effect stays quiet; the dialogs still ask on open, which is how a
+  // hub that upgraded in place is picked up without restarting the app. An
+  // unreachable one is asked again when it returns.
+  useEffect(() => {
+    if (!engines && !enginesUnsupported && !hubOffline) void loadEngines();
+  }, [engines, enginesUnsupported, hubOffline, loadEngines]);
 
   // The configuration screen replaces the picker while it is open: a
   // full-screen task, not a dialog over the list, and the picker's own state

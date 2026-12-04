@@ -53,6 +53,7 @@ use gpui_kit::component::{
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{assets::IconName as KitIconName, base::TextSelection, *};
 use protocol::chat::{AttachmentDraft, ChatMessage, ChatPart, ChatRole};
+use protocol::hub::{EngineProbe, EngineProbeStatus};
 use protocol::image::{
     decode_attachment_bytes, prepare_image, sniff_mime, PrepareError, MAX_IMAGES,
 };
@@ -84,6 +85,27 @@ use crate::ui_prefs::ui_text;
 use crate::ui_tokens::diff_colors;
 use crate::workflows_page::{WorkflowAmendForm, WorkflowMetaForm, WorkflowStartForm};
 use crate::zconfig_pages::ZConfigForm;
+
+/// An engine chip's one line under a picker (server ADR-0040): a warning
+/// says what the engine wants, and the version rides along when the probe
+/// read one. Empty for the default engine — it needs nothing from the user.
+fn engine_detail(engine: &EngineProbe) -> String {
+    if protocol::engines::is_default_engine(Some(&engine.kind)) {
+        return String::new();
+    }
+    let warning = (engine.probe.status == EngineProbeStatus::Warning)
+        .then(|| t!("engines.statusWarning").into_owned());
+    [
+        warning,
+        engine.probe.message.clone(),
+        engine.probe.version.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join(" · ")
+}
 
 /// Stream-reveal timing for streamed markdown chunks (the Claude-style fade
 /// TextView ships; numbers from the gpui-component defaults).
@@ -5290,7 +5312,11 @@ impl Workbench {
                     .child(t!("chat.backgroundNone").into_owned()),
             );
         }
-        for (index, task) in tasks.iter().enumerate() {
+        // Newest first: finished items linger until dismissed, so in arrival
+        // order the newest — the one still running — sat at the far end of the
+        // scroller. The id keeps the stored index: it names the task, not its
+        // slot on screen.
+        for (index, task) in tasks.iter().enumerate().rev() {
             let key = task.key();
             let live = task.is_live();
             let (kind_label, icon, title, state) =
@@ -5648,6 +5674,9 @@ impl Workbench {
         let menu_prefill = sess.title.clone();
         let menu_pinned = sess.pinned;
         let menu_runtime = self.runtime.clone();
+        // Rename is the row's bridge to serve (server ADR-0040): an engine
+        // whose bridge did not advertise it shows no entry.
+        let can_rename = sess.ops.title;
         let actions = div()
             .id(SharedString::from(format!(
                 "session-menu-wrap-{}",
@@ -5676,15 +5705,22 @@ impl Workbench {
                         menu_prefill.clone(),
                     );
                     let pinned = menu_pinned;
-                    m = m.item(
-                        PopupMenuItem::new(t!("chat.renameSession").into_owned()).on_click(
-                            move |_, _, cx| {
-                                wb_rename.update(cx, |wb, cx| {
-                                    wb.open_rename(inst.clone(), sid.clone(), prefill.clone(), cx)
-                                });
-                            },
-                        ),
-                    );
+                    if can_rename {
+                        m = m.item(
+                            PopupMenuItem::new(t!("chat.renameSession").into_owned()).on_click(
+                                move |_, _, cx| {
+                                    wb_rename.update(cx, |wb, cx| {
+                                        wb.open_rename(
+                                            inst.clone(),
+                                            sid.clone(),
+                                            prefill.clone(),
+                                            cx,
+                                        )
+                                    });
+                                },
+                            ),
+                        );
+                    }
                     // Pin (req 0.4, the TS swipe action as a desktop menu
                     // item): local display order, persisted.
                     let (runtime, sid) = (menu_runtime.clone(), menu_session.clone());
@@ -5774,6 +5810,24 @@ impl Workbench {
                     .child(title)
                     .tooltip(move |window, cx| Tooltip::new(hover_label.clone()).build(window, cx)),
             )
+            .when_some(sess.engine.as_deref(), |this, engine| {
+                // The engine tag (server ADR-0040): rows of several engines
+                // share one project heading, so another engine than the
+                // default one is named on its rows.
+                this.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "session-engine-{}",
+                            sess.session_id
+                        )))
+                        .test_support()
+                        .flex_none()
+                        .text_size(ui_text(10.))
+                        .font_family(theme.mono_font_family.clone())
+                        .text_color(theme.muted_foreground)
+                        .child(engine.to_string()),
+                )
+            })
             .when(sess.unread > 0, |this| {
                 // The unread badge (req 0.4): turns that ended while another
                 // session was on screen; entering the session clears it.
@@ -6183,6 +6237,49 @@ impl Workbench {
                     .child(arch_btn),
             );
         }
+        // The engine switch (server ADR-0040): another engine's history is
+        // reachable only while that engine may be picked. It rides above the
+        // rows in every state — a page still waking (or one that failed) is
+        // exactly when the other engine is the way out.
+        if self.snap.engines.offered.len() > 1 {
+            let busy = selected.resuming.is_some() || selected.deleting.is_some();
+            let mut bar = div()
+                .id("history-engine-bar")
+                .test_support()
+                .flex()
+                .items_center()
+                .gap_1()
+                .pb_1()
+                .child(
+                    div()
+                        .text_size(ui_text(10.))
+                        .text_color(theme.muted_foreground)
+                        .child(t!("engines.label").into_owned()),
+                );
+            for engine in &self.snap.engines.offered {
+                let runtime = self.runtime.clone();
+                let kind = engine.kind.clone();
+                let workspace_path = selected.workspace_path.clone();
+                let picked = kind == selected.picked_kind();
+                let mut btn = Button::new(SharedString::from(format!("history-engine-{}", kind)))
+                    .xsmall()
+                    .label(engine.label.clone())
+                    .disabled(busy)
+                    .on_click(move |_, _, _| {
+                        runtime.send(UiCommand::HistorySwitchEngine {
+                            workspace_path: workspace_path.clone(),
+                            engine: Some(kind.clone()),
+                        });
+                    });
+                btn = if picked {
+                    btn.primary()
+                } else {
+                    btn.secondary()
+                };
+                bar = bar.child(btn);
+            }
+            column = column.child(bar);
+        }
         let visible_rows: Vec<&HistoryRow> = selected
             .rows
             .iter()
@@ -6273,6 +6370,10 @@ impl Workbench {
         let menu_workspace = workspace.clone();
         let menu_title = title.clone();
         let row_archived = row.archived;
+        // Delete from history is the listing's bridge to serve (server
+        // ADR-0040): an engine that did not advertise it shows no entry —
+        // archive stays, it is every bridge's own.
+        let can_delete = selected.is_some_and(|s| s.ops.delete);
         let actions = div()
             .id(SharedString::from(format!(
                 "history-menu-wrap-{}",
@@ -6303,29 +6404,31 @@ impl Workbench {
                             archived: !row_archived,
                         });
                     }));
-                    let (wb_del, sid, ws, display_title) = (
-                        wb.clone(),
-                        menu_session.clone(),
-                        menu_workspace.clone(),
-                        menu_title.clone(),
-                    );
-                    m = m.item(
-                        PopupMenuItem::new(t!("chat.deleteSession").into_owned()).on_click(
-                            move |_, _, cx| {
-                                wb_del.update(cx, |wb, cx| {
-                                    wb.open_confirm(
-                                        ConfirmAction::DeleteSession {
-                                            instance_id: None,
-                                            session_id: sid.clone(),
-                                            workspace_path: ws.clone(),
-                                            title: display_title.clone(),
-                                        },
-                                        cx,
-                                    )
-                                });
-                            },
-                        ),
-                    );
+                    if can_delete {
+                        let (wb_del, sid, ws, display_title) = (
+                            wb.clone(),
+                            menu_session.clone(),
+                            menu_workspace.clone(),
+                            menu_title.clone(),
+                        );
+                        m = m.item(
+                            PopupMenuItem::new(t!("chat.deleteSession").into_owned()).on_click(
+                                move |_, _, cx| {
+                                    wb_del.update(cx, |wb, cx| {
+                                        wb.open_confirm(
+                                            ConfirmAction::DeleteSession {
+                                                instance_id: None,
+                                                session_id: sid.clone(),
+                                                workspace_path: ws.clone(),
+                                                title: display_title.clone(),
+                                            },
+                                            cx,
+                                        )
+                                    });
+                                },
+                            ),
+                        );
+                    }
                     m
                 }),
             );
@@ -10612,6 +10715,74 @@ impl Workbench {
                 ),
         );
 
+        // The engine picker (server ADR-0040): only the engines this release
+        // supports AND whose probe lets them be picked. The default engine
+        // alone means no picker at all — the sheet then reads exactly as it
+        // did. It never waits for the catalog: the default engine is picked
+        // and creatable at once, and the picker appears when the answer lands.
+        if view.offered.len() > 1 {
+            let busy = view.creating.is_some();
+            let mut bar = div()
+                .id("ns-engine-bar")
+                .test_support()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(ui_text(12.))
+                        .text_color(theme.muted_foreground)
+                        .child(t!("engines.label").into_owned()),
+                );
+            for engine in &view.offered {
+                let runtime = self.runtime.clone();
+                let kind = engine.kind.clone();
+                let picked = kind == view.picked_kind();
+                let mut btn = Button::new(SharedString::from(format!("ns-engine-{}", kind)))
+                    .xsmall()
+                    .label(engine.label.clone())
+                    .disabled(busy)
+                    .on_click(move |_, _, _| {
+                        runtime.send(UiCommand::NewSessionPickEngine {
+                            engine: Some(kind.clone()),
+                        })
+                    });
+                btn = if picked {
+                    btn.primary()
+                } else {
+                    btn.secondary()
+                };
+                bar = bar.child(btn);
+            }
+            bar = bar.child(
+                Button::new("ns-engine-refresh")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::RefreshCw)
+                    .tooltip(t!("engines.refresh"))
+                    .disabled(view.engines_loading || busy)
+                    .on_click({
+                        let runtime = runtime.clone();
+                        move |_, _, _| runtime.send(UiCommand::EnginesRefresh)
+                    }),
+            );
+            card = card.child(bar);
+            let detail = view
+                .offered
+                .iter()
+                .find(|e| e.kind == view.picked_kind())
+                .map(engine_detail)
+                .unwrap_or_default();
+            if !detail.is_empty() {
+                card = card.child(
+                    div()
+                        .text_size(ui_text(10.))
+                        .text_color(theme.muted_foreground)
+                        .child(detail),
+                );
+            }
+        }
+
         // The known-projects filter (TS ProjectCreateDialog's input) — only
         // meaningful in projects mode; browse mode walks the whole machine.
         if view.browse.is_none() {
@@ -12587,6 +12758,8 @@ mod ui_tests {
                 open_tab: None,
                 unread: 0,
                 pinned: false,
+                engine: None,
+                ops: protocol::engines::SessionOps::ALL,
             })
             .collect();
         // The dialog, open on a project with a list long enough to scroll.
@@ -12614,6 +12787,8 @@ mod ui_tests {
             resuming: None,
             deleting: None,
             archiving: None,
+            engine: None,
+            ops: protocol::engines::SessionOps::ALL,
         });
 
         // Control: with the dialog CLOSED the panel must be scrollable at all,
@@ -13680,6 +13855,8 @@ mod ui_tests {
             resuming: None,
             deleting: None,
             archiving: None,
+            engine: None,
+            ops: protocol::engines::SessionOps::ALL,
         });
 
         let (handle, wb, rt) = cx.update(|cx| open(cx, snap, 1000.));
@@ -14050,6 +14227,59 @@ mod ui_tests {
             vec!["stop terminal:call_b", "dismiss tool_call:call_wf"],
             "each control names its own item from inside the detail modal"
         );
+    }
+
+    /// The page lists the NEWEST item first: finished items linger until
+    /// dismissed, so in arrival order a long session buried the running one at
+    /// the far end of the scroller. A row's id keeps its stored index — it
+    /// names the task, not its slot on screen.
+    #[gpui_kit::test]
+    fn background_page_lists_the_newest_item_first(cx: &mut TestAppContext) {
+        use protocol::background::{BackgroundTask, TaskStatus, TerminalTask};
+
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut snap = connected_snapshot();
+        let mut view = active_view(TabPhase::Connected);
+        view.background = (0..3)
+            .map(|i| {
+                BackgroundTask::Terminal(TerminalTask {
+                    terminal_id: format!("call_{i}"),
+                    title: format!("shell {i}"),
+                    output: String::new(),
+                    status: TaskStatus::Completed,
+                    exit_code: Some(0),
+                    cancellable: false,
+                    task_id: None,
+                })
+            })
+            .collect();
+        snap.active = Some(view);
+        let (handle, wb, _rt) = cx.update(|cx| open(cx, snap, 900.));
+        let label = |name: &str| gpui_kit::SharedString::from(name.to_string());
+        cx.update_window(handle.into(), |_, window, cx| {
+            wb.update(cx, |wb, cx| wb.open_background_panel(cx));
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            let top = |index: usize| {
+                window
+                    .find(label(&format!("background-row-{index}")))
+                    .bounds()
+                    .origin
+                    .y
+            };
+            assert!(
+                top(2) < top(1) && top(1) < top(0),
+                "newest first, got y0={:?} y1={:?} y2={:?}",
+                top(0),
+                top(1),
+                top(2)
+            );
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

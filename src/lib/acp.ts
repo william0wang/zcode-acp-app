@@ -76,7 +76,14 @@ interface PendingEntry {
 // bridge's extensions ride in capabilities._meta (server ADR-0039).
 export interface AcpInitializeResult {
   protocolVersion?: number;
-  info?: { name?: string; version?: string; title?: string };
+  info?: {
+    name?: string;
+    version?: string;
+    title?: string;
+    // The engine behind this bridge (server ADR-0040): a relay announces its
+    // external agent; the ZCode engine announces nothing.
+    _meta?: { engine?: { kind?: unknown; label?: unknown } };
+  };
   capabilities?: {
     session?: Record<string, unknown>;
     _meta?: {

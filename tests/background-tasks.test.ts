@@ -261,6 +261,9 @@ afterAll(() => {
 
 async function connectedStore() {
   const { useAppStore } = await import("../src/store/appStore");
+  // A reconnect keeps the finished tasks (the history), so a test starts from
+  // an empty record by leaving the hub outright.
+  useAppStore.getState().disconnectHub();
   useAppStore.getState().connectToHub({ hubUrl: "http://hub/", token: "t" });
   useAppStore.setState({
     instances: [{ id: "inst1", workspace: "/w", sessions: [{ sessionId: "sess_1", updatedAt: 1 }] }],
@@ -347,7 +350,6 @@ test("a shell streams its output, keeps it after exit, and stops through termina
   const store = await connectedStore();
   const ws = FakeWebSocket.current!;
   const before = store.getState().messages.length;
-  // Each test reconnects, and a new socket starts with no background state.
   registerSubagent(ws);
 
   ws.update("sess_1", {
@@ -623,5 +625,76 @@ test("openWorkflowRun sets workflowRunTarget and navigates to the workflows conf
   store.getState().clearWorkflowRunTarget();
   store.getState().closeConfig();
   expect(store.getState().workflowRunTarget).toBeNull();
+});
+
+test("a reconnect keeps the finished tasks — the history nothing replays — and drops the live ones the resume replays", async () => {
+  const store = await connectedStore();
+  const ws = FakeWebSocket.current!;
+  registerSubagent(ws, "child_live");
+  registerSubagent(ws, "child_done");
+  ws.update("sess_1", { sessionUpdate: "terminal_update", terminalId: "t_live", output: { data: "" } });
+  ws.update("sess_1", {
+    sessionUpdate: "terminal_update",
+    terminalId: "t_done",
+    output: { data: b64("all good\n") },
+    _meta: { zcode: { title: "npm test" } },
+  });
+  ws.update("child_live", { sessionUpdate: "agent_message", messageId: "m_live", content: [{ type: "text", text: "from live" }] });
+  ws.update("child_done", { sessionUpdate: "agent_message", messageId: "m_done", content: [{ type: "text", text: "from done" }] });
+  await vi.waitFor(() => {
+    expect(store.getState().childTranscripts.child_live).toHaveLength(1);
+    expect(store.getState().childTranscripts.child_done).toHaveLength(1);
+  });
+  // Two of the four finish.
+  ws.update("sess_1", { sessionUpdate: "terminal_update", terminalId: "t_done", exitStatus: { exitCode: 0 }, capabilities: null, _meta: { zcode: { status: "completed" } } });
+  ws.update("sess_1", { sessionUpdate: "subagent_update", sessionId: "child_done", state: { state: "idle", stopReason: "end_turn" } });
+  ws.update("sess_1", {
+    sessionUpdate: "state_update",
+    state: "idle",
+    background: [{ type: "terminal", terminalId: "t_live" }, { type: "subagent", sessionId: "child_live" }],
+  });
+  // The detail sheet is open on a live one: it goes with the dropped task.
+  store.getState().openSubagent("child_live");
+
+  // The socket drops; the reconnect ladder opens a new one and replays the
+  // active session.
+  ws.onclose?.();
+  await vi.waitFor(() => expect(FakeWebSocket.current).not.toBe(ws), { timeout: 5000 });
+  await vi.waitFor(() => expect(store.getState().connState).toBe("open"));
+
+  const keys = () => tasks(store).map(taskKey);
+  // The finished pair stayed — the shell with its output, the subagent with
+  // its transcript — and the live pair went.
+  expect(keys()).toEqual(["child_done", "t_done"]);
+  expect(task(store, "terminal", "t_done")).toMatchObject({ status: "completed", output: "all good\n" });
+  expect(store.getState().background.sess_1?.listed).toBeNull();
+  expect(store.getState().childTranscripts.child_done).toHaveLength(1);
+  expect(store.getState().childTranscripts.child_live).toBeUndefined();
+  expect(store.getState().subagentSheet).toBeNull();
+
+  // The resume replays what is still live, behind the history.
+  const ws2 = FakeWebSocket.current!;
+  registerSubagent(ws2, "child_live");
+  ws2.update("sess_1", {
+    sessionUpdate: "terminal_update",
+    terminalId: "t_live",
+    output: { data: b64("still running\n") },
+    capabilities: { cancel: {} },
+    _meta: { zcode: { title: "watch", replayed: true } },
+  });
+  expect(keys()).toEqual(["child_done", "t_done", "child_live", "t_live"]);
+  expect(task(store, "terminal", "t_live")).toMatchObject({ title: "watch", output: "still running\n", cancellable: true });
+
+  // A sheet open on a finished one survives the next reconnect.
+  store.getState().openSubagent("child_done");
+  ws2.onclose?.();
+  await vi.waitFor(() => expect(FakeWebSocket.current).not.toBe(ws2), { timeout: 5000 });
+  await vi.waitFor(() => expect(store.getState().connState).toBe("open"));
+  expect(store.getState().subagentSheet).toBe("child_done");
+
+  // Leaving the instance still drops everything: the history belongs to it.
+  store.getState().disconnectHub();
+  expect(store.getState().background).toEqual({});
+  expect(store.getState().childTranscripts).toEqual({});
 });
 

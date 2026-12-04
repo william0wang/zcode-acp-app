@@ -112,6 +112,87 @@ test("projectSessions passes the composite cursor verbatim", async () => {
   expect(url.searchParams.get("beforeId")).toBe("row9");
 });
 
+test("projectSessions lists another engine's history only when asked", async () => {
+  responses.push(Response.json({ sessions: [], nextCursor: null }));
+  await client().projectSessions("/w", undefined, "antigravity");
+  expect(new URL(requested[0]).searchParams.get("backendKind")).toBe(
+    "antigravity",
+  );
+
+  // The default engine adds nothing: an older hub never sees a field it has
+  // no notion of.
+  responses.push(Response.json({ sessions: [], nextCursor: null }));
+  await client().projectSessions("/w", undefined, "zcode");
+  expect(new URL(requested[1]).searchParams.has("backendKind")).toBe(false);
+});
+
+test("createInstance names the engine only for another engine than the default", async () => {
+  const calls: Array<{ method: string; body: unknown }> = [];
+  (globalThis as Record<string, unknown>).fetch = async (
+    input: unknown,
+    init?: { method?: string; body?: unknown },
+  ) => {
+    calls.push({
+      method: init?.method ?? "GET",
+      body: JSON.parse(String(init?.body ?? "null")),
+    });
+    return Response.json({ id: "i9", reused: false });
+  };
+  await client().createInstance("/w", undefined, undefined, "antigravity");
+  await client().createInstance("/w", "sess1", "auto", "zcode");
+  expect(calls).toEqual([
+    {
+      method: "POST",
+      body: { workspacePath: "/w", backendKind: "antigravity" },
+    },
+    {
+      method: "POST",
+      body: { workspacePath: "/w", sessionId: "sess1", intent: "auto" },
+    },
+  ]);
+});
+
+test("settingsBackends reads the catalog; a 404 hub is null, a malformed answer is rejected", async () => {
+  const antigravity = {
+    kind: "antigravity",
+    label: "Antigravity",
+    builtin: false,
+    probe: { status: "ready", version: "1.2.3", checkedAt: 1700000000000 },
+  };
+  responses.push(
+    Response.json({ ok: true, engines: [antigravity], rejected: [] }),
+  );
+  // The payload rides through whole — the store reads `engines` out of it.
+  await expect(client().settingsBackends()).resolves.toMatchObject({
+    engines: [antigravity],
+  });
+  expect(requested[0]).toBe("http://hub/api/settings/backends");
+
+  // A hub predating the route: null, not an error — the caller hides the UI.
+  responses.push(new Response("not found", { status: 404 }));
+  await expect(client().settingsBackends()).resolves.toBeNull();
+
+  responses.push(Response.json({ ok: true, engines: {} }));
+  await expect(client().settingsBackends()).rejects.toThrow(
+    "unexpected /api/settings/backends payload",
+  );
+});
+
+test("settingsBackends(force) POSTs the hub's re-probe route", async () => {
+  const calls: Array<{ url: string; method: string }> = [];
+  (globalThis as Record<string, unknown>).fetch = async (
+    input: unknown,
+    init?: { method: string },
+  ) => {
+    calls.push({ url: String(input), method: init?.method ?? "GET" });
+    return Response.json({ engines: [] });
+  };
+  await client().settingsBackends(true);
+  expect(calls).toEqual([
+    { url: "http://hub/api/settings/backends/refresh", method: "POST" },
+  ]);
+});
+
 test("fsBrowse omits the query for home and encodes a path when given", async () => {
   responses.push(
     Response.json({

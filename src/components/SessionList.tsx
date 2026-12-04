@@ -5,7 +5,9 @@ import { Archive, ArchiveRestore, Pin, PinOff, Search, Workflow } from "lucide-r
 import { useAppStore } from "../store/appStore";
 import { fmtRelative } from "../lib/time";
 import { haptic } from "../lib/haptic";
+import { sessionOps } from "../lib/engines";
 import { Skeleton } from "../ui";
+import { EngineTag } from "./EngineTag";
 
 // Shared flat session list (drawer + entry screen): search field, per-session
 // activity badge, relative time.
@@ -19,6 +21,9 @@ export interface SessionRowItem {
   // "serve" = a remote session-create incubated bridge; only those may be
   // shut down from the app (the hub refuses editor bridges with 403).
   origin?: string;
+  // The engine behind the row's instance (server ADR-0040); absent or
+  // "zcode" is the default engine and renders untagged.
+  backendKind?: string;
   // Coarse "running" | "idle" from the hub heartbeat (REST) — used when no
   // instance connection exists to feed the live broadcast-based activity.
   status?: string;
@@ -198,7 +203,10 @@ function SessionRow({
           />
         </span>
         <span className="mt-0.5 flex items-center justify-between gap-2 text-xs text-faint">
-          <span className="min-w-0 truncate">{baseName(item.workspace)}</span>
+          <span className="flex min-w-0 items-center gap-1.5">
+            <span className="min-w-0 truncate">{baseName(item.workspace)}</span>
+            <EngineTag kind={item.backendKind} instanceId={item.instanceId} />
+          </span>
           {item.updatedAt && (
             <span className="shrink-0 tabular-nums">
               {fmtRelative(item.updatedAt, i18n.language)}
@@ -253,6 +261,12 @@ export function SessionList({
   const pinnedSessions = useAppStore((s) => s.pinnedSessions);
   const toggleSessionPin = useAppStore((s) => s.toggleSessionPin);
   const unreadBySession = useAppStore((s) => s.unreadBySession);
+  // Which entries a row's sheet offers follows the row's own bridge: the
+  // default engine keeps them all, another engine only what it advertised.
+  const instanceCaps = useAppStore((s) => s.instanceCaps);
+  const opsOf = (item: SessionRowItem) =>
+    sessionOps(item.backendKind, instanceCaps[item.instanceId]);
+  const ops = actionTarget ? opsOf(actionTarget) : null;
 
   const openActions = (s: SessionRowItem) => {
     setRenaming(false);
@@ -337,8 +351,10 @@ export function SessionList({
                 pinned={pinnedSessions.includes(s.sessionId)}
                 unread={unreadBySession[s.sessionId] ?? 0}
                 onSelect={() => onSelect(s.instanceId, s.sessionId)}
+                // History rows open a sheet as long as it has something to
+                // offer — archive at least; a delete needs the caller.
                 onLongPress={
-                  readOnly && !onDelete
+                  readOnly && !onDelete && !onArchive
                     ? undefined
                     : () => openActions(s)
                 }
@@ -366,7 +382,10 @@ export function SessionList({
                 {renaming
                   ? t("chat.renameSessionHint")
                   : readOnly
-                    ? t("chat.deleteSessionHint")
+                    ? // The hint describes the sheet's one destructive entry.
+                      onDelete && ops?.delete
+                      ? t("chat.deleteSessionHint")
+                      : t("chat.archiveOnlyHint")
                     : actionTarget.origin === "serve"
                       ? t("chat.closeServeSessionHint")
                       : t("chat.closeSessionHint")}
@@ -452,7 +471,7 @@ export function SessionList({
                     )}
                   </button>
                 )}
-                {!readOnly && (
+                {!readOnly && ops?.title && (
                   <button
                     onClick={openRename}
                     className="rounded-xl bg-raised px-4 py-3 text-sm font-medium text-ink ring-1 ring-inset ring-hairline hover:bg-hover active:bg-active"
@@ -479,7 +498,7 @@ export function SessionList({
                     {t("chat.closeSession")}
                   </button>
                 )}
-                {onDelete && (
+                {onDelete && ops?.delete && (
                   <button
                     onClick={() => {
                       const target = actionTarget;
