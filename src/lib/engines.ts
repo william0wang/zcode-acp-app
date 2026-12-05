@@ -1,15 +1,11 @@
-// Engines (server ADR-0040, step one). A Supported Engine is one this client
-// release offers in its picker — a subset of the hub machine's registry.
-// Every rule about which engine UI shows, and what a session of an engine may
-// do, lives here: no screen carries an engine kind of its own.
+// Engines (server ADR-0040). The hub delivers the engine catalog — which
+// engines exist, their names and whether each answered its handshake — and
+// this client keeps no list of its own: an engine registered on the hub
+// machine is offered here without a client release. Every rule about which
+// engine UI shows, and what a session of an engine may do, lives here: no
+// screen carries an engine kind of its own.
 import type { AcpInitializeResult } from "./acp";
 import type { EngineProbe, InstanceCaps } from "./types";
-
-/**
- * The engines this release lists. The hub may register more (custom agents);
- * this app does not show them yet.
- */
-export const SUPPORTED_ENGINES: readonly string[] = ["zcode", "antigravity"];
 
 /**
  * The engine every request means when it names none — and what a hub row
@@ -44,14 +40,12 @@ function defaultFirst(a: EngineProbe, b: EngineProbe): number {
 }
 
 /**
- * The catalog reduced to the engines this client offers and may pick, the
- * default engine first.
+ * The hub's catalog reduced to the engines that may be picked, the default
+ * engine first.
  */
 export function offeredEngines(engines: EngineProbe[] | null): EngineProbe[] {
   if (!engines) return [];
-  return engines
-    .filter((e) => SUPPORTED_ENGINES.includes(e.kind) && engineOffered(e))
-    .sort(defaultFirst);
+  return engines.filter((e) => engineOffered(e)).sort(defaultFirst);
 }
 
 /** What a session's bridge lets this app do with it beyond chat. */

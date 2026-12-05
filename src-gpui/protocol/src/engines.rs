@@ -1,17 +1,14 @@
-//! Engines (server ADR-0040, step one) — the Rust port of the mobile client's
-//! `src/lib/engines.ts`. A Supported Engine is one this client release offers
-//! in its picker — a subset of the hub machine's registry. Every rule about
-//! which engine UI shows, and what a session of an engine may do, lives here:
-//! no screen carries an engine kind of its own.
+//! Engines (server ADR-0040) — the Rust port of the mobile client's
+//! `src/lib/engines.ts`. The hub delivers the engine catalog — which engines
+//! exist, their names and whether each answered its handshake — and this
+//! client keeps no list of its own. Every rule about which engine UI shows,
+//! and what a session of an engine may do, lives here: no screen carries an
+//! engine kind of its own.
 
 use serde_json::Value;
 
 use crate::acp_client::AcpInitializeResult;
 use crate::hub::{EngineProbe, EngineProbeStatus};
-
-/// The engines this release lists. The hub may register more (custom agents);
-/// this app does not show them yet.
-pub const SUPPORTED_ENGINES: [&str; 2] = ["zcode", "antigravity"];
 
 /// The engine every request means when it names none — and what a hub row
 /// without `backendKind` runs.
@@ -32,14 +29,12 @@ pub fn engine_offered(kind: &str, status: EngineProbeStatus) -> bool {
         )
 }
 
-/// The catalog reduced to the engines this client offers and may pick, the
-/// default engine first (the catalog's order otherwise).
+/// The hub's catalog reduced to the engines that may be picked, the default
+/// engine first (the catalog's order otherwise).
 pub fn offered_engines(engines: &[EngineProbe]) -> Vec<EngineProbe> {
     let mut offered: Vec<EngineProbe> = engines
         .iter()
-        .filter(|e| {
-            SUPPORTED_ENGINES.contains(&e.kind.as_str()) && engine_offered(&e.kind, e.probe.status)
-        })
+        .filter(|e| engine_offered(&e.kind, e.probe.status))
         .cloned()
         .collect();
     offered.sort_by_key(|e| !is_default_engine(Some(&e.kind)));
@@ -227,9 +222,11 @@ mod tests {
     }
 
     #[test]
-    fn an_engine_is_offered_only_when_supported_and_pickable() {
-        // An error verdict, and any engine but the two this release lists,
-        // stay off.
+    fn an_engine_is_offered_when_the_hub_lists_it_and_its_verdict_lets_it_be_picked() {
+        // The hub's catalog decides what exists: a custom agent, and an engine
+        // this release has never heard of, are offered like any other — the
+        // client keeps no list of its own. Only an error verdict stays off,
+        // and the catalog's order survives behind the default engine.
         assert_eq!(
             kinds(&[
                 probe("antigravity", EngineProbeStatus::Error),
@@ -237,7 +234,7 @@ mod tests {
                 probe("claude", EngineProbeStatus::Warning),
                 probe("zcode", EngineProbeStatus::Ready),
             ]),
-            ["zcode"]
+            ["zcode", "custom:mine", "claude"]
         );
         // A warning is still pickable, and the default engine leads whatever
         // the catalog's order.

@@ -10,7 +10,6 @@ import {
   instanceCapsOf,
   offeredEngines,
   sessionOps,
-  SUPPORTED_ENGINES,
 } from "../src/lib/engines";
 import type { EngineProbe } from "../src/lib/types";
 
@@ -29,12 +28,10 @@ const noOps = { fork: false, title: false, delete: false };
 
 // --- the picker -------------------------------------------------------------
 
-test("this release offers exactly two engines", () => {
-  expect(SUPPORTED_ENGINES).toEqual(["zcode", "antigravity"]);
-});
-
-test("an engine is offered only when this release supports it and its probe lets it be picked", () => {
-  // An error verdict, and any engine but the two this release lists, stay off.
+test("an engine is offered when the hub lists it and its probe lets it be picked", () => {
+  // The hub's catalog decides what exists: a custom agent, and an engine this
+  // release has never heard of, are offered like any other — the client keeps
+  // no list of its own. Only an error verdict stays off.
   expect(
     offeredEngines([
       probe("antigravity", "error"),
@@ -42,7 +39,7 @@ test("an engine is offered only when this release supports it and its probe lets
       probe("claude", "warning"),
       probe("zcode", "ready"),
     ]).map((e) => e.kind),
-  ).toEqual(["zcode"]);
+  ).toEqual(["zcode", "custom:mine", "claude"]);
 
   // A warning is still pickable, and the default engine leads whatever the
   // catalog's order.
