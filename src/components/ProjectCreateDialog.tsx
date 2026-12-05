@@ -182,6 +182,16 @@ export function ProjectCreateDialog({ onClose }: { onClose: () => void }) {
   // The picked engine's one line under the picker: a warning says what it
   // wants, and the version rides along when the probe read one.
   const picked = offered.find((e) => e.kind === engine) ?? null;
+  // Another engine opens no terminal window: its own line replaces the two
+  // CLI hints, which would promise a window that never comes.
+  const otherEngine = picked !== null && !isDefaultEngine(picked.kind);
+  const hint = creating
+    ? otherEngine
+      ? t("projectDialog.creatingHintEngine", { engine: picked.label })
+      : t("projectDialog.creatingHint")
+    : otherEngine
+      ? t("projectDialog.hintEngine", { engine: picked.label })
+      : t("projectDialog.hint");
   const pickedDetail =
     picked && !isDefaultEngine(picked.kind)
       ? [
@@ -235,14 +245,10 @@ export function ProjectCreateDialog({ onClose }: { onClose: () => void }) {
         </div>
         {browse ? (
           <p className="truncate px-4 pt-1 font-mono text-2xs text-faint">
-            {creating ? t("projectDialog.creatingHint") : (dir?.path ?? "")}
+            {creating ? hint : (dir?.path ?? "")}
           </p>
         ) : (
-          <p className="px-4 pt-1 text-xs text-faint">
-            {creating
-              ? t("projectDialog.creatingHint")
-              : t("projectDialog.hint")}
-          </p>
+          <p className="px-4 pt-1 text-xs text-faint">{hint}</p>
         )}
 
         {offered.length > 1 && (

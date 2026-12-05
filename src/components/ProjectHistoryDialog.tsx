@@ -10,7 +10,7 @@ import type {
   HubProject,
 } from "../lib/types";
 import { fmtRelative } from "../lib/time";
-import { DEFAULT_ENGINE, offeredEngines } from "../lib/engines";
+import { DEFAULT_ENGINE, isDefaultEngine, offeredEngines } from "../lib/engines";
 import { useAppStore } from "../store/appStore";
 import { Badge } from "../ui/Badge";
 import { SessionList, useLongPress, type SessionRowItem } from "./SessionList";
@@ -26,9 +26,11 @@ import { projectName } from "./ProjectCreateDialog";
 // every project would spawn bridges for all of them.
 
 // First page of an opened project, remembered in memory: re-entering a
-// project repaints instantly instead of re-paying the serve-bridge
-// incubation. Deliberately NOT persisted — sessions churn far faster than
-// the project list, and a stale in-memory page is one back-and-forth old.
+// project repaints instantly instead of waiting out the serve-bridge
+// incubation again. The fresh fetch still runs behind the remembered page —
+// the page is as old as the app, and one shown as final kept a session closed
+// since it was remembered out of the history until a restart. Deliberately
+// NOT persisted — sessions churn far faster than the project list.
 interface CachedFirstPage {
   rows: HubHistorySession[];
   instanceId: string;
@@ -104,6 +106,9 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
   // another project): a late page must never land in the wrong list — its
   // cursor would corrupt the new project's pagination.
   const listSeq = useRef(0);
+  // Bumped by every page appended: a first page that arrives behind a
+  // remembered one must not reset a list the user has paged on.
+  const viewRev = useRef(0);
 
   // This sheet now also opens from inside a session. A post-connect failure
   // leaves activeSessionId null, so the route to InstancePicker takes over and
@@ -171,8 +176,11 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
     setLoadingMore(false);
     setSelected(workspacePath);
     setListError(null);
-    // A remembered first page paints at once — the fresh fetch only runs on
-    // a first open (its ~12s incubation is exactly what the cache skips).
+    // A remembered first page paints at once, so re-entering a project never
+    // waits on the incubation again — and the fetch below runs either way:
+    // the page is as old as the app (a session closed since it was
+    // remembered stayed missing from the history until a restart, observed
+    // live 2026-12-04 on both engines).
     const key = pageKey(workspacePath, engine);
     const hit = firstPageCache.get(key);
     if (hit) {
@@ -181,11 +189,12 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
       setRows(hit.rows);
       setInstanceId(hit.instanceId);
       setCursor(hit.cursor);
-      return;
+    } else {
+      setRows(null);
+      setCursor(null);
+      setLoadingPage(true);
     }
-    setRows(null);
-    setCursor(null);
-    setLoadingPage(true);
+    const myRev = viewRev.current;
     const client = new HubClient(profile.hubUrl, profile.token);
     try {
       // A cold project blocks ~12s while the hub incubates its serve bridge
@@ -195,7 +204,8 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
         undefined,
         engine,
       );
-      if (listSeq.current !== mySeq) return;
+      // Paged on meanwhile: the user's list stands, cursor and all.
+      if (listSeq.current !== mySeq || viewRev.current !== myRev) return;
       setRows(page.sessions);
       setInstanceId(page.instance.id);
       setCursor(page.nextCursor);
@@ -206,6 +216,8 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
       });
     } catch (e) {
       if (listSeq.current !== mySeq) return;
+      // A remembered page stays on screen when only its refresh failed.
+      if (hit) return;
       setListError(describeListError(e));
     } finally {
       if (listSeq.current === mySeq) setLoadingPage(false);
@@ -224,6 +236,8 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
       // updatedAt (an ISO string) would drop rows tied across the boundary.
       const page = await client.projectSessions(selected, cursor, engine);
       if (listSeq.current !== mySeq) return;
+      // From here the view holds more than its first page.
+      viewRev.current++;
       setRows((prev) => [...(prev ?? []), ...page.sessions]);
       setCursor(page.nextCursor);
     } catch (e) {
@@ -305,6 +319,11 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
     const ok = await deleteSession(instanceId, sessionId);
     setDeleting(null);
     if (ok) {
+      // A listing that started before this tombstone (the first page's
+      // refresh, a load-more) still holds the row: retire it — the view
+      // stands as it is, minus the row.
+      listSeq.current++;
+      setLoadingMore(false);
       setRows((prev) =>
         prev ? prev.filter((r) => r.sessionId !== sessionId) : prev,
       );
@@ -468,9 +487,13 @@ export function ProjectHistoryDialog({ onClose }: { onClose: () => void }) {
         <p className="px-4 pt-1 text-xs text-faint">
           {selected
             ? resuming
-              ? // Resume POST may incubate the project's serve bridge —
-                // same visible-terminal-window behavior as session-create.
-                t("projectDialog.creatingHint")
+              ? // Resume POST may incubate the project's serve bridge — the
+                // same wait as session-create, so the same engine-aware line.
+                isDefaultEngine(engine)
+                  ? t("projectDialog.creatingHint")
+                  : t("projectDialog.creatingHintEngine", {
+                      engine: offered.find((e) => e.kind === engine)?.label ?? engine,
+                    })
               : t("historyDialog.listHint")
             : t("historyDialog.hint")}
         </p>

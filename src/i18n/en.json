@@ -784,6 +784,8 @@
     "title": "New session",
     "hint": "Pick one of this machine's projects — a CLI session starts there",
     "creatingHint": "A terminal window opens on the desktop machine — allow ~20s",
+    "hintEngine": "Pick one of this machine's projects — a new {{engine}} session starts there",
+    "creatingHintEngine": "Starting {{engine}} on the desktop machine — usually a few seconds",
     "filter": "Filter projects",
     "loading": "Loading projects…",
     "empty": "No matching projects",

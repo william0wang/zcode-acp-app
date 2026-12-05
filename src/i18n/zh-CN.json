@@ -784,6 +784,8 @@
     "title": "新建会话",
     "hint": "选择本机的一个项目，将在其中启动 CLI 会话",
     "creatingHint": "将在桌面机打开一个终端窗口——可能需要约 20 秒",
+    "hintEngine": "选择本机的一个项目，将在其中新建 {{engine}} 会话",
+    "creatingHintEngine": "正在桌面机上启动 {{engine}}——通常只需几秒",
     "filter": "筛选项目",
     "loading": "正在加载项目…",
     "empty": "没有匹配的项目",
