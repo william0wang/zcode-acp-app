@@ -392,11 +392,40 @@ export interface OllamaUsageStats {
   windows?: OcWindowEntry[];
 }
 
+// Antigravity section (bridge 0.105): the engine's model groups and the
+// limit windows they share. The hub reads the engine CLI's own `/usage`
+// headless (no ACP surface exists for it) and turns the reported remaining
+// fraction into a used percentage.
+export interface AntigravityBucket {
+  id: string;
+  // The upstream's window word, e.g. "weekly".
+  window: string;
+  // Short row label by window ("Week"); the upstream's name for a window it
+  // has not shown before.
+  label: string;
+  usagePercent: number;
+  resetsAt?: number;
+}
+
+export interface AntigravityGroup {
+  name: string;
+  // The upstream's sentence naming the models in the group.
+  description?: string;
+  buckets: AntigravityBucket[];
+}
+
+export interface AntigravityUsageStats {
+  kind: "success" | "not_configured" | "unavailable";
+  groups?: AntigravityGroup[];
+}
+
 export interface AccountUsageStats {
   glm: GlmUsageStats;
   opencode: GoUsageStats;
   // Optional: hub payloads before bridge 0.41.0 carry no ollama section.
   ollama?: OllamaUsageStats;
+  // Optional: hub payloads before bridge 0.105.0 carry no antigravity section.
+  antigravity?: AntigravityUsageStats;
 }
 
 // available_commands_update entry (ACP AvailableCommand shape): the bridge's

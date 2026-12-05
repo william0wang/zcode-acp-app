@@ -59,7 +59,7 @@ const ok = (body: unknown): FakeResponse => ({
 
 /**
  * The shape a current bridge hub answers for /api/quota: the GLM, Opencode Go,
- * and Ollama Cloud sections.
+ * Ollama Cloud, and Antigravity sections.
  */
 function hubQuotaPayload() {
   return {
@@ -105,6 +105,24 @@ function hubQuotaPayload() {
         },
       ],
     },
+    antigravity: {
+      kind: "success",
+      groups: [
+        {
+          name: "Gemini Models",
+          description: "Models within this group: Gemini 4 Hydrogen",
+          buckets: [
+            {
+              id: "gemini-weekly",
+              window: "weekly",
+              label: "Week",
+              usagePercent: 13.8,
+              resetsAt: 1_792_300_000_000,
+            },
+          ],
+        },
+      ],
+    },
   };
 }
 
@@ -145,6 +163,67 @@ test("a configured-but-failing ollama section keeps its kind instead of vanishin
   const stats = useAppStore.getState().usageStats;
   expect(stats?.ollama?.kind).toBe("auth_error");
   expect(stats?.ollama?.windows).toBeUndefined();
+});
+
+test("the antigravity section survives the quota decode", async () => {
+  routes.push({ match: "/api/quota/dock", res: ok({ formatted: null }) });
+  routes.push({ match: "/api/quota", res: ok(hubQuotaPayload()) });
+
+  const useAppStore = await store();
+  useAppStore.getState().connectToHub({ hubUrl: "http://hub/", token: "tok" });
+  await useAppStore.getState().refreshUsageStats();
+
+  const stats = useAppStore.getState().usageStats;
+  expect(stats?.antigravity).toEqual({
+    kind: "success",
+    groups: [
+      {
+        name: "Gemini Models",
+        description: "Models within this group: Gemini 4 Hydrogen",
+        buckets: [
+          {
+            id: "gemini-weekly",
+            window: "weekly",
+            label: "Week",
+            usagePercent: 13.8,
+            resetsAt: 1_792_300_000_000,
+          },
+        ],
+      },
+    ],
+  });
+});
+
+test("a failing antigravity section keeps its kind instead of vanishing", async () => {
+  routes.push({ match: "/api/quota/dock", res: ok({ formatted: null }) });
+  routes.push({
+    match: "/api/quota",
+    res: ok({ ...hubQuotaPayload(), antigravity: { kind: "unavailable" } }),
+  });
+
+  const useAppStore = await store();
+  useAppStore.getState().connectToHub({ hubUrl: "http://hub/", token: "tok" });
+  await useAppStore.getState().refreshUsageStats();
+
+  const stats = useAppStore.getState().usageStats;
+  expect(stats?.antigravity?.kind).toBe("unavailable");
+  expect(stats?.antigravity?.groups).toBeUndefined();
+});
+
+test("a pre-0.105 hub without the antigravity section still decodes the rest", async () => {
+  const legacy = hubQuotaPayload() as Record<string, unknown>;
+  delete legacy.antigravity;
+  routes.push({ match: "/api/quota/dock", res: ok({ formatted: null }) });
+  routes.push({ match: "/api/quota", res: ok(legacy) });
+
+  const useAppStore = await store();
+  useAppStore.getState().connectToHub({ hubUrl: "http://hub/", token: "tok" });
+  await useAppStore.getState().refreshUsageStats();
+
+  const stats = useAppStore.getState().usageStats;
+  expect(stats?.antigravity).toBeUndefined();
+  expect(stats?.glm.kind).toBe("success");
+  expect(stats?.ollama?.windows).toHaveLength(2);
 });
 
 test("a pre-0.41 hub without the ollama section still decodes the older two", async () => {

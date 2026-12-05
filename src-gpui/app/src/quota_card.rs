@@ -7,7 +7,7 @@
 //! - one row implementation shared with the plan page
 //!   (`quota_page::quota_bar_row`), so the surfaces cannot drift apart;
 //! - the sections the hub reports, in the CLI card's order: GLM Coding Plan,
-//!   Opencode Go, Ollama Cloud;
+//!   Opencode Go, Ollama Cloud, Antigravity (the engine's own limits);
 //! - status prose for the non-success kinds, verbatim from the CLI card.
 //!
 //! Hidden entirely until the first read answers (TS `if (!quotaUnavailable
@@ -85,6 +85,18 @@ fn status_line(theme: &Theme, text: &str) -> AnyElement {
         .into_any_element()
 }
 
+/// A model group's name above its rows — only when the section has more than
+/// one group (TS `AntigravitySection`).
+fn group_caption(theme: &Theme, name: &str) -> AnyElement {
+    div()
+        .px(px(16.))
+        .pt(px(4.))
+        .text_size(ui_text(12.))
+        .text_color(theme.muted_foreground)
+        .child(name.to_string())
+        .into_any_element()
+}
+
 /// The provider sections (TS QuotaSection's success branch).
 fn render_sections(theme: &Theme, usage: &AccountUsageStats) -> Vec<AnyElement> {
     let mut out = Vec::new();
@@ -153,6 +165,43 @@ fn render_sections(theme: &Theme, usage: &AccountUsageStats) -> Vec<AnyElement> 
             ollama = ollama.child(status_line(theme, oc_status(&oc.kind)));
         }
         out.push(ollama.into_any_element());
+    }
+
+    // Antigravity (bridge 0.105) — the engine's own limits, one row per
+    // limit window; TS `AntigravitySection`.
+    if let Some(ag) = usage
+        .antigravity
+        .as_ref()
+        .filter(|a| a.kind != "not_configured")
+    {
+        out.push(section_label(theme, "Antigravity".to_string(), true));
+        let mut antigravity = div()
+            .id("quota-card-antigravity")
+            .test_support()
+            .flex()
+            .flex_col();
+        if ag.kind == "success" {
+            let groups = ag.groups.as_deref().unwrap_or_default();
+            for g in groups {
+                // A caption per group only when there is more than one: the
+                // rows then need saying whose they are.
+                if groups.len() > 1 {
+                    antigravity = antigravity.child(group_caption(theme, &g.name));
+                }
+                for b in &g.buckets {
+                    antigravity = antigravity.child(quota_bar_row(
+                        theme,
+                        &b.label,
+                        b.usage_percent,
+                        b.resets_at,
+                        None,
+                    ));
+                }
+            }
+        } else {
+            antigravity = antigravity.child(status_line(theme, "unavailable"));
+        }
+        out.push(antigravity.into_any_element());
     }
 
     out

@@ -1,8 +1,8 @@
-import { useEffect } from "react";
+import { Fragment, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { RefreshCw } from "lucide-react";
 import { useAppStore } from "../store/appStore";
-import type { GoWindowEntry } from "../lib/types";
+import type { AntigravityUsageStats, GoWindowEntry } from "../lib/types";
 
 // Local `MM-DD HH:MM` reset stamp — the same layout the zcode-quota CLI card
 // uses, so the app reads identically to the terminal output.
@@ -48,6 +48,11 @@ const GO_STATUS: Record<string, string> = {
 // Mirrors the CLI card's Ollama Cloud prose (cloud.ollama.ai keys).
 const OC_STATUS: Record<string, string> = {
   auth_error: "auth expired — refresh your Ollama Cloud API key",
+  unavailable: "unavailable",
+};
+// The Antigravity engine has no sign-in kind of its own here — the hub
+// answers `unavailable` when its CLI fails or is not logged in.
+const AG_STATUS: Record<string, string> = {
   unavailable: "unavailable",
 };
 
@@ -150,6 +155,41 @@ export function SectionLabel({
     >
       {title}
     </h3>
+  );
+}
+
+// The Antigravity engine's limits (bridge 0.105): one row per limit window. A
+// caption per group only when there is more than one — the rows then need
+// saying whose they are. `not_configured` (the engine's CLI is not installed
+// on the hub's machine) hides the section, like an unconfigured provider.
+function AntigravitySection({ section }: { section: AntigravityUsageStats }) {
+  if (section.kind === "not_configured") return null;
+  return (
+    <>
+      <SectionLabel title="Antigravity" divided />
+      {section.kind === "success" ? (
+        section.groups?.map((g) => (
+          <Fragment key={g.name}>
+            {(section.groups?.length ?? 0) > 1 && (
+              <p className="px-4 pt-1 text-xs text-dim">{g.name}</p>
+            )}
+            {g.buckets.map((b) => (
+              <QuotaRow
+                key={b.id}
+                label={b.label}
+                percent={b.usagePercent}
+                resetMs={b.resetsAt}
+                compact
+              />
+            ))}
+          </Fragment>
+        ))
+      ) : (
+        <p className="px-4 py-1 text-xs text-faint">
+          {AG_STATUS[section.kind] ?? AG_STATUS.unavailable}
+        </p>
+      )}
+    </>
   );
 }
 
@@ -267,6 +307,10 @@ export function QuotaSection() {
                   )}
                 </>
               )}
+
+            {usageStats.antigravity && (
+              <AntigravitySection section={usageStats.antigravity} />
+            )}
           </>
         )
       )}

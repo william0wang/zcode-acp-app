@@ -27,7 +27,8 @@
 //! - fs-listing.json           — remote/file-endpoint.ts:187-192, 245.
 //! - quota.json                — handlers/account.ts (sections),
 //!                               quota/types.ts:38-55 (QuotaItem),
-//!                               account.ts (Oc entries).
+//!                               account.ts (Oc entries),
+//!                               quota/antigravity.ts (the engine's limits).
 //! - settings-all.json         — remote/settings-endpoint.ts:631-672,
 //!                               usage snapshot from settings/usage-stats.ts:106-125.
 //! - settings-usage.json       — settings/usage-stats.ts:87-125, 161-281.
@@ -107,6 +108,11 @@
 //!     (observed live on /api/instances: `1792045487151.9006`, 2026-10-15,
 //!     desktop M1 smoke). Rust u64 fields deserialize tolerantly (fraction
 //!     truncated); pinned by `epoch_ms_fields_accept_fractional_numbers`.
+//! 14. `AccountUsageStats.antigravity` — TS optional (types.ts, hub <0.105
+//!     tolerance); the server ALWAYS sends it since 0.105 (handlers/account.ts,
+//!     quota/antigravity.ts: the engine's limits, read from its CLI's headless
+//!     `/usage`). Rust keeps it optional like `ollama`; fixtures/quota.json
+//!     carries it.
 //!
 //! ## Round-trip rule
 //!
@@ -445,8 +451,36 @@ fn workflow_gate_set_round_trip() {
 
 #[test]
 fn quota_round_trip() {
-    // Divergences #2/#3/#5 (leftPercent, optional ollama, usage detail).
+    // Divergences #2/#3/#5/#14 (leftPercent, optional ollama, usage detail,
+    // optional antigravity).
     assert_round_trip::<AccountUsageStats>("quota.json");
+}
+
+/// Divergence record #14: an older hub sends no `antigravity` section, and
+/// the section's non-success kinds carry no `groups` — the card reads the
+/// kind either way (a `not_configured` one is hidden, an `unavailable` one
+/// shows its status line).
+#[test]
+fn quota_without_antigravity_and_its_status_kinds_decode() {
+    let mut legacy: Value = serde_json::from_str(&fixture("quota.json")).expect("fixture is JSON");
+    legacy
+        .as_object_mut()
+        .expect("fixture is an object")
+        .remove("antigravity");
+    let older: AccountUsageStats =
+        serde_json::from_value(legacy).expect("an older hub's payload decodes");
+    assert!(older.antigravity.is_none());
+
+    for kind in ["not_configured", "unavailable"] {
+        let status: AccountUsageStats = serde_json::from_str(&format!(
+            r#"{{ "glm": {{"kind": "unavailable"}}, "opencode": {{"kind": "not_configured"}},
+                 "antigravity": {{"kind": "{kind}"}} }}"#
+        ))
+        .expect("a status-only antigravity section decodes");
+        let section = status.antigravity.as_ref().expect("the section is there");
+        assert_eq!(section.kind, kind);
+        assert!(section.groups.is_none());
+    }
 }
 
 // ─── workflow management ─────────────────────────────────────────────────────

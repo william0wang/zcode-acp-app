@@ -49,5 +49,23 @@
       "outputTokens": 58020,
       "window": "30d"
     }
+  },
+  "antigravity": {
+    "kind": "success",
+    "groups": [
+      {
+        "name": "Gemini Models",
+        "description": "Models within this group: Gemini 4 Hydrogen",
+        "buckets": [
+          {
+            "id": "gemini-weekly",
+            "window": "weekly",
+            "label": "Week",
+            "usagePercent": 13.80863785743713,
+            "resetsAt": 1797001953000
+          }
+        ]
+      }
+    ]
   }
 }

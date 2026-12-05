@@ -78,6 +78,8 @@ import {
 } from "./replay";
 import {
   type AccountUsageStats,
+  type AntigravityBucket,
+  type AntigravityUsageStats,
   type AttachmentDraft,
   type BackgroundState,
   type BackgroundTask,
@@ -150,6 +152,33 @@ function cacheHitRate(u: unknown): number | null {
   return denom > 0 ? Math.round((v.cachedReadTokens / denom) * 100) : null;
 }
 
+// The Antigravity section (bridge 0.105), read field by field like the rest:
+// a group without a name or a bucket without a percent has no row to render.
+function parseAntigravityStats(raw: unknown): AntigravityUsageStats {
+  const ag = (raw ?? {}) as Partial<AntigravityUsageStats>;
+  const groups = Array.isArray(ag.groups)
+    ? ag.groups
+        .filter((g) => g && typeof g.name === "string" && Array.isArray(g.buckets))
+        .map((g) => ({
+          name: g.name,
+          ...(typeof g.description === "string"
+            ? { description: g.description }
+            : {}),
+          buckets: g.buckets.filter(
+            (b) => b && typeof b.id === "string" && typeof b.usagePercent === "number",
+          ) as AntigravityBucket[],
+        }))
+    : undefined;
+  return {
+    kind: (
+      ["success", "not_configured", "unavailable"] as const
+    ).includes(ag.kind as AntigravityUsageStats["kind"])
+      ? (ag.kind as AntigravityUsageStats["kind"])
+      : "unavailable",
+    ...(groups ? { groups } : {}),
+  };
+}
+
 // Validates an account/usage_stats result into the combined GLM + Opencode
 // Go + Ollama Cloud shape; null when the payload doesn't fit (treated like a
 // failed fetch). glm/opencode stay required, ollama is optional (older hubs).
@@ -159,6 +188,7 @@ function parseUsageStats(result: unknown): AccountUsageStats | null {
     glm?: unknown;
     opencode?: unknown;
     ollama?: unknown;
+    antigravity?: unknown;
   };
   if (typeof r.glm !== "object" || r.glm === null) return null;
   if (typeof r.opencode !== "object" || r.opencode === null) return null;
@@ -217,6 +247,10 @@ function parseUsageStats(result: unknown): AccountUsageStats | null {
               : {}),
           },
         }
+      : {}),
+    // Antigravity section is optional — hubs before bridge 0.105 don't send it.
+    ...(typeof r.antigravity === "object" && r.antigravity !== null
+      ? { antigravity: parseAntigravityStats(r.antigravity) }
       : {}),
   };
 }

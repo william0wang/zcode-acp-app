@@ -4,7 +4,7 @@
 //!
 //! Server reference: `src/handlers/account.ts` (`UsageStatsResult`) plus
 //! `src/quota/types.ts` (`QuotaItem`), `src/quota/opencode-go`,
-//! `src/quota/ollama-cloud` for the section shapes.
+//! `src/quota/ollama-cloud`, `src/quota/antigravity` for the section shapes.
 //! GLM items pass through verbatim (counts, reset timestamps, per-model
 //! details); Go windows carry the countdown resolved to absolute epoch ms.
 
@@ -148,6 +148,49 @@ pub struct OllamaUsageStats {
     pub usage: Option<OcUsageDetail>,
 }
 
+/// One limit window of an Antigravity model group (bridge 0.105, server
+/// `quota/antigravity.ts`). The hub runs the engine CLI's own `/usage`
+/// headless — no ACP surface exists for these limits — and turns the
+/// reported remaining fraction into a used percentage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityBucket {
+    /// The upstream's bucket id, e.g. "gemini-weekly".
+    pub id: String,
+    /// The upstream's window word, e.g. "weekly".
+    pub window: String,
+    /// A short row label by window ("Week"); the upstream's name for a
+    /// window it has not shown before.
+    pub label: String,
+    /// Used percentage (0–100) — the upstream reports what REMAINS.
+    pub usage_percent: f64,
+    /// Epoch ms when the window refills, when the upstream names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<u64>,
+}
+
+/// One model group: its models share the group's buckets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityGroup {
+    pub name: String,
+    /// The upstream's sentence naming the models in the group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub buckets: Vec<AntigravityBucket>,
+}
+
+/// Antigravity section — `groups` present only on success (kind: success |
+/// not_configured | unavailable). `not_configured` is the engine's CLI
+/// missing on the hub's machine: omit the section.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityUsageStats {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups: Option<Vec<AntigravityGroup>>,
+}
+
 /// `/api/quota` and `account/usage_stats` result (server `UsageStatsResult`,
 /// handlers/account.ts).
 ///
@@ -161,4 +204,8 @@ pub struct AccountUsageStats {
     pub opencode: GoUsageStats,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ollama: Option<OllamaUsageStats>,
+    /// Antigravity (bridge 0.105): optional like `ollama` — an older hub
+    /// sends no such section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity: Option<AntigravityUsageStats>,
 }
