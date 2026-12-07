@@ -12581,6 +12581,9 @@ impl Driver {
                 &mut sig,
             );
             mix(sel.next_cursor.is_some() as u64, &mut sig);
+            // The engine whose history the page lists (server ADR-0040): the
+            // engine bar's highlight paints it.
+            mix(sel.engine.as_deref().map(fold_str).unwrap_or(u64::MAX), &mut sig);
         }
         // The new-session chooser: open/close plus the fields the sheet
         // paints (project identity, browse directory, the busy row).
@@ -12596,6 +12599,9 @@ impl Driver {
         );
         mix((ns.projects_error.is_some()) as u64, &mut sig);
         mix(ns.creating.as_ref().map(|c| c.len() as u64).unwrap_or(u64::MAX), &mut sig);
+        // The picked engine (server ADR-0040): the chips' highlight paints it
+        // — a pick between otherwise-idle lists must re-emit on its own.
+        mix(ns.engine.as_deref().map(fold_str).unwrap_or(u64::MAX), &mut sig);
         if let Some(b) = &ns.browse {
             mix(fold_str(&b.path), &mut sig);
             mix(b.entries.len() as u64, &mut sig);
@@ -12604,6 +12610,24 @@ impl Driver {
             mix(b.loading as u64, &mut sig);
             mix(b.error.is_some() as u64, &mut sig);
         }
+        // The engine catalog (server ADR-0040): the pickers' chips paint it,
+        // so a landing catalog must re-emit even when nothing else changed.
+        // Order matters (chips render in catalog order) — a sequential fold,
+        // unlike the commutative ones above.
+        mix(self.engines.loading as u64, &mut sig);
+        mix(self.engines.unsupported as u64, &mut sig);
+        let offered = self.offered_engines();
+        let mut engines_sig = offered.len() as u64;
+        for e in &offered {
+            engines_sig = engines_sig
+                .wrapping_mul(31)
+                .wrapping_add(fold_str(&e.kind))
+                .wrapping_add(fold_str(&e.label))
+                .wrapping_add((e.probe.status as u64).rotate_left(8))
+                .wrapping_add(e.probe.version.as_deref().map(fold_str).unwrap_or(u64::MAX))
+                .wrapping_add(e.probe.message.as_deref().map(fold_str).unwrap_or(u64::MAX));
+        }
+        mix(engines_sig, &mut sig);
         // The config surfaces: page open/close, snapshot identity (the
         // hub's collectedAt changes every collect), the state flags, and the
         // notice/pending-restart pair.
@@ -15196,6 +15220,58 @@ mod tests {
             d.new_session.engine, None,
             "a withdrawn engine is not created on"
         );
+    }
+
+    /// A pick (and a landing catalog) must reach the paint: the chooser's
+    /// engine fields ride the snapshot fingerprint, so `emit_if_changed`
+    /// re-emits on a pick even between idle lists — the chips' highlight
+    /// moves on the click, not on the next unrelated event (reported: the
+    /// new-session sheet's agent switch rarely showed at all).
+    #[test]
+    fn a_new_session_engine_pick_re_emits_the_snapshot() {
+        use protocol::hub::EngineProbeStatus::Ready;
+        let (mut d, mut ev_rx) = driver_with_events();
+        d.new_session.open = true;
+        d.emit_if_changed();
+        let _ = snapshot_of(&mut ev_rx);
+
+        engines_loaded(
+            &mut d,
+            Ok(Some(engine_catalog(&[
+                ("antigravity", Ready),
+                ("zcode", Ready),
+            ]))),
+        );
+        d.emit_if_changed();
+        let snap = snapshot_of(&mut ev_rx);
+        assert_eq!(
+            snap.engines.offered.len(),
+            2,
+            "the landing catalog paints the chips"
+        );
+
+        d.handle_cmd(
+            super::UiCommand::NewSessionPickEngine {
+                engine: Some("antigravity".to_string()),
+            },
+            0,
+        );
+        d.emit_if_changed();
+        let snap = snapshot_of(&mut ev_rx);
+        assert_eq!(
+            snap.new_session.and_then(|ns| ns.engine),
+            Some("antigravity".to_string()),
+            "the pick rides its own emission, not the next event's"
+        );
+
+        d.handle_cmd(
+            super::UiCommand::NewSessionPickEngine { engine: None },
+            0,
+        );
+        d.emit_if_changed();
+        let snap = snapshot_of(&mut ev_rx);
+        assert_eq!(snap.new_session.and_then(|ns| ns.engine), None);
+        assert!(ev_rx.try_recv().is_err(), "an idle driver does not re-emit");
     }
 
     /// The chooser picks only an engine that may be picked right now, the
