@@ -18,7 +18,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{AnyElement, div, px};
 use gpui_kit::component::Theme;
 use gpui_kit::*;
-use protocol::quota::AccountUsageStats;
+use protocol::quota::{AccountUsageStats, AntigravityGroup};
 use rust_i18n::t;
 
 use crate::local_time::fmt_stamp;
@@ -95,6 +95,22 @@ fn group_caption(theme: &Theme, name: &str) -> AnyElement {
         .text_color(theme.muted_foreground)
         .child(name.to_string())
         .into_any_element()
+}
+
+/// The card reads the Gemini family only — the third-party group ("Claude
+/// and GPT models") shares the same windows and is noise on the quota card.
+/// An upstream rename that matches nothing keeps everything: better all
+/// groups than an empty section.
+fn gemini_groups(groups: &[AntigravityGroup]) -> Vec<&AntigravityGroup> {
+    let gemini: Vec<_> = groups
+        .iter()
+        .filter(|g| g.name.to_lowercase().contains("gemini"))
+        .collect();
+    if gemini.is_empty() {
+        groups.iter().collect()
+    } else {
+        gemini
+    }
 }
 
 /// The provider sections (TS QuotaSection's success branch).
@@ -181,8 +197,8 @@ fn render_sections(theme: &Theme, usage: &AccountUsageStats) -> Vec<AnyElement> 
             .flex()
             .flex_col();
         if ag.kind == "success" {
-            let groups = ag.groups.as_deref().unwrap_or_default();
-            for g in groups {
+            let groups = gemini_groups(ag.groups.as_deref().unwrap_or_default());
+            for g in &groups {
                 // A caption per group only when there is more than one: the
                 // rows then need saying whose they are.
                 if groups.len() > 1 {
@@ -246,4 +262,41 @@ pub(crate) fn render_quota_drawer_body(view: &QuotaCardView, theme: &Theme) -> A
         );
     }
     body.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use protocol::quota::{AntigravityBucket, AntigravityGroup};
+
+    use super::gemini_groups;
+
+    fn group(name: &str) -> AntigravityGroup {
+        AntigravityGroup {
+            name: name.to_string(),
+            description: None,
+            buckets: vec![AntigravityBucket {
+                id: format!("{}-weekly", name.to_lowercase()),
+                window: "weekly".to_string(),
+                label: "Week".to_string(),
+                usage_percent: 0.,
+                resets_at: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn keeps_the_gemini_family_and_drops_the_third_party_group() {
+        let all = vec![group("Gemini Models"), group("Claude and GPT models")];
+        let kept = gemini_groups(&all);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].name, "Gemini Models");
+    }
+
+    #[test]
+    fn keeps_every_group_when_none_of_them_is_gemini() {
+        let all = vec![group("Claude and GPT models")];
+        let kept = gemini_groups(&all);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].name, "Claude and GPT models");
+    }
 }

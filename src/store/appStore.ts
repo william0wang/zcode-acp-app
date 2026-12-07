@@ -152,22 +152,33 @@ function cacheHitRate(u: unknown): number | null {
   return denom > 0 ? Math.round((v.cachedReadTokens / denom) * 100) : null;
 }
 
+// The card reads the Gemini family only — the third-party group ("Claude and
+// GPT models") shares the same windows and is noise on the quota card. An
+// upstream rename that matches nothing keeps everything: better all groups
+// than an empty section.
+function keepGeminiGroups<T extends { name: string }>(groups: T[]): T[] {
+  const gemini = groups.filter((g) => g.name.toLowerCase().includes("gemini"));
+  return gemini.length > 0 ? gemini : groups;
+}
+
 // The Antigravity section (bridge 0.105), read field by field like the rest:
 // a group without a name or a bucket without a percent has no row to render.
 function parseAntigravityStats(raw: unknown): AntigravityUsageStats {
   const ag = (raw ?? {}) as Partial<AntigravityUsageStats>;
   const groups = Array.isArray(ag.groups)
-    ? ag.groups
-        .filter((g) => g && typeof g.name === "string" && Array.isArray(g.buckets))
-        .map((g) => ({
-          name: g.name,
-          ...(typeof g.description === "string"
-            ? { description: g.description }
-            : {}),
-          buckets: g.buckets.filter(
-            (b) => b && typeof b.id === "string" && typeof b.usagePercent === "number",
-          ) as AntigravityBucket[],
-        }))
+    ? keepGeminiGroups(
+        ag.groups
+          .filter((g) => g && typeof g.name === "string" && Array.isArray(g.buckets))
+          .map((g) => ({
+            name: g.name,
+            ...(typeof g.description === "string"
+              ? { description: g.description }
+              : {}),
+            buckets: g.buckets.filter(
+              (b) => b && typeof b.id === "string" && typeof b.usagePercent === "number",
+            ) as AntigravityBucket[],
+          })),
+      )
     : undefined;
   return {
     kind: (

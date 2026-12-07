@@ -194,6 +194,43 @@ test("the antigravity section survives the quota decode", async () => {
   });
 });
 
+test("the antigravity card keeps the Gemini family only — the third-party group is dropped", async () => {
+  routes.push({ match: "/api/quota/dock", res: ok({ formatted: null }) });
+  routes.push({
+    match: "/api/quota",
+    res: ok({
+      ...hubQuotaPayload(),
+      antigravity: {
+        kind: "success",
+        groups: [
+          ...hubQuotaPayload().antigravity.groups,
+          {
+            name: "Claude and GPT models",
+            description: "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+            buckets: [
+              {
+                id: "3p-weekly",
+                window: "weekly",
+                label: "Week",
+                usagePercent: 0,
+                resetsAt: 1_792_400_000_000,
+              },
+            ],
+          },
+        ],
+      },
+    }),
+  });
+
+  const useAppStore = await store();
+  useAppStore.getState().connectToHub({ hubUrl: "http://hub/", token: "tok" });
+  await useAppStore.getState().refreshUsageStats();
+
+  const groups = useAppStore.getState().usageStats?.antigravity?.groups;
+  expect(groups).toHaveLength(1);
+  expect(groups?.[0]?.name).toBe("Gemini Models");
+});
+
 test("a failing antigravity section keeps its kind instead of vanishing", async () => {
   routes.push({ match: "/api/quota/dock", res: ok({ formatted: null }) });
   routes.push({
