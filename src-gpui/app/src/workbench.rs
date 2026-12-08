@@ -7800,20 +7800,19 @@ impl Workbench {
             .filter(|&count| count > 0)
         {
             // Idle foreground, work still going in the background (V2): no
-            // stop button — a compact count badge leads to the background page.
+            // stop button — the count leads to the background page instead.
+            // Spelled out, not a bare number: the status bar's segment sums
+            // every tab, so this is the one count that names its own session.
             let wb = cx.entity();
-            let tip = crate::i18n::fill(
-                &t!("chat.activityBackgroundCount"),
-                &[("count", &count.to_string())],
-            );
             controls = controls.child(
                 Button::new("composer-background")
                     .ghost()
                     .small()
-                    .compact()
                     .icon(KitIconName::Terminal)
-                    .label(count.to_string())
-                    .tooltip(tip)
+                    .label(crate::i18n::fill(
+                        &t!("chat.activityBackgroundCount"),
+                        &[("count", &count.to_string())],
+                    ))
                     .on_click(move |_, _, cx| {
                         wb.update(cx, |this, cx| this.open_background_panel(cx));
                     }),
@@ -14473,7 +14472,9 @@ mod ui_tests {
     }
 
     #[gpui_kit::test]
-    fn composer_background_hides_at_zero_and_is_compact_when_live(cx: &mut TestAppContext) {
+    fn composer_background_hides_at_zero_and_spells_out_its_count_when_live(
+        cx: &mut TestAppContext,
+    ) {
         use protocol::background::{BackgroundTask, TaskStatus, TerminalTask};
 
         let _windows = super::window_test_lock();
@@ -14518,7 +14519,10 @@ mod ui_tests {
                 "composer-background must stay hidden when no tasks are live"
             );
 
-            // Live tasks present -> compact button appears right next to composer.
+            // Live tasks present -> the badge appears right next to the composer
+            // and spells its count out ("1 in background"), not a bare number:
+            // the status bar's segment sums every tab, so this is the one count
+            // that names its own session.
             view.background.push(BackgroundTask::Terminal(TerminalTask {
                 terminal_id: "t_live".to_string(),
                 title: "cargo test".to_string(),
@@ -14539,9 +14543,10 @@ mod ui_tests {
             window.draw(cx).clear(cx);
             let btn = window.find("composer-background");
             assert!(btn.visible());
+            // A bare count badge stays under 72px.
             assert!(
-                btn.bounds().size.width < px(72.),
-                "compact count badge should stay narrow, got {:?}",
+                btn.bounds().size.width >= px(72.),
+                "the badge must spell out its count, not show a bare number, got width {:?}",
                 btn.bounds().size.width
             );
         })
