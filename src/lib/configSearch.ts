@@ -29,6 +29,7 @@ export const CONFIG_SEARCH_ROWS: ConfigSearchRow[] = [
   { id: "agents", key: "zconfig.agents" },
   { id: "usage", key: "zconfig.usage" },
   { id: "backups", key: "zconfig.backups" },
+  { id: "maintenance", key: "zconfig.maintenance" },
   { id: "appUpdate", key: "zconfig.appUpdate" },
   { id: "workflows", key: "zconfig.workflows" },
   { id: "gate", key: "zconfig.workflowGate" },

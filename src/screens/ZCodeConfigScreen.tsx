@@ -14,6 +14,7 @@ import {
   Search,
   Sparkles,
   Workflow,
+  Wrench,
 } from "lucide-react";
 import {
   filterConfigRows,
@@ -33,6 +34,7 @@ import { BackupsPage } from "./config/BackupsPage";
 import { AppUpdatePage } from "./config/AppUpdatePage";
 import { WorkflowsPage } from "./config/WorkflowsPage";
 import { SystemStatusPage } from "./config/SystemStatusPage";
+import { MaintenancePage } from "./config/MaintenancePage";
 
 // The independent configuration entry (ADR-0009): a full-screen list of the
 // machine's ZCode configuration sections, each opening its own full-screen
@@ -87,6 +89,7 @@ export function ZCodeConfigScreen() {
   if (section === "quota") return <QuotaPage />;
   if (section === "usage") return <UsagePage />;
   if (section === "backups") return <BackupsPage />;
+  if (section === "maintenance") return <MaintenancePage />;
   if (section === "appUpdate") return <AppUpdatePage />;
   if (section === "workflows") return <WorkflowsPage />;
   // No list entry above: machine health is not ZCode configuration — the
@@ -146,6 +149,12 @@ export function ZCodeConfigScreen() {
       icon: Archive,
       title: t("zconfig.backups"),
       hint: t("zconfig.backupsHint"),
+    },
+    {
+      id: "maintenance",
+      icon: Wrench,
+      title: t("zconfig.maintenance"),
+      hint: t("zconfig.maintenanceHint"),
     },
     {
       id: "appUpdate",

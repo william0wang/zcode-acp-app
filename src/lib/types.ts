@@ -135,6 +135,22 @@ export interface HubHistoryPage {
   nextCursor: HubHistoryCursor | null;
 }
 
+/**
+ * POST /api/maintenance/orphan-archives — the task-index sweep for rows whose
+ * session data the backend no longer has. `removed` is a count in both modes
+ * (what WOULD go on a dry run); `kept` carries the backend's own verdict
+ * reason for rows it left alone, `skipped` the rows it never got to judge
+ * (no serve bridge, no answer).
+ */
+export interface OrphanSweepResult {
+  ok: boolean;
+  dryRun: boolean;
+  checked: number;
+  removed: number;
+  kept: Array<{ id: string; reason: string }>;
+  skipped: Array<{ id: string; reason: string }>;
+}
+
 export interface ConnectionProfile {
   hubUrl: string;
   token: string;

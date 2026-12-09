@@ -63,6 +63,10 @@ describe("config search matcher", () => {
     // The gate row is a fixed row and searchable like any section.
     expect(ids("开关")).toContain("gate");
     expect(ids("switch")).toContain("gate");
+    // So is the maintenance entry — an unlisted row can never be found.
+    expect(ids("maintenance")).toContain("maintenance");
+    expect(ids("维护")).toContain("maintenance");
+    expect(ids("weihu")).toContain("maintenance");
   });
 
   it("an empty query lists every row and a miss lists none", () => {

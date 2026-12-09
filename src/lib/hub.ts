@@ -14,6 +14,7 @@ import type {
   HubUpgradeResult,
   McpServerUpsert,
   ModelUpsert,
+  OrphanSweepResult,
   ResetCardStatus,
   SessionIntent,
   SettingsAll,
@@ -384,6 +385,29 @@ export class HubClient {
       `/api/instances/${instanceId}/sessions/${encodeURIComponent(sessionId)}/delete`,
       "POST",
     );
+  }
+
+  /**
+   * Sweeps the task index for rows whose session data the backend no longer
+   * has (hub ≥0.112). The desktop App's archive management cannot remove
+   * those — its preview answers `not-found` and upstream has no "bytes are
+   * gone, drop the index row" path — so this route is the way out.
+   *
+   * The hub asks one serve bridge for a read-only liveness verdict and only
+   * removes rows the backend called dead; nothing of the conversation is
+   * touched. `dryRun` reports what would go without deleting. `includeLive`
+   * widens the sweep past archived rows to visible ones as well.
+   *
+   * One request covers the whole scope, and a batch of proven-gone rows can
+   * still run a slow backend scan — hence the long timeout.
+   */
+  async sweepOrphanArchives(
+    opts: { dryRun?: boolean; includeLive?: boolean } = {},
+  ): Promise<OrphanSweepResult> {
+    const res = await this.fetch("/api/maintenance/orphan-archives", "POST", opts, {
+      timeoutMs: 300_000,
+    });
+    return (await res.json()) as OrphanSweepResult;
   }
 
   /**

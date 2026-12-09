@@ -13,6 +13,7 @@ import type {
   HookEntryPatch,
   McpServerUpsert,
   ModelUpsert,
+  OrphanSweepResult,
   ResetCardStatus,
   SettingsAll,
   SettingsPlatformUsage,
@@ -36,6 +37,7 @@ export type ConfigSection =
   | "usage"
   | "usagePlatform"
   | "backups"
+  | "maintenance"
   | "appUpdate"
   | "workflows"
   | "system";
@@ -143,6 +145,12 @@ export interface ConfigSliceState {
   configSystemStatsError: string | null;
   configSystemStatsSupported: boolean;
   configSystemStatsLoading: boolean;
+  // Last orphan-index sweep result, the scope it was produced with
+  // (`includeLive`), and whether one is in flight. The maintenance page
+  // reads all three; a null result means "not run yet".
+  configOrphanSweep: OrphanSweepResult | null;
+  configOrphanSweepLive: boolean;
+  configOrphanSweepBusy: boolean;
 }
 
 export interface ConfigSliceActions {
@@ -171,6 +179,16 @@ export interface ConfigSliceActions {
     write: () => Promise<Effect | undefined>,
     reload?: ConfigSection[],
   ) => Promise<boolean>;
+  /**
+   * Sweeps the task index for rows whose bytes are gone (see
+   * `HubClient.sweepOrphanArchives`). `dryRun` reports without deleting; the
+   * page runs that first and only then offers the real pass. Returns false on
+   * failure (the notice carries the reason).
+   */
+  sweepOrphanArchives: (opts?: {
+    dryRun?: boolean;
+    includeLive?: boolean;
+  }) => Promise<boolean>;
   // ---- configuration writes ----
   //
   // Thin wrappers over the hub routes so a screen never builds a HubClient or
@@ -320,6 +338,9 @@ export const configSliceState: ConfigSliceState = {
   configSystemStatsError: null,
   configSystemStatsSupported: true,
   configSystemStatsLoading: false,
+  configOrphanSweep: null,
+  configOrphanSweepLive: false,
+  configOrphanSweepBusy: false,
   appUpdateInstall: null,
   resetCards: null,
   resetProviderId: null,
@@ -597,6 +618,28 @@ export function createConfigSlice(
         get().notify(
           `${label} failed: ${describeHubError(e)}`,
         );
+        return false;
+      }
+    },
+
+    sweepOrphanArchives: async (opts) => {
+      const client = hub();
+      if (!client) {
+        get().notify(`sweep failed: ${notConnectedMessage()}`);
+        return false;
+      }
+      set({ configOrphanSweepBusy: true });
+      try {
+        const result = await client.sweepOrphanArchives(opts);
+        set({
+          configOrphanSweep: result,
+          configOrphanSweepLive: opts?.includeLive === true,
+          configOrphanSweepBusy: false,
+        });
+        return true;
+      } catch (e) {
+        set({ configOrphanSweepBusy: false });
+        get().notify(`sweep failed: ${describeHubError(e)}`);
         return false;
       }
     },

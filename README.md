@@ -46,7 +46,7 @@ Shared by every surface:
   with a line-windowed text viewer, image preview, and a download fallback
 - Configuration pages for the machine: models, usage statistics, plan quota and
   its reset cards, system status, skills, MCP servers, hooks, subagents,
-  backups, dynamic workflows, and app updates
+  backups, index maintenance, dynamic workflows, and app updates
 - Plan-quota allowance windows with reset cards, and the account's usage
   statistics
 - Reconnect with replay catch-up; transient drops stay quiet

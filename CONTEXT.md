@@ -179,9 +179,9 @@ screens are independent of any session.
 **Configuration Screen**:
 The full-screen section of the app that manages the machine's ZCode
 configuration: models, skills, MCP servers, hooks, subagents, plan quota with
-its reset cards, usage statistics, config backups and app updates. Reached
-from the settings panel and from the instance picker; its sections are
-themselves full-screen pages, not rows in one long list.
+its reset cards, usage statistics, config backups, index maintenance and app
+updates. Reached from the settings panel and from the instance picker; its
+sections are themselves full-screen pages, not rows in one long list.
 _Avoid_: settings page, admin panel
 
 **Effect Class**:
