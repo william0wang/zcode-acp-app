@@ -29,13 +29,25 @@ pub(crate) fn paused_reason_label(pause_reason: Option<&str>) -> String {
     }
 }
 
+/// A message's text as ONE line: line breaks fold into single spaces, so a
+/// `truncate()` row clips it. `truncate` cuts a long line but keeps hard
+/// newlines — a queued message pasted with line breaks painted every line
+/// and grew the composer past the window (observed 2026-12-09).
+pub(crate) fn one_line(text: &str) -> String {
+    text.split(|c| c == '\n' || c == '\r')
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Display text for a server queue item: a queued `/compact` maintenance
 /// intent shows a localized label instead of raw command text.
 pub(crate) fn queue_item_label(item: &ServerQueueItem) -> String {
     if item.kind.as_deref() == Some("compact") {
         t!("chat.queueCompactItem").into_owned()
     } else {
-        item.text.clone().unwrap_or_default()
+        one_line(item.text.as_deref().unwrap_or_default())
     }
 }
 
@@ -225,7 +237,7 @@ pub(crate) fn render_held_queue_dialog(
 
 #[cfg(test)]
 mod tests {
-    use super::{paused_reason_label, queue_item_label};
+    use super::{one_line, paused_reason_label, queue_item_label};
     use protocol::session::ServerQueueItem;
     use rust_i18n::t;
 
@@ -278,5 +290,17 @@ mod tests {
             attachments_count: 0,
         };
         assert_eq!(queue_item_label(&text), "hello");
+    }
+
+    /// A message pasted with line breaks reads as one line: breaks and blank
+    /// lines fold into single spaces, and every other character is kept.
+    #[test]
+    fn one_line_folds_line_breaks() {
+        assert_eq!(
+            one_line("第 0 行\n第 1 行\r\n\r\n  第 3 行  \n"),
+            "第 0 行 第 1 行 第 3 行"
+        );
+        assert_eq!(one_line("a  b\tc\u{3000}d"), "a  b\tc\u{3000}d");
+        assert_eq!(one_line(""), "");
     }
 }

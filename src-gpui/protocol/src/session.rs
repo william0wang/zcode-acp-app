@@ -473,6 +473,18 @@ impl PromptRequest {
     }
 }
 
+/// A prompt of ours on the wire that was sent behind a running turn. It
+/// paints as a queue row — never as a transcript message — until the bridge's
+/// answer places it: `queued` / `guided` hands it to the server queue view,
+/// `started` makes it the turn's user message.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SendingPrompt {
+    /// The id the transcript bubble carries once the answer says `started`
+    /// (the request's [`PromptRequest::bubble_id`]).
+    pub id: String,
+    pub draft: PromptDraft,
+}
+
 /// Per-session display state (session-list badges). Not persisted: after a
 /// reconnect other sessions read as idle until the next snapshot.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -540,6 +552,10 @@ pub enum ForceSendRefusal {
     NoSession,
     /// Neither the outbox nor the server queue holds anything to send.
     EmptyQueue,
+    /// The server queue holds a waiting item, but upstream refuses to send it
+    /// past the running turn (`guard.queuePromotionBusy` — the relay's queue
+    /// puts nothing before a turn that runs). It goes out once the turn ends.
+    SendNowRefused,
     /// A replay/reconcile is in flight: there is no turn to interrupt and
     /// the load's own settle flushes the queue.
     Replaying,
@@ -753,6 +769,11 @@ pub struct SessionCore {
     /// a second prompt sent before the first answer lands is still owed its
     /// own answer (the id adoption that merges the bridge's echo).
     in_flight_prompts: Vec<String>,
+    /// Prompts of ours on the wire that were sent behind a running turn
+    /// ([`SendingPrompt`]), per session in send order: they paint as queue
+    /// rows, never as transcript messages, until their answer places them.
+    /// Not the outbox — nothing can edit, discard or re-send these.
+    sending_prompts: HashMap<String, Vec<SendingPrompt>>,
     /// Armed by the rewind result handler while its post-ack `session/load`
     /// is in flight; stamped into `rewind_mark` (at the message count the
     /// reload produced) when that load lands, dropped if it fails.
@@ -1493,14 +1514,20 @@ impl SessionCore {
         self.set_queue(sid, queue);
     }
 
-    /// Inserts the optimistic user bubble (the bridge echoes an inserted
-    /// user message as a whole `user_message` under the backend's id — the
-    /// answer's `messageId` is adopted onto this bubble so the echo merges)
-    /// and puts the prompt on the wire. Always a NEW message: two prompts
-    /// sent back-to-back are two turns even when the first produced no
-    /// assistant output before the outbox flushed — appending to the
-    /// previous user bubble merged them into one and garbled the
-    /// transcript.
+    /// Puts the prompt on the wire and shows it where its answer will find
+    /// it. Into an idle session that is the optimistic user bubble (the
+    /// bridge echoes an inserted user message as a whole `user_message` under
+    /// the backend's id — the answer's `messageId` is adopted onto this bubble
+    /// so the echo merges). Behind a running turn the input joins the server
+    /// queue or the running turn (upstream decides): nothing is painted in the
+    /// transcript — the draft waits in the queue tray as a sending row, and
+    /// only an answer of `started` (the old turn ended before the insertion)
+    /// makes it a message (observed 2026-12-09: the bubble sat in the
+    /// conversation right beside the queue row, reading as sent). Always a
+    /// NEW message: two prompts sent back-to-back are two turns even when the
+    /// first produced no assistant output before the outbox flushed —
+    /// appending to the previous user bubble merged them into one and
+    /// garbled the transcript.
     fn run_prompt(&mut self, now_ms: u64, draft: PromptDraft, meta: PromptMeta) {
         let sid = match &self.active_session_id {
             Some(s) => s.clone(),
@@ -1509,19 +1536,6 @@ impl SessionCore {
         if !self.conn_open || self.loading_session {
             return;
         }
-        let mut msg = self.factory.new_message(ChatRole::User, now_ms);
-        let bubble_id = msg.id.clone();
-        if !draft.text.is_empty() {
-            append_text(&mut msg, &draft.text);
-        }
-        for img in &draft.images {
-            // Display form is the data URL; the wire block stays base64.
-            msg.parts.push(ChatPart::Image {
-                image: format!("data:{};base64,{}", img.mime_type, img.data),
-            });
-        }
-        self.messages.push(msg);
-
         let mut prompt: Vec<Value> = Vec::new();
         if !draft.text.is_empty() {
             prompt.push(json!({ "type": "text", "text": draft.text }));
@@ -1533,6 +1547,26 @@ impl SessionCore {
                 "mimeType": img.mime_type,
             }));
         }
+        // Upstream's own routing is the better witness where it is known.
+        let behind_turn = self.is_running
+            || matches!(
+                self.routing_of(&sid),
+                InputRouting::Enqueue | InputRouting::Guide
+            );
+        let msg = self.drafted_message(now_ms, &draft, None);
+        let bubble_id = msg.id.clone();
+        if behind_turn {
+            self.sending_prompts
+                .entry(sid.clone())
+                .or_default()
+                .push(SendingPrompt {
+                    id: bubble_id.clone(),
+                    draft,
+                });
+        } else {
+            self.messages.push(msg);
+        }
+
         // Sent into an idle session, this prompt starts the turn that
         // follows — this client's own turn from here until the session's
         // idle snapshot.
@@ -1550,6 +1584,52 @@ impl SessionCore {
             bubble_id,
             meta,
         }));
+    }
+
+    /// The transcript row of a prompt draft — its text and display-form
+    /// images — under the backend's `id` when it already has one.
+    fn drafted_message(
+        &mut self,
+        now_ms: u64,
+        draft: &PromptDraft,
+        id: Option<&str>,
+    ) -> ChatMessage {
+        let mut msg = self.factory.new_message(ChatRole::User, now_ms);
+        if let Some(id) = id {
+            msg.id = id.to_owned();
+            msg.mid = Some(id.to_owned());
+        }
+        if !draft.text.is_empty() {
+            append_text(&mut msg, &draft.text);
+        }
+        for img in &draft.images {
+            // Display form is the data URL; the wire block stays base64.
+            msg.parts.push(ChatPart::Image {
+                image: format!("data:{};base64,{}", img.mime_type, img.data),
+            });
+        }
+        msg
+    }
+
+    /// The prompts of `session_id` still on the wire behind a running turn,
+    /// in send order (the rows the queue tray shows as sending).
+    pub fn sending_prompts(&self, session_id: &str) -> &[SendingPrompt] {
+        self.sending_prompts
+            .get(session_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Takes the sending prompt `bubble_id` off `session_id`'s rows: its
+    /// answer placed it. `None` when it was not waiting there.
+    fn take_sending(&mut self, session_id: &str, bubble_id: &str) -> Option<SendingPrompt> {
+        let prompts = self.sending_prompts.get_mut(session_id)?;
+        let at = prompts.iter().position(|p| p.id == bubble_id)?;
+        let prompt = prompts.remove(at);
+        if prompts.is_empty() {
+            self.sending_prompts.remove(session_id);
+        }
+        Some(prompt)
     }
 
     /// Whether this prompt response belongs to the prompt the core is
@@ -1737,6 +1817,10 @@ impl SessionCore {
         let delivery = result
             .pointer("/_meta/zcode/delivery")
             .and_then(Value::as_str);
+        let message_id = result
+            .get("messageId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty());
         let joined = delivery == Some("queued") || delivery == Some("guided");
         if joined {
             // The input started no turn of its own: a prompt that had this
@@ -1745,6 +1829,8 @@ impl SessionCore {
                 self.own_turns.remove(&req.session_id);
             }
             self.messages.retain(|m| m.id != req.bubble_id);
+            // The server queue view shows it from here.
+            self.take_sending(&req.session_id, &req.bubble_id);
             if self.active_session_id.as_deref() == Some(req.session_id.as_str())
                 && !self
                     .session_states
@@ -1762,11 +1848,20 @@ impl SessionCore {
             // The input started the session's turn — this client's own,
             // whatever the session looked like when it was sent.
             self.own_turns.insert(req.session_id.clone());
-            if let Some(message_id) = result
-                .get("messageId")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-            {
+            // Sent behind a running turn, so nothing was painted — and the
+            // input started a turn after all (the old one ended between our
+            // snapshot and the insertion): it is that turn's user message.
+            // What already arrived lands first — the bridge's echo included,
+            // which rides the coalescing batch and may have opened the row.
+            if let Some(sending) = self.take_sending(&req.session_id, &req.bubble_id) {
+                self.flush_update_batch(now_ms);
+                let echoed = message_id.is_some_and(|id| self.messages.iter().any(|m| m.id == id));
+                if !echoed {
+                    let msg = self.drafted_message(now_ms, &sending.draft, message_id);
+                    self.messages.push(msg);
+                }
+            }
+            if let Some(message_id) = message_id {
                 if self.messages.iter().any(|m| m.id == req.bubble_id) {
                     // The bridge initiates its echo before it answers, so the
                     // echo can be applied first (it rides the coalescing batch):
@@ -1789,7 +1884,7 @@ impl SessionCore {
         }
     }
 
-    /// The prompt request failed. A transport failure ("connection closed" /
+    /// The prompt response failed. A transport failure ("connection closed" /
     /// "connection not open") keeps the drop-and-replay behavior — the turn
     /// may have run, and re-sending could duplicate it. Any other failure
     /// means the turn never ran: the optimistic bubble is retracted and the
@@ -1809,6 +1904,9 @@ impl SessionCore {
         // force-send deliberately skipped it) nor settles the newer turn.
         let req = req.filter(|r| self.owns_in_flight_prompt(r))?;
         let may_start = self.retire_in_flight_prompt(req);
+        // Its answer landed: a row that waited as sending stops waiting —
+        // the draft is back in the outbox below, or the replay rebuilds.
+        self.take_sending(&req.session_id, &req.bubble_id);
         if is_transport_error(&error.0) {
             // The reconnect replay rebuilds the truth; the draft is NOT
             // re-queued (a re-send could duplicate it).
@@ -1858,8 +1956,7 @@ impl SessionCore {
                     .find(|item| item.at_rest() && !item.edit_locked)
                     .map(|item| item.queue_item_id.clone())
             });
-            let Some(queue_item_id) = item.filter(|_| self.queue_allows(&sid, "sendQueuedNow"))
-            else {
+            let Some(queue_item_id) = item else {
                 return ForceSendOutcome::Refused(ForceSendRefusal::EmptyQueue);
             };
             if !self.conn_open {
@@ -1867,6 +1964,13 @@ impl SessionCore {
             }
             if self.loading_session {
                 return ForceSendOutcome::Refused(ForceSendRefusal::Replaying);
+            }
+            // An item waits, but upstream will not send it past the running
+            // turn (the relay's queue: `guard.queuePromotionBusy`). Not an
+            // empty queue — that notice read as "the message already went
+            // out" while it was still waiting (observed 2026-12-09).
+            if !self.queue_allows(&sid, "sendQueuedNow") {
+                return ForceSendOutcome::Refused(ForceSendRefusal::SendNowRefused);
             }
             self.outbox.push(WireRequest::QueueCommand {
                 session_id: sid,
@@ -1992,6 +2096,7 @@ impl SessionCore {
         // flush below is about to start.
         self.local_prompt_active = false;
         self.in_flight_prompts.clear();
+        self.sending_prompts.clear();
         self.turn_starter_prompts.clear();
         if self.is_running {
             self.is_running = false;
@@ -2438,6 +2543,7 @@ impl SessionCore {
         self.pending_rewind_mark = None;
         self.local_prompt_active = false;
         self.in_flight_prompts.clear();
+        self.sending_prompts.clear();
         self.turn_starter_prompts.clear();
         self.turn_ended_while_local.clear();
         self.own_turns.clear();
@@ -2511,6 +2617,7 @@ impl SessionCore {
         // says whether a turn runs — not whose it is.
         self.local_prompt_active = false;
         self.in_flight_prompts.clear();
+        self.sending_prompts.clear();
         self.turn_starter_prompts.clear();
         self.turn_ended_while_local.clear();
         self.own_turns.clear();
@@ -2776,6 +2883,7 @@ impl SessionCore {
         self.pending_rewind_mark = None;
         self.local_prompt_active = false;
         self.in_flight_prompts.clear();
+        self.sending_prompts.clear();
         self.turn_starter_prompts.clear();
         self.own_turns.clear();
         self.disarm_force_send_stall();
@@ -3311,6 +3419,14 @@ mod tests {
             .unwrap_or_default()
     }
 
+    /// The texts of the prompts still on the wire behind a running turn.
+    fn sending_texts(core: &SessionCore, sid: &str) -> Vec<String> {
+        core.sending_prompts(sid)
+            .iter()
+            .map(|p| p.draft.text.clone())
+            .collect()
+    }
+
     fn usage_cached() -> Value {
         json!({
             "totalTokens": 10500,
@@ -3617,6 +3733,106 @@ mod tests {
         assert!(core.own_turn_active(), "the turn we started still runs");
     }
 
+    /// A prompt sent behind a running turn joins the server queue: it shows
+    /// as a queue row only, never as a transcript message — not even between
+    /// the send and the bridge's `queued` answer. The optimistic bubble used
+    /// to sit in the conversation right next to the queue row (observed
+    /// 2026-12-09), reading as a message that went out.
+    #[test]
+    fn a_prompt_sent_behind_a_running_turn_never_paints_in_the_transcript() {
+        let mut core = connected_core();
+        running(&mut core, 2000, "sess_1");
+
+        assert_eq!(core.send_prompt(2010, "later", vec![]), SendOutcome::Ran);
+        let req = find_prompt(&mut core);
+        assert!(
+            idx_of(&core, "later").is_none(),
+            "a prompt the running turn queues is no transcript message"
+        );
+        // It waits by the queue instead, and nothing can be done to it yet.
+        assert_eq!(
+            core.sending_prompts("sess_1")[0].id,
+            req.bubble_id,
+            "the row is the request's, for its answer to find"
+        );
+        assert_eq!(sending_texts(&core, "sess_1"), vec!["later"]);
+        assert!(core.pending_prompts.get("sess_1").is_none());
+
+        // The queue push and the answer: the item is queued, the transcript
+        // still never heard of it, and the row is the server queue's now.
+        core.on_queue_view(2011, "sess_1", &queue_view("sess_1", "enqueue", &["q_1"]));
+        core.on_prompt_result(2012, &req, &delivered_as("queued"));
+        assert!(idx_of(&core, "later").is_none());
+        assert!(core.sending_prompts("sess_1").is_empty());
+        assert_eq!(core.server_queues["sess_1"].items.len(), 1);
+        assert!(!core.local_prompt_active);
+    }
+
+    /// Behind a running turn nothing is painted — so when the answer says the
+    /// input STARTED a turn after all (the old one ended between our snapshot
+    /// and the insertion), the answer paints it: the turn's own user message,
+    /// under the backend's id. An echo the bridge already applied (it rides
+    /// the coalescing batch) is that row already: no second one.
+    #[test]
+    fn a_prompt_sent_behind_a_running_turn_paints_once_its_answer_says_it_started() {
+        let mut core = connected_core();
+        running(&mut core, 2000, "sess_1");
+        assert_eq!(core.send_prompt(2010, "next", vec![]), SendOutcome::Ran);
+        let req = find_prompt(&mut core);
+        assert!(idx_of(&core, "next").is_none());
+
+        core.on_prompt_result(2011, &req, &started("msg_n"));
+        assert_eq!(ids(&core), vec!["msg_n"]);
+        assert!(idx_of(&core, "next").is_some());
+        assert!(core.sending_prompts("sess_1").is_empty());
+        assert!(core.own_turn_active());
+
+        // The echo lands after the answer: it merges into the painted row.
+        core.on_update(
+            2012,
+            "sess_1",
+            whole("user_message", "msg_n", "next"),
+            None,
+        );
+        core.flush_update_batch(2020);
+        assert_eq!(ids(&core), vec!["msg_n"]);
+
+        // Echo first, answer second: what arrived is applied before the
+        // answer looks, so the opened row is kept and nothing paints twice.
+        running(&mut core, 2100, "sess_1");
+        assert_eq!(core.send_prompt(2110, "again", vec![]), SendOutcome::Ran);
+        let req = find_prompt(&mut core);
+        core.on_update(
+            2111,
+            "sess_1",
+            whole("user_message", "msg_k", "again"),
+            None,
+        );
+        assert!(idx_of(&core, "again").is_none(), "the echo is still batched");
+        core.on_prompt_result(2112, &req, &started("msg_k"));
+        assert_eq!(ids(&core), vec!["msg_n", "msg_k"]);
+    }
+
+    /// A prompt sent behind a running turn that the server refuses is no
+    /// different from any other: the draft is back at the HEAD of the outbox
+    /// and its sending row is gone — nothing was painted, nothing to retract.
+    #[test]
+    fn a_rejected_prompt_sent_behind_a_running_turn_returns_to_the_outbox() {
+        let mut core = connected_core();
+        running(&mut core, 2000, "sess_1");
+        assert_eq!(core.send_prompt(2010, "later", vec![]), SendOutcome::Ran);
+        let req = find_prompt(&mut core);
+        assert_eq!(sending_texts(&core, "sess_1"), vec!["later"]);
+
+        assert_eq!(
+            core.on_prompt_failed(Some(&req), &err("backend still busy")),
+            Some(PromptFailure::Rejected("backend still busy".to_owned()))
+        );
+        assert!(core.sending_prompts("sess_1").is_empty());
+        assert_eq!(queue_texts(&core, "sess_1"), vec!["later"]);
+        assert!(idx_of(&core, "later").is_none());
+    }
+
     /// A prompt of ours that never ran (refused) leaves no turn of ours
     /// behind.
     #[test]
@@ -3735,18 +3951,23 @@ mod tests {
         assert!(!core.is_running);
     }
 
+    /// An input typed during the turn goes straight to the server and paints
+    /// nothing in the transcript (the bubble used to sit there until the
+    /// answer took it back): a sending row by the queue holds it until the
+    /// answer says where the input went.
     #[test]
-    fn queued_and_guided_answers_retract_the_optimistic_bubble() {
+    fn queued_and_guided_answers_behind_a_running_turn_paint_nothing() {
         let mut core = connected_core();
         running(&mut core, 2000, "sess_1");
 
-        // An input typed during the turn goes straight to the server and
-        // lands in its queue: the item is the queue's to show.
+        // It lands in the server queue: the item is the queue's to show.
         assert_eq!(core.send_prompt(2010, "later", vec![]), SendOutcome::Ran);
         let req = find_prompt(&mut core);
-        assert_eq!(core.messages.len(), 1);
+        assert!(core.messages.is_empty());
+        assert_eq!(sending_texts(&core, "sess_1"), vec!["later"]);
         core.on_prompt_result(2020, &req, &delivered_as("queued"));
         assert!(core.messages.is_empty());
+        assert!(core.sending_prompts("sess_1").is_empty());
         assert!(
             core.is_running,
             "the running turn is not this client's to settle"
@@ -3762,6 +3983,7 @@ mod tests {
         let req = find_prompt(&mut core);
         core.on_prompt_result(2040, &req, &delivered_as("guided"));
         assert!(core.messages.is_empty());
+        assert!(core.sending_prompts("sess_1").is_empty());
         assert!(core.take_wire().is_empty());
         assert!(core.is_running);
     }
@@ -5058,17 +5280,19 @@ mod tests {
                     && *params == json!({ "queueItemId": "q_1" })
         ));
 
-        // Upstream refusing the action leaves nothing to send…
+        // Upstream refusing the action is its own refusal — the item still
+        // waits…
         let mut refused = queue_view("sess_1", "startNow", &["q_1"]);
         refused["availability"] =
             json!({ "sendQueuedNow": { "allowed": false, "reasonCode": "guard.x" } });
         core.on_queue_view(2020, "sess_1", &refused);
         assert_eq!(
             core.force_send_pending(2021, None),
-            ForceSendOutcome::Refused(ForceSendRefusal::EmptyQueue)
+            ForceSendOutcome::Refused(ForceSendRefusal::SendNowRefused)
         );
 
-        // …as do an item on its way into a turn and one frozen for an editor.
+        // …while an item on its way into a turn and one frozen for an editor
+        // leave nothing to send.
         let mut view = queue_view("sess_1", "startNow", &["q_1", "q_2"]);
         view["queue"]["items"][0]["dispatch"]["state"] = json!("reserved");
         view["queue"]["items"][1]["editLock"] = json!({ "editorId": "e", "clientId": "c" });
@@ -5087,6 +5311,29 @@ mod tests {
             core.take_wire().as_slice(),
             [WireRequest::Prompt(p)] if prompt_text(p).contains("mine")
         ));
+    }
+
+    /// Upstream refusing the send-now is not an empty queue: the relay's
+    /// queue puts nothing before a running turn (`guard.queuePromotionBusy`)
+    /// while the item keeps waiting. Read as `EmptyQueue` the notice claimed
+    /// "the message already went out" (observed 2026-12-09).
+    #[test]
+    fn a_send_now_upstream_refuses_is_not_an_empty_queue() {
+        let mut core = connected_core();
+        running(&mut core, 2000, "sess_1");
+        let mut view = queue_view("sess_1", "enqueue", &["q_1"]);
+        view["availability"] = json!({
+            "queueEdit": { "allowed": false, "reasonCode": "queue.actionUnsupported" },
+            "sendQueuedNow": { "allowed": false, "reasonCode": "guard.queuePromotionBusy" },
+        });
+        core.on_queue_view(2001, "sess_1", &view);
+
+        let outcome = core.force_send_pending(2010, None);
+        assert_eq!(
+            outcome,
+            ForceSendOutcome::Refused(ForceSendRefusal::SendNowRefused),
+            "the queue holds a waiting item: upstream refused the send-now"
+        );
     }
 
     #[test]

@@ -7277,7 +7277,7 @@ impl Workbench {
                         .child(if draft.text.is_empty() {
                             "(images only)".to_string()
                         } else {
-                            draft.text.clone()
+                            crate::held_queue_dialog::one_line(&draft.text)
                         }),
                 );
                 if draft.images > 0 {
@@ -7549,7 +7549,45 @@ impl Workbench {
                 }
                 column = column.child(row);
             }
-            if !t.pending.is_empty() || !t.server_queue.is_empty() {
+            // Prompts of ours still on the wire behind the running turn: a
+            // row each, with no controls — nothing can be done to them until
+            // the bridge's answer queues them or starts their turn.
+            for (index, draft) in t.sending.iter().enumerate() {
+                let row = div()
+                    .id(SharedString::from(format!("sending-row-{index}")))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(theme.secondary)
+                    .opacity(0.85)
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(ui_text(10.))
+                            .text_color(theme.muted_foreground)
+                            .child(t!("chat.queueSending").into_owned()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(ui_text(13.))
+                            .text_color(theme.foreground)
+                            .child(if draft.text.is_empty() {
+                                "(images only)".to_string()
+                            } else {
+                                crate::held_queue_dialog::one_line(&draft.text)
+                            }),
+                    );
+                column = column.child(row);
+            }
+            if !t.pending.is_empty() || !t.server_queue.is_empty() || !t.sending.is_empty() {
                 let mut hint_row = div()
                     .flex()
                     .items_center()
@@ -12128,6 +12166,141 @@ mod ui_tests {
         .unwrap();
     }
 
+    /// A queued message paints as ONE clipped line, however many lines it
+    /// has. The row's `truncate` clips a long line but keeps hard newlines, so
+    /// a message pasted with line breaks painted every line: the composer
+    /// grew past the window and the queue's buttons (and the composer's own)
+    /// fell off-screen (observed 2026-12-09).
+    #[gpui_kit::test]
+    fn a_multiline_queued_message_stays_one_line_and_keeps_its_actions_on_screen(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::runtime::PendingDraftView;
+        use protocol::session::ServerQueueItem;
+
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let view = |text: String| {
+            let mut view = active_view(TabPhase::Connected);
+            view.pending = vec![PendingDraftView {
+                text: text.clone(),
+                images: 0,
+            }];
+            view.sending = vec![PendingDraftView {
+                text: text.clone(),
+                images: 0,
+            }];
+            view.server_queue = vec![ServerQueueItem {
+                queue_item_id: "q_1".to_string(),
+                kind: Some("sendText".to_string()),
+                text: Some(text),
+                dispatch_state: None,
+                edit_locked: false,
+                edit_lock_editor_id: None,
+                attachments_count: 0,
+            }];
+            view
+        };
+        let mut snap = connected_snapshot();
+        snap.active = Some(view("one line".to_string()));
+        let (handle, wb, _rt) = cx.update(|cx| open(cx, snap, 1200.));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            let one_line = window.find("composer").bounds();
+
+            // A message pasted with line breaks: forty of them.
+            let pasted = (0..40).map(|i| format!("第 {i} 行\n")).collect::<String>();
+            let mut snap = connected_snapshot();
+            snap.active = Some(view(pasted));
+            wb.update(cx, |wb, cx| {
+                wb.tab = snap.active.clone();
+                wb.snap = snap;
+                wb.apply_snapshot_inner(cx);
+            });
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            let multi = window.find("composer").bounds();
+            assert_eq!(
+                multi.size.height,
+                one_line.size.height,
+                "a multi-line message must not grow the composer: {multi:?} vs {one_line:?}"
+            );
+            let viewport = f32::from(window.viewport_size().height);
+            macro_rules! on_screen {
+                ($id:expr) => {{
+                    let found = window.find($id);
+                    let laid = found.bounds();
+                    let bottom = f32::from(laid.origin.y) + f32::from(laid.size.height);
+                    assert!(
+                        found.visible() && bottom <= viewport,
+                        "{} fell off-screen: {:?} (viewport {viewport})",
+                        stringify!($id),
+                        laid
+                    );
+                }};
+            }
+            on_screen!(("pending-send", 0usize));
+            on_screen!(("pending-edit", 0usize));
+            on_screen!(("pending-discard", 0usize));
+            on_screen!(("server-queue-send", 0usize));
+            on_screen!(("server-queue-edit", 0usize));
+            on_screen!(("server-queue-up", 0usize));
+            on_screen!(("server-queue-down", 0usize));
+            on_screen!(("server-queue-discard", 0usize));
+            on_screen!("sending-row-0");
+        })
+        .unwrap();
+    }
+
+    /// A prompt of ours on the wire behind a running turn waits as a row of
+    /// its own — labelled as sending, with no controls: nothing can be done
+    /// to it until the bridge's answer places it.
+    #[gpui_kit::test]
+    fn the_queue_tray_lists_sending_rows_without_controls(cx: &mut TestAppContext) {
+        use crate::runtime::PendingDraftView;
+
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut view = active_view(TabPhase::Connected);
+        view.running = true;
+        view.sending = vec![PendingDraftView {
+            text: "on the wire".to_string(),
+            images: 0,
+        }];
+        let mut snap = connected_snapshot();
+        snap.active = Some(view);
+        let (handle, _wb, _rt) = cx.update(|cx| open(cx, snap, 900.));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert!(window.find("sending-row-0").visible(), "the row is up");
+            for control in [
+                ("pending-send", 0usize),
+                ("pending-edit", 0usize),
+                ("pending-discard", 0usize),
+                ("server-queue-send", 0usize),
+                ("server-queue-discard", 0usize),
+            ] {
+                assert!(
+                    window.try_find(control).is_none(),
+                    "a prompt on the wire has no {control:?} control"
+                );
+            }
+            assert!(
+                window.try_find("sending-row-1").is_none(),
+                "one row per prompt on the wire"
+            );
+        })
+        .unwrap();
+    }
+
     /// A toast can carry the server's own error text — a failed rename puts
     /// a long reason at the end — so the toast strip wraps it: a single
     /// truncated line cut off exactly that tail. The wrap is capped, so a
@@ -12199,6 +12372,7 @@ mod ui_tests {
                 loading_session: false,
                 messages: Vec::new(),
                 pending: Vec::new(),
+                sending: Vec::new(),
                 server_queue: Vec::new(),
                 server_queue_meta: crate::runtime::ServerQueueMetaView::default(),
                 queue_editing: None,
@@ -12910,6 +13084,7 @@ mod ui_tests {
                 },
             ],
             pending: Vec::new(),
+            sending: Vec::new(),
             server_queue: Vec::new(),
             server_queue_meta: crate::runtime::ServerQueueMetaView::default(),
             queue_editing: None,
@@ -13569,6 +13744,7 @@ mod ui_tests {
             loading_session: false,
             messages: Vec::new(),
             pending: Vec::new(),
+            sending: Vec::new(),
             server_queue: Vec::new(),
             server_queue_meta: crate::runtime::ServerQueueMetaView::default(),
             queue_editing: None,
@@ -14799,19 +14975,18 @@ mod ui_tests {
             }
 
             // The "open with" menu lists the local actions this machine can
-            // offer, in the strip's old button order.
+            // offer: Finder first, then a terminal, then Zed.
             wb.update(cx, |wb, cx| wb.set_font_scale(FontScale::Medium, cx));
             window.click(id("files-open-with"), cx);
             window.draw(cx).clear(cx);
             window.draw(cx).clear(cx);
-            let mut expected = Vec::new();
+            let mut expected = vec![rust_i18n::t!("files.openLocalDir").into_owned()];
             if !cached_terminal_apps().is_empty() {
                 expected.push(rust_i18n::t!("files.openTerminal").into_owned());
             }
             if zed_installed() {
                 expected.push(rust_i18n::t!("files.openZed").into_owned());
             }
-            expected.push(rust_i18n::t!("files.openLocalDir").into_owned());
             let menu = window.within("popup-menu");
             for (ix, label) in expected.iter().enumerate() {
                 assert_eq!(menu.find(ix).label(), Some(label.as_str()));

@@ -88,6 +88,7 @@ import type {
   AttachmentDraft,
   ChatMessage,
   FsEntry,
+  PromptDraft,
   ServerQueueItem,
   ServerQueueView,
   ToolCallPart,
@@ -1811,11 +1812,50 @@ function Composer() {
 // the queue's pause state. Below it the outbox: drafts this client could not
 // hand over yet (offline, replaying, or images the queued path cannot carry)
 // — they go out by themselves once it can, or right away via force-send
-// (which interrupts the current turn).
+// (which interrupts the current turn). Last, the prompts on the wire behind
+// a running turn: where the bridge places them is not known yet, so they
+// offer nothing until their answer lands.
+
+// A row's footer is ONE line, however narrow the screen: the status is what
+// yields (it truncates), the buttons keep their size. "Send now" drops its
+// label — the bolt alone says it, like the icon buttons beside it — while
+// the row is too narrow for all of it: the label fits once the bubble's 85%
+// cap less its padding holds the whole footer (24rem for a queue row's five
+// buttons, 19rem for the outbox's two; English is the widest). The row is
+// the query container, not the bubble: the bubble's width follows its own
+// content, so a query on it would answer differently for a short message
+// than for a long one.
+const QUEUE_ROW = "@container flex min-w-0 justify-end opacity-60";
+const QUEUE_FOOTER = "mt-1 flex items-center justify-end whitespace-nowrap text-2xs";
+
+// A waiting draft as a dimmed bubble: its text, its attachments, and the
+// footer the caller passes.
+function DraftBubble({ draft, children }: { draft: PromptDraft; children: ReactNode }) {
+  return (
+    <div className="flex max-w-[85%] min-w-0 flex-col break-words whitespace-pre-wrap rounded-[22px] rounded-br-md bg-raised px-4 py-2.5 text-sm text-ink">
+      {draft.text && <span>{draft.text}</span>}
+      {draft.images.length > 0 && (
+        <div className="mt-1 flex gap-1.5">
+          {draft.images.map((img, j) => (
+            <img
+              key={j}
+              src={attachmentDataUrl(img)}
+              alt=""
+              className="size-12 rounded-lg object-cover ring-1 ring-hairline"
+            />
+          ))}
+        </div>
+      )}
+      {children}
+    </div>
+  );
+}
+
 function PendingPrompts() {
   const { t } = useTranslation();
   const activeSessionId = useAppStore((s) => s.activeSessionId);
   const pendingMap = useAppStore((s) => s.pendingPrompts);
+  const sendingMap = useAppStore((s) => s.sendingPrompts);
   const forceSendPending = useAppStore((s) => s.forceSendPending);
   const discardPending = useAppStore((s) => s.discardPending);
   const editPending = useAppStore((s) => s.editPending);
@@ -1831,7 +1871,9 @@ function PendingPrompts() {
   const items = view?.queue.items ?? [];
   const pendingPrompts =
     (activeSessionId != null ? pendingMap[activeSessionId] : undefined) ?? [];
-  const count = items.length + pendingPrompts.length;
+  const sendingPrompts =
+    (activeSessionId != null ? sendingMap[activeSessionId] : undefined) ?? [];
+  const count = items.length + pendingPrompts.length + sendingPrompts.length;
 
   useEffect(() => {
     lastRef.current?.scrollIntoView({ block: "end" });
@@ -1848,59 +1890,66 @@ function PendingPrompts() {
           view={view!}
           index={i}
           count={items.length}
-          lastRef={pendingPrompts.length === 0 && i === items.length - 1 ? lastRef : undefined}
+          lastRef={
+            pendingPrompts.length === 0 &&
+            sendingPrompts.length === 0 &&
+            i === items.length - 1
+              ? lastRef
+              : undefined
+          }
         />
       ))}
       {pendingPrompts.map((draft, i) => (
         <div
           key={i}
-          ref={i === pendingPrompts.length - 1 ? lastRef : undefined}
-          className="flex min-w-0 justify-end opacity-60"
+          ref={sendingPrompts.length === 0 && i === pendingPrompts.length - 1 ? lastRef : undefined}
+          className={QUEUE_ROW}
         >
-          <div className="flex max-w-[85%] min-w-0 flex-col break-words whitespace-pre-wrap rounded-[22px] rounded-br-md bg-raised px-4 py-2.5 text-sm text-ink">
-            {draft.text && <span>{draft.text}</span>}
-            {draft.images.length > 0 && (
-              <div className="mt-1 flex gap-1.5">
-                {draft.images.map((img, j) => (
-                  <img
-                    key={j}
-                    src={attachmentDataUrl(img)}
-                    alt=""
-                    className="size-12 rounded-lg object-cover ring-1 ring-hairline"
-                  />
-                ))}
-              </div>
-            )}
-            <span className="mt-1 flex items-center justify-end gap-3 text-2xs">
-              <span className="text-faint">{t("chat.outboxWaiting")}</span>
+          <DraftBubble draft={draft}>
+            <span className={`${QUEUE_FOOTER} gap-3`}>
+              <span className="min-w-0 truncate text-faint">{t("chat.outboxWaiting")}</span>
               {/* No force-send while replaying (no turn to interrupt — the
                   outbox hands itself over once the attach lands) or while
                   disconnected (the post-reconnect flush owns it). */}
               {!loadingSession && connState === "open" && (
                 <button
                   onClick={() => forceSendPending(i)}
-                  className="flex items-center gap-1 font-medium text-dim active:text-ink"
+                  aria-label={t("chat.sendNow")}
+                  className="flex h-7 shrink-0 items-center gap-1 font-medium text-dim active:text-ink"
                 >
-                  <Zap className="size-3" />
-                  {t("chat.sendNow")}
+                  <Zap className="size-3 shrink-0" />
+                  <span className="hidden @[19rem]:inline">{t("chat.sendNow")}</span>
                 </button>
               )}
               <button
                 onClick={() => editPending(i)}
                 aria-label={t("chat.editPending")}
-                className="flex size-4 items-center justify-center text-faint"
+                className="flex size-4 shrink-0 items-center justify-center text-faint"
               >
                 <Pencil className="size-3" />
               </button>
               <button
                 onClick={() => discardPending(i)}
                 aria-label={t("chat.discard")}
-                className="flex size-4 items-center justify-center text-faint"
+                className="flex size-4 shrink-0 items-center justify-center text-faint"
               >
                 <X className="size-3" />
               </button>
             </span>
-          </div>
+          </DraftBubble>
+        </div>
+      ))}
+      {sendingPrompts.map((sending, i) => (
+        <div
+          key={sending.id}
+          ref={i === sendingPrompts.length - 1 ? lastRef : undefined}
+          className={QUEUE_ROW}
+        >
+          <DraftBubble draft={sending.draft}>
+            <span className={QUEUE_FOOTER}>
+              <span className="min-w-0 truncate text-faint">{t("chat.queueSending")}</span>
+            </span>
+          </DraftBubble>
         </div>
       ))}
     </>
@@ -1970,7 +2019,7 @@ function QueuedItem({
   const lockedElsewhere = !!item.editLock && !editingHere;
   const attachments = Array.isArray(item.attachments) ? item.attachments.length : 0;
   const iconButton =
-    "flex size-7 items-center justify-center rounded-full text-faint hover:bg-hover active:bg-active disabled:opacity-30";
+    "flex size-7 shrink-0 items-center justify-center rounded-full text-faint hover:bg-hover active:bg-active disabled:opacity-30";
   const run = (fn: () => void) => () => {
     haptic();
     fn();
@@ -1980,48 +2029,50 @@ function QueuedItem({
     : atRest
       ? t("chat.queueWaiting")
       : t("chat.queueSending");
+  const text = queueItemText(item, t("chat.queueCompactItem"));
   return (
-    <div ref={lastRef} className="flex min-w-0 justify-end opacity-60">
+    <div ref={lastRef} className={QUEUE_ROW}>
       <div className="flex max-w-[85%] min-w-0 flex-col break-words whitespace-pre-wrap rounded-[22px] rounded-br-md bg-raised px-4 py-2.5 text-sm text-ink">
-        {queueItemText(item, t("chat.queueCompactItem")) && (
-          <span>{queueItemText(item, t("chat.queueCompactItem"))}</span>
-        )}
+        {text && <span>{text}</span>}
         {attachments > 0 && (
           <span className="mt-1 flex items-center gap-1 text-2xs text-faint">
             <Paperclip className="size-3" />
             {attachments}
           </span>
         )}
-        <span className="mt-1 flex items-center justify-end gap-1 text-2xs">
-          <span className="mr-auto text-faint">
+        <span className={`${QUEUE_FOOTER} gap-1`}>
+          <span className="mr-auto min-w-0 truncate text-faint">
             {`#${index + 1} · ${status}`}
           </span>
           {busy ? (
-            <Spinner className="mx-2 my-2 size-3 border" />
+            <Spinner className="mx-2 my-2 size-3 shrink-0 border" />
           ) : lockedElsewhere ? (
             <>
-              <span className="text-faint">{t("chat.queueLockedElsewhere")}</span>
+              <span className="min-w-0 truncate text-faint">
+                {t("chat.queueLockedElsewhere")}
+              </span>
               <button
                 onClick={run(() => void queueReleaseEdit(sessionId ?? "", item.queueItemId))}
-                className="flex h-7 items-center rounded-full px-1.5 font-medium text-dim active:text-ink"
+                className="flex h-7 shrink-0 items-center rounded-full px-1.5 font-medium text-dim active:text-ink"
               >
                 {t("chat.queueUnlock")}
               </button>
             </>
           ) : editingHere ? (
-            <span className="flex h-7 items-center gap-1 text-faint">
-              <Pencil className="size-3" />
-              {t("chat.queueEditingBelow")}
+            <span className="flex h-7 min-w-0 items-center gap-1 text-faint">
+              <Pencil className="size-3 shrink-0" />
+              <span className="truncate">{t("chat.queueEditingBelow")}</span>
             </span>
           ) : (
             <>
               {atRest && queueAllows(view, "sendQueuedNow") && (
                 <button
                   onClick={run(() => void queueSendNow(sessionId ?? "", item.queueItemId))}
-                  className="flex h-7 items-center gap-1 rounded-full px-1.5 font-medium text-dim hover:bg-hover active:bg-active"
+                  aria-label={t("chat.sendNow")}
+                  className="flex h-7 shrink-0 items-center gap-1 rounded-full px-1.5 font-medium text-dim hover:bg-hover active:bg-active"
                 >
-                  <Zap className="size-3" />
-                  {t("chat.sendNow")}
+                  <Zap className="size-3 shrink-0" />
+                  <span className="hidden @[24rem]:inline">{t("chat.sendNow")}</span>
                 </button>
               )}
               {isQueueItemEditable(item) && queueAllows(view, "queueEdit") && (

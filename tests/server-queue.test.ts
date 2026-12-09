@@ -112,6 +112,7 @@ class FakeWebSocket {
   commands: Record<string, (params: Record<string, unknown>) => QueueReply | "hold"> = {};
   private gets: unknown[];
   private heldCommands: number[] = [];
+  private heldPrompts: number[] = [];
 
   constructor(_url: string) {
     FakeWebSocket.current = this;
@@ -135,8 +136,8 @@ class FakeWebSocket {
       this.reply(frame.id, {});
     } else if (frame.method === "session/prompt") {
       const reply = this.onPrompt?.(params) ?? "hold";
-      if (reply === "hold") return;
-      this.settle(frame.id, reply);
+      if (reply === "hold") this.heldPrompts.push(frame.id);
+      else this.settle(frame.id, reply);
     } else if (frame.method === "_zcode/queue/get") {
       this.reply(frame.id, { view: this.gets.length > 0 ? this.gets.shift() : null });
     } else if (frame.method.startsWith("_zcode/queue/")) {
@@ -158,6 +159,11 @@ class FakeWebSocket {
     this.onmessage?.({
       data: JSON.stringify({ jsonrpc: "2.0", method: "_zcode/queue_changed", params: { sessionId, ...v } }),
     });
+  }
+  /** Answer the prompt held longest, the way the bridge answers at insertion. */
+  answerPrompt(reply: PromptReply): void {
+    const id = this.heldPrompts.shift();
+    if (id !== undefined) this.settle(id, reply);
   }
   /** Answer the queue commands still open with a plain acceptance. */
   settleCommands(): void {
@@ -213,6 +219,7 @@ async function connectedStore() {
   useAppStore.setState({
     instances: [{ id: "inst1", workspace: "/w", sessions: [{ sessionId: SID, updatedAt: 1 }] }],
     pendingPrompts: {},
+    sendingPrompts: {},
   });
   void useAppStore.getState().connectInstance("inst1");
   await vi.waitFor(() => expect(useAppStore.getState().connState).toBe("open"));
@@ -225,6 +232,16 @@ async function connectedStore() {
 type Store = Awaited<ReturnType<typeof connectedStore>>;
 const viewOf = (store: Store) => store.getState().serverQueues[SID];
 const itemsOf = (store: Store) => viewOf(store)?.queue.items ?? [];
+const userBubbles = (store: Store) => store.getState().messages.filter((m) => m.role === "user");
+const sendingTexts = (store: Store) =>
+  (store.getState().sendingPrompts[SID] ?? []).map((p) => p.draft.text);
+/** The bridge's answers at insertion: the input started a turn / joined the queue. */
+const STARTED = (id: string): PromptReply => ({
+  result: { messageId: id, _meta: { zcode: { delivery: "started" } } },
+});
+const QUEUED = (id: string, queueItemId: string): PromptReply => ({
+  result: { messageId: id, _meta: { zcode: { delivery: "queued", queueItemId } } },
+});
 
 /** Freeze q1 for this editor and load it (upstream's composer edit mode). */
 async function startEdit(store: Store, ws: FakeWebSocket, id = "q1", text = "draft one") {
@@ -277,7 +294,106 @@ test("text sent during a running turn goes to the server and is listed by its qu
   // The bridge lists it; the optimistic bubble gave way to the queue item.
   ws.pushQueue(SID, view([item("queue_c2", "B")], { inputRouting: { mode: "enqueue" } }));
   expect(itemsOf(store).map((i) => i.text)).toEqual(["B"]);
-  expect(store.getState().messages.filter((m) => m.role === "user")).toHaveLength(1);
+  expect(userBubbles(store)).toHaveLength(1);
+});
+
+// A prompt behind a running turn is placed by the bridge, not by us: painted
+// on send it showed in the transcript AND in the queue until the answer
+// retracted the bubble. It waits as a sending row instead.
+
+test("a prompt behind a running turn stays out of the transcript until its answer places it", async () => {
+  const store = await connectedStore();
+  const ws = FakeWebSocket.current!;
+  // A turn this client did not start is running.
+  store.setState({ isRunning: true });
+  ws.onPrompt = () => "hold";
+  void store.getState().sendPrompt("later");
+  await vi.waitFor(() => expect(sendingTexts(store)).toEqual(["later"]));
+  expect(userBubbles(store)).toHaveLength(0);
+
+  // The relay lists the input BEFORE it answers (its queue push precedes the
+  // prompt response) — still no bubble: the queue row shows it.
+  ws.pushQueue(SID, view([item("queue_l", "later")], { inputRouting: { mode: "enqueue" } }));
+  expect(userBubbles(store)).toHaveLength(0);
+
+  // Answered `queued`: the queue owns it now.
+  ws.answerPrompt(QUEUED("uprompt_l", "queue_l"));
+  await vi.waitFor(() => expect(store.getState().sendingPrompts[SID]).toBeUndefined());
+  expect(userBubbles(store)).toHaveLength(0);
+  expect(itemsOf(store).map((i) => i.text)).toEqual(["later"]);
+
+  // The routing alone decides it too: the view says new input is queued.
+  void store.getState().sendPrompt("routed");
+  await vi.waitFor(() => expect(sendingTexts(store)).toEqual(["routed"]));
+  expect(userBubbles(store)).toHaveLength(0);
+  ws.answerPrompt({
+    result: { messageId: "uprompt_r", _meta: { zcode: { delivery: "guided" } } },
+  });
+  await vi.waitFor(() => expect(store.getState().sendingPrompts[SID]).toBeUndefined());
+  expect(userBubbles(store)).toHaveLength(0);
+});
+
+test("a prompt behind a running turn paints under the backend's id once its answer says it started", async () => {
+  const store = await connectedStore();
+  const ws = FakeWebSocket.current!;
+  store.setState({ isRunning: true });
+  ws.onPrompt = () => "hold";
+  void store.getState().sendPrompt("now");
+  await vi.waitFor(() => expect(sendingTexts(store)).toEqual(["now"]));
+  ws.answerPrompt(STARTED("uprompt_p"));
+  await vi.waitFor(() => expect(userBubbles(store)).toHaveLength(1));
+  expect(userBubbles(store)[0]).toMatchObject({
+    id: "uprompt_p",
+    mid: "uprompt_p",
+    parts: [{ type: "text", text: "now" }],
+  });
+  expect(store.getState().sendingPrompts[SID]).toBeUndefined();
+});
+
+test("an echo that opens the message before the answer leaves one bubble", async () => {
+  const store = await connectedStore();
+  const ws = FakeWebSocket.current!;
+  store.setState({ isRunning: true });
+  ws.onPrompt = () => "hold";
+  void store.getState().sendPrompt("now");
+  await vi.waitFor(() => expect(sendingTexts(store)).toEqual(["now"]));
+  // The turn starts and the bridge announces the message; its answer is
+  // still out.
+  ws.update(SID, {
+    sessionUpdate: "user_message",
+    messageId: "uprompt_p",
+    content: [{ type: "text", text: "now" }],
+  });
+  await vi.waitFor(() => expect(userBubbles(store)).toHaveLength(1));
+  ws.answerPrompt(STARTED("uprompt_p"));
+  await vi.waitFor(() => expect(store.getState().sendingPrompts[SID]).toBeUndefined());
+  await new Promise((r) => setTimeout(r, 200));
+  expect(userBubbles(store)).toHaveLength(1);
+});
+
+test("a prompt behind a running turn that the server rejects goes back to the outbox", async () => {
+  const store = await connectedStore();
+  const ws = FakeWebSocket.current!;
+  store.setState({ isRunning: true });
+  ws.onPrompt = () => ({ error: rejected("guard.promptWhileCompacting") });
+  await store.getState().sendPrompt("keep me");
+  expect(store.getState().pendingPrompts[SID]?.map((d) => d.text)).toEqual(["keep me"]);
+  expect(store.getState().sendingPrompts[SID]).toBeUndefined();
+  expect(userBubbles(store)).toHaveLength(0);
+});
+
+test("leaving the session drops its sending rows, and a late answer paints nothing", async () => {
+  const store = await connectedStore();
+  const ws = FakeWebSocket.current!;
+  store.setState({ isRunning: true });
+  ws.onPrompt = () => "hold";
+  void store.getState().sendPrompt("gone");
+  await vi.waitFor(() => expect(sendingTexts(store)).toEqual(["gone"]));
+  store.getState().closeSession();
+  expect(store.getState().sendingPrompts[SID]).toBeUndefined();
+  ws.answerPrompt(STARTED("uprompt_g"));
+  await new Promise((r) => setTimeout(r, 50));
+  expect(store.getState().messages).toHaveLength(0);
 });
 
 test("an image draft waits in the outbox while the turn runs and goes out once the session is free", async () => {
@@ -354,6 +470,21 @@ test("with nothing of ours waiting, send-now promotes the server queue's first f
   expect(ws.sent("_zcode/queue/sendNow").map((r) => r.params)).toEqual([
     { sessionId: SID, queueItemId: "q1" },
   ]);
+});
+
+test("with nothing of ours waiting, a send-now upstream refuses says so instead of staying silent", async () => {
+  const store = await connectedStore();
+  const ws = FakeWebSocket.current!;
+  // The relay's queue never preempts a running turn.
+  ws.pushQueue(
+    SID,
+    view([item("q1", "first")], {
+      availability: { sendQueuedNow: { allowed: false, reasonCode: "guard.queuePromotionBusy" } },
+    }),
+  );
+  store.getState().forceSendPending();
+  expect(ws.sent("_zcode/queue/sendNow")).toHaveLength(0);
+  expect(store.getState().notice).toBe("notice.queuePromotionBusy");
 });
 
 test("a paused queue asks before sending, and the choice is made against the queue it showed", async () => {

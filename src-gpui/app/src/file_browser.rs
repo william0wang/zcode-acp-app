@@ -438,12 +438,24 @@ pub(crate) fn render_files_header(view: &FilesPanelView, ctx: &FilesPanelCtx) ->
                 .icon(KitIconName::ExternalLink)
                 .tooltip(t!("files.openWith"))
                 .dropdown_menu(move |menu, _, _| {
+                    // Finder first, Zed last: "show me these files" is the
+                    // plain ask, the terminal and the editor the specials.
+                    let finder_abs = absolute_dir(&root, &path);
+                    let wb_finder = wb_open.clone();
+                    let mut menu = menu.item(
+                        PopupMenuItem::new(t!("files.openLocalDir").into_owned()).on_click(
+                            move |_, _, cx| {
+                                if let Err(e) = open_in_file_manager(&finder_abs) {
+                                    wb_finder.update(cx, |wb, cx| wb.files_notice(&e, cx));
+                                }
+                            },
+                        ),
+                    );
                     // A terminal at the browsed directory, chosen from the SAME
                     // ordered list the hub incubates with
                     // (`remote.terminal.terminals`) — the user's first working
                     // choice, so one broken entry does not hide the action.
                     // Hidden entirely when they disabled visible terminals.
-                    let mut menu = menu;
                     if !cached_terminal_apps().is_empty() {
                         let abs = absolute_dir(&root, &path);
                         let wb = wb_open.clone();
@@ -486,17 +498,7 @@ pub(crate) fn render_files_header(view: &FilesPanelView, ctx: &FilesPanelCtx) ->
                             ),
                         );
                     }
-                    let abs = absolute_dir(&root, &path);
-                    let wb_finder = wb_open.clone();
-                    menu.item(
-                        PopupMenuItem::new(t!("files.openLocalDir").into_owned()).on_click(
-                            move |_, _, cx| {
-                                if let Err(e) = open_in_file_manager(&abs) {
-                                    wb_finder.update(cx, |wb, cx| wb.files_notice(&e, cx));
-                                }
-                            },
-                        ),
-                    )
+                    menu
                 }),
         );
     }

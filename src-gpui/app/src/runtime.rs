@@ -1244,6 +1244,10 @@ pub struct TabView {
     /// bubbles render one row each) — the outbox for what cannot reach the
     /// server queue yet.
     pub pending: Vec<PendingDraftView>,
+    /// Prompts of ours on the wire that were sent behind a running turn: they
+    /// wait here as sending rows (no controls) until the bridge's answer
+    /// queues them or starts their turn — never in the transcript.
+    pub sending: Vec<PendingDraftView>,
     /// Upstream's prompt queue for the active session (ACP V2: the view the
     /// bridge pushes), in queue order. The tray lists these after the
     /// outbox rows, each with send-now / edit / reorder / discard.
@@ -12184,6 +12188,15 @@ impl Driver {
                     .collect()
             })
             .unwrap_or_default();
+        let sending = tab
+            .core
+            .sending_prompts(tab.core.active_session_id.as_deref().unwrap_or(""))
+            .iter()
+            .map(|p| PendingDraftView {
+                text: p.draft.text.clone(),
+                images: p.draft.images.len(),
+            })
+            .collect();
         let server_queue_view = tab
             .core
             .server_queues
@@ -12224,6 +12237,7 @@ impl Driver {
             loading_session: tab.core.loading_session,
             messages: tab.core.messages.clone(),
             pending,
+            sending,
             server_queue,
             server_queue_meta,
             queue_editing: tab.active_queue_editing(&tab.queue_editor_id),
@@ -13436,6 +13450,10 @@ fn force_send_refusal_text(reason: ForceSendRefusal) -> String {
     match reason {
         ForceSendRefusal::NoSession => t!("notice.noSession").into_owned(),
         ForceSendRefusal::EmptyQueue => t!("notice.queueEmpty").into_owned(),
+        // The queue is not empty: upstream keeps the waiting item behind the
+        // running turn (the relay's queue does), so "already went out" is the
+        // one thing it must not say.
+        ForceSendRefusal::SendNowRefused => t!("notice.queuePromotionBusy").into_owned(),
         ForceSendRefusal::Replaying => t!("notice.sendWhileLoading").into_owned(),
         ForceSendRefusal::Disconnected => t!("notice.sendWhileDisconnected").into_owned(),
     }

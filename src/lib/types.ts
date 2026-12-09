@@ -596,6 +596,13 @@ export interface PromptDraft {
   images: AttachmentDraft[];
 }
 
+// A prompt of ours on the wire behind a running turn: the draft, and the id
+// its bubble takes should the bridge's answer say it started a turn.
+export interface SendingPrompt {
+  id: string;
+  draft: PromptDraft;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";

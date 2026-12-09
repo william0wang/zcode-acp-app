@@ -103,6 +103,7 @@ import {
   type ServerQueueView,
   type QuotaItem,
   type SavedServer,
+  type SendingPrompt,
   type SessionIntent,
   type SessionUpdate,
   type SlashCommand,
@@ -571,6 +572,12 @@ export interface AppState extends ConfigSlice, EnginesSlice {
   // Keyed by sessionId and persisted — drafts survive session switches and
   // app restarts.
   pendingPrompts: Record<string, PromptDraft[]>;
+  // Prompts of ours on the wire behind a running turn (keyed by sessionId,
+  // never persisted). Where the input lands is the bridge's to say — the
+  // server queue, the running turn, or a turn of its own — so it waits here,
+  // as a row under the composer, and enters `messages` only when the answer
+  // says it started a turn.
+  sendingPrompts: Record<string, SendingPrompt[]>;
   // The server queue view per session (`_zcode/queue_changed`, V2): items,
   // autoDrain, followupMode, inputRouting, availability — upstream's own
   // state, the single source for the queued-prompt list while connected.
@@ -1286,14 +1293,21 @@ function backgroundResetPatch(): Partial<AppState> {
 }
 
 // The server queue view belongs to the connection that reported it too: a
-// new socket is pushed the current one. A queue edit in progress survives a
-// reconnect (the composer still holds the rewrite and the lock is ours) but
-// not a connection-level teardown — the lock it left is released once the
-// next view shows it.
+// new socket is pushed the current one, and a prompt that was on the wire is
+// dead — the reconnect replay rebuilds the truth. A queue edit in progress
+// survives a reconnect (the composer still holds the rewrite and the lock is
+// ours) but not a connection-level teardown — the lock it left is released
+// once the next view shows it.
 function queueViewResetPatch(): Partial<AppState> {
   // Suggestions and draft completions belong to the socket that reported them
   // as much as the queue view does.
-  return { serverQueues: {}, queueBusy: {}, suggestions: null, prediction: null };
+  return {
+    serverQueues: {},
+    sendingPrompts: {},
+    queueBusy: {},
+    suggestions: null,
+    prediction: null,
+  };
 }
 
 function queueResetPatch(): Partial<AppState> {
@@ -1530,13 +1544,31 @@ export const useAppStore = create<AppState>((set, get) => {
   // Every queue mutation goes through here so state and localStorage stay in
   // sync (drafts must survive switches/restarts). Empty queues drop the key.
   function setQueue(sid: string, next: PromptDraft[]): void {
-    set((state) => {
-      const map = { ...state.pendingPrompts };
-      if (next.length > 0) map[sid] = next;
-      else delete map[sid];
-      savePending(map);
-      return { pendingPrompts: map };
+      set((state) => {
+        const map = { ...state.pendingPrompts };
+        if (next.length > 0) map[sid] = next;
+        else delete map[sid];
+        savePending(map);
+        return { pendingPrompts: map };
+      });
+    }
+
+  // A prompt on the wire is answered: its sending row goes, and the prompt
+  // comes back for the caller to paint. Undefined when nothing of the kind
+  // was on the wire — a prompt that went out optimistically, or a row the
+  // session's teardown already dropped.
+  function dropSending(sessionId: string, bubbleId: string): SendingPrompt | undefined {
+    const list = get().sendingPrompts[sessionId];
+    const sending = list?.find((p) => p.id === bubbleId);
+    if (!sending) return undefined;
+    const rest = list!.filter((p) => p.id !== bubbleId);
+    set((s) => {
+      const sendingPrompts = { ...s.sendingPrompts };
+      if (rest.length > 0) sendingPrompts[sessionId] = rest;
+      else delete sendingPrompts[sessionId];
+      return { sendingPrompts };
     });
+    return sending;
   }
 
   // An attach landed: re-read the server queue (it moved while the session
@@ -2379,14 +2411,17 @@ export const useAppStore = create<AppState>((set, get) => {
       }
       return { background, childTranscripts };
     });
-    // Its server queue view goes with it; an edit under way on one of its
-    // items ends here (the queue itself is upstream's to drop).
+    // Its server queue view and its prompts on the wire go with it; an edit
+    // under way on one of the items ends here (the queue itself is upstream's
+    // to drop).
     if (get().queueEditing?.sessionId === sessionId) set({ queueEditing: null });
     set((s) => {
-      if (!s.serverQueues[sessionId]) return {};
+      if (!s.serverQueues[sessionId] && !s.sendingPrompts[sessionId]) return {};
       const serverQueues = { ...s.serverQueues };
+      const sendingPrompts = { ...s.sendingPrompts };
       delete serverQueues[sessionId];
-      return { serverQueues };
+      delete sendingPrompts[sessionId];
+      return { serverQueues, sendingPrompts };
     });
     if (get().activeSessionId === sessionId) get().closeSession();
     set({ notice: "notice.sessionClosed" });
@@ -3050,6 +3085,7 @@ export const useAppStore = create<AppState>((set, get) => {
     activeSessionId: null,
     messages: [],
     pendingPrompts: loadPending(),
+    sendingPrompts: {},
     serverQueues: {},
     queueBusy: {},
     queueEditing: null,
@@ -3732,13 +3768,17 @@ export const useAppStore = create<AppState>((set, get) => {
         // Other sessions' pending dialogs stay: a request raised in session
         // A keeps waiting in the bridge's first-response-wins race, and the
         // awaitingPermission badge points the user back into A to answer.
+        // The leaving session's prompts on the wire are not answered into
+        // the next session's transcript: the replay shows what became of them.
         const permissions = { ...s.permissions };
         const elicitations = { ...s.elicitations };
         const serverQueues = { ...s.serverQueues };
+        const sendingPrompts = { ...s.sendingPrompts };
         if (s.activeSessionId) {
           delete permissions[s.activeSessionId];
           delete elicitations[s.activeSessionId];
           delete serverQueues[s.activeSessionId];
+          delete sendingPrompts[s.activeSessionId];
         }
         return {
           activeSessionId: null,
@@ -3747,6 +3787,7 @@ export const useAppStore = create<AppState>((set, get) => {
           permissions,
           elicitations,
           serverQueues,
+          sendingPrompts,
           notice: null,
           replayCursor: null,
           hasMore: false,
@@ -4535,8 +4576,25 @@ export const useAppStore = create<AppState>((set, get) => {
           ],
         };
       }
-      set((state) => ({ messages: [...state.messages, msg] }));
       const sessionId = s.activeSessionId;
+      // Behind a running turn — or where the server's routing already says
+      // the input will not open a turn of its own — where it lands is the
+      // bridge's to announce (the answer's `delivery`).
+      const routing = routingOf(s.serverQueues[sessionId]);
+      const behindTurn = s.isRunning || routing === "enqueue" || routing === "guide";
+      if (behindTurn) {
+        // Painted now, the message showed in the transcript AND in the queue
+        // until the answer retracted the bubble. It waits as a sending row
+        // instead, and is painted below only by a `started` answer.
+        set((state) => ({
+          sendingPrompts: {
+            ...state.sendingPrompts,
+            [sessionId]: [...(state.sendingPrompts[sessionId] ?? []), { id: msg.id, draft }],
+          },
+        }));
+      } else {
+        set((state) => ({ messages: [...state.messages, msg] }));
+      }
       set({ isRunning: true });
       localPromptActive = true;
       // A server-rejected prompt (compaction busy window, "a prompt is
@@ -4583,18 +4641,32 @@ export const useAppStore = create<AppState>((set, get) => {
         } | null;
         // Inserted: from here the state snapshots own the turn.
         localPromptActive = false;
+        const sending = dropSending(sessionId, msg.id);
         const delivery = result?._meta?.zcode?.delivery;
         if (delivery === "queued" || delivery === "guided") {
           // The input joined the server queue (shown from queue_changed) or
-          // the running turn: the optimistic bubble has no turn of its own.
+          // the running turn: it has no bubble of its own.
           set((state) => ({
             messages: state.messages.filter((m) => m.id !== msg.id),
           }));
           if (!get().sessionStates[sessionId]?.running) set({ isRunning: false });
           return;
         }
-        if (typeof result?.messageId === "string" && result.messageId) {
-          const wireId = result.messageId;
+        const wireId =
+          typeof result?.messageId === "string" && result.messageId ? result.messageId : null;
+        if (sending) {
+          // A turn started under the input: its bubble lands only now, after
+          // what the batched updates said so far, so it never cuts into the
+          // turn it preempted. The bridge's echo (sent at the turn's start)
+          // may have opened the message itself already — then it stays.
+          flushUpdateBatch();
+          set((state) => ({
+            messages:
+              wireId && state.messages.some((m) => m.id === wireId)
+                ? state.messages
+                : [...state.messages, wireId ? { ...msg, id: wireId, mid: wireId } : msg],
+          }));
+        } else if (wireId) {
           // The bridge echoes the inserted message under the backend's id
           // (the same id the history replay carries): adopt it so the echo
           // merges into this bubble instead of opening a second one. The
@@ -4610,6 +4682,8 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         if (turnEndedWhileLocal.delete(sessionId)) settleTurnEnd(sessionId);
       } catch (e) {
+        // Whatever went wrong, the wire is done with it.
+        dropSending(sessionId, msg.id);
         if (isTransientConnError(e)) {
           // A dropped connection kills the in-flight prompt, but the
           // reconnect replay rebuilds the truth — stay quiet and let the
@@ -4694,10 +4768,20 @@ export const useAppStore = create<AppState>((set, get) => {
       if (queue.length === 0) {
         // Nothing of ours is waiting: promote the server queue's first item
         // that is at rest and not frozen for an editor.
-        const head = s.serverQueues[sid]?.queue.items.find(
+        const queueView = s.serverQueues[sid];
+        const head = queueView?.queue.items.find(
           (item) => isQueueItemAtRest(item) && !item.editLock,
         );
-        if (head) void get().queueSendNow(sid, head.queueItemId);
+        if (!head) return;
+        const promotion = queueView?.availability?.sendQueuedNow;
+        if (promotion && !promotion.allowed) {
+          // Upstream refuses it — mid-turn for the relay's queue, which never
+          // preempts. Said in upstream's own terms: silence here read as
+          // "already sent".
+          notifyQueueFailure(promotion.reasonCode);
+          return;
+        }
+        void get().queueSendNow(sid, head.queueItemId);
         return;
       }
       // During replay there is no turn to interrupt; the queue fires on load.
