@@ -112,10 +112,6 @@ fn engine_detail(engine: &EngineProbe) -> String {
 const STREAM_FADE_MS: u64 = 280;
 const STREAM_FADE_STAGGER_MS: u64 = 10;
 
-/// "Stop Turns & Quit" holds the window open this long after sending the
-/// `session/cancel` notifications — fire-and-forget frames need a beat to
-/// reach the socket before the process may exit.
-const QUIT_FLUSH_MS: u64 = 800;
 /// The left rail's fixed width — the drawer anchors flush against its right
 /// edge (taffy's border-box default makes `w(px(40))` the full 40px).
 const RAIL_WIDTH: f32 = 40.;
@@ -124,8 +120,8 @@ const RAIL_WIDTH: f32 = 40.;
 /// usable at typical window sizes.
 const DRAWER_WIDTH: f32 = 380.;
 
-// The `Quit` action (⌘Q / the app menu's Quit item) — handled by
-// `Workbench::on_quit_action` for the quit guard. `FocusSessionSearch` is ⌘K;
+// The `Quit` action (⌘Q / the app menu's Quit item) — `Workbench::on_quit_action`
+// closes the window with it, no confirmation. `FocusSessionSearch` is ⌘K;
 // `SelectTab1..9` are ⌘1..⌘9 (requirements §4's basic desktop shortcuts).
 // `StopTurn` is Esc — `session/cancel` on the running turn (ChatView's
 // Cancel, at keyboard distance; a pending approval card answers Esc first
@@ -237,10 +233,6 @@ pub struct Workbench {
     card: Option<Entity<ApprovalCard>>,
     /// Whether the scroller's last row is the approval card.
     card_row: bool,
-    /// Quit-dialog state: the modal is up (one at a time), a stop-all is
-    /// flushing its cancels before the window may close, and the flag that
-    /// lets the confirmed pass-through close without asking again.
-    quit_dialog_open: bool,
     /// The About modal (req 2.7) — the app menu's About target.
     about_open: bool,
     /// The last terminal-bell notice (req 2.9) — throttle only; the notice
@@ -249,8 +241,6 @@ pub struct Workbench {
     /// Diff blocks switched to split view (req 2.1), keyed by
     /// (row id, part index, block index).
     diff_split: std::collections::HashSet<(String, usize, usize)>,
-    quit_stopping: bool,
-    quit_confirmed: bool,
     /// The left dock (view-local layout, never wire state): the sessions
     /// panel's open/collapsed flag and the splitter's persisted sizes.
     dock_open: bool,
@@ -1868,9 +1858,6 @@ impl Workbench {
             notice: None,
             card: None,
             card_row: false,
-            quit_dialog_open: false,
-            quit_stopping: false,
-            quit_confirmed: false,
             dock_open: true,
             dock_sizes,
             last_viewport_w: None,
@@ -1959,74 +1946,16 @@ impl Workbench {
             _composer_sub: composer_sub,
         };
 
-        // The quit guard's window-close half (⌘Q arrives as the QuitApp
-        // action, registered in main.rs): veto the close while sessions run,
-        // ask once, then let the confirmed close through.
-        let weak = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |window, cx| {
-            weak.update(cx, |wb, cx| wb.request_quit(window, cx))
-                .unwrap_or(true)
-        });
         this.apply_snapshot_inner(cx);
         this
     }
 
-    // -- quit guard ----------------------------------------------------------
-
-    /// The shared quit path for ⌘Q and window close. Returns whether the
-    /// window may close now; with turns THIS app started still running it
-    /// opens the quit dialog first (and returns false — a dialog button
-    /// does the close). Turns other clients started are never ours to
-    /// stop, so they never gate quitting: nothing of ours running means
-    /// the window closes with no dialog at all.
-    pub fn request_quit(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.quit_confirmed {
-            return true;
-        }
-        if self.quit_dialog_open || self.quit_stopping {
-            return false;
-        }
-        if self.snap.own_running_session_count == 0 {
-            return true;
-        }
-        self.quit_dialog_open = true;
-        cx.notify();
-        false
-    }
-
-    /// "Stop Turns & Quit" from the quit dialog: `session/cancel` on every
-    /// own running turn, then a short flush window before the window
-    /// actually closes — the cancels are fire-and-forget notifications, and
-    /// removing the window at once could exit the process before the
-    /// sockets write them out.
-    fn stop_own_turns_and_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.runtime.send(UiCommand::CancelOwnTurns);
-        self.quit_dialog_open = false;
-        self.quit_stopping = true;
-        cx.notify();
-        let handle = window.window_handle();
-        let flush = cx
-            .background_executor()
-            .timer(Duration::from_millis(QUIT_FLUSH_MS));
-        cx.spawn(async move |this, cx| {
-            flush.await;
-            if let Some(entity) = this.upgrade() {
-                let _ = cx.update_entity(&entity, |wb, cx| {
-                    wb.quit_stopping = false;
-                    wb.quit_confirmed = true;
-                    cx.notify();
-                });
-            }
-            // The confirmed close: the last window closing quits the app
-            // (QuitMode::LastWindowClosed, main.rs) — the same outcome ⌘Q
-            // promised.
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
-        })
-        .detach();
-    }
-
-    fn on_quit_action(&mut self, _: &QuitApp, window: &mut Window, cx: &mut Context<Self>) {
-        self.request_quit(window, cx);
+    /// ⌘Q (and the app menu's Quit item): close at once — no confirmation.
+    /// Turns this app started keep running on the hub (turns other clients
+    /// started are untouched anyway); the last window closing quits the app
+    /// (QuitMode::LastWindowClosed, main.rs).
+    fn on_quit_action(&mut self, _: &QuitApp, window: &mut Window, _cx: &mut Context<Self>) {
+        window.remove_window();
     }
 
     // -- dock & shortcuts ----------------------------------------------------
@@ -2512,9 +2441,8 @@ impl Workbench {
         .map(|el| el.into_any_element())
     }
 
-    /// Esc: close the topmost layer first — the quit dialog swallows it
-    /// (dismiss, keep the window; a flushing stop-all is NOT cancellable),
-    /// then the lightbox (K2), the rename sheet, the new-session sheet (the
+    /// Esc: close the topmost layer first — the lightbox (K2), the rename
+    /// sheet, the new-session sheet (the
     /// TS back-handler stack, `creating` guard included via the command's
     /// no-op-while-busy); then the settings ladder (ADR-0014 §3): the gate
     /// sheet → an open form → the overlay itself; the quota drawer; then an
@@ -2532,11 +2460,7 @@ impl Workbench {
         if self.terminal_focused(window, cx) {
             return;
         }
-        if self.quit_dialog_open {
-            // Esc on the quit dialog keeps the window — modal dismiss only
-            // (a flushing stop-all below is NOT cancellable).
-            self.quit_dialog_open = false;
-        } else if self.about_open {
+        if self.about_open {
             self.about_open = false;
         } else if self.lightbox.take().is_some() {
             // View-local — closing it is purely ours.
@@ -2673,7 +2597,7 @@ impl Workbench {
 
     /// One-tap update restart (req 2.14): the swap already landed on disk
     /// (the update page's "done" stage), so spawn the new binary detached
-    /// and take the confirmed-quit path out — no manual quit-and-reopen.
+    /// and close this one — no manual quit-and-reopen.
     pub(crate) fn on_relaunch_app(
         &mut self,
         _: &RelaunchApp,
@@ -2683,8 +2607,6 @@ impl Workbench {
         if let Ok(exe) = std::env::current_exe() {
             let _ = std::process::Command::new(exe).spawn();
         }
-        self.quit_confirmed = true;
-        self.quit_dialog_open = false;
         window.remove_window();
     }
 
@@ -2930,13 +2852,6 @@ impl Workbench {
                     self.tab_terminals.values().map(Vec::len).sum::<usize>();
                 if panes_before != panes_after {
                     self.report_pane_inventory();
-                }
-                // The quit dialog's reason can expire under it: the last own
-                // turn settled while the user was deciding. Drop the modal —
-                // there is nothing left to choose. (A flushing stop-all is
-                // keyed on quit_stopping and rides through.)
-                if self.quit_dialog_open && self.snap.own_running_session_count == 0 {
-                    self.quit_dialog_open = false;
                 }
                 // The form lives only inside the page (TS ConfigFormSheet
                 // unmounts with it); a page closed under an open form drops
@@ -3835,7 +3750,7 @@ impl Workbench {
         // Left cluster (batch U — user: "the left side carried nothing
         // actionable"): the hub's version while connected (the phase label
         // only while there is no hub to name), the running-session count
-        // (the quit guard's number) or the active turn, then any transient
+        // or the active turn, then any transient
         // note. The hub address left the bar — it lives in the settings
         // drawer's server book, where it can be acted on. The number is the
         // HUB's, not the active tab's bridge: bridges outlive a hub
@@ -9821,10 +9736,9 @@ impl Render for Workbench {
                 })
                 .detach();
             }))
-            // ⌘Q (and the app menu's Quit item) lands here for the quit
-            // guard before anything closes; so do ⌘K (session search) and
-            // ⌘1..9 (tab selection) — the shortcuts fire from any focus
-            // inside the workbench tree.
+            // ⌘Q (and the app menu's Quit item) lands here to close the
+            // window; so do ⌘K (session search) and ⌘1..9 (tab selection) —
+            // the shortcuts fire from any focus inside the workbench tree.
              .on_action(cx.listener(Self::on_quit_action))
              .on_action(cx.listener(Self::on_focus_search))
              .on_action(cx.listener(Self::on_stop_turn))
@@ -9899,8 +9813,8 @@ impl Render for Workbench {
                 this.child(self.render_rename_sheet(cx))
             })
             // The session-history dialog (its entry lives in the sessions
-            // panel): above the dock and drawers; the file viewer, lightbox
-            // and quit dialog stay above it.
+            // panel): above the dock and drawers; the file viewer and
+            // lightbox stay above it.
             .when(self.snap.history.open, |this| {
                 this.child(self.render_history_dialog(cx))
             })
@@ -10015,13 +9929,8 @@ impl Render for Workbench {
             .when(self.lightbox.is_some(), |this| {
                 this.child(self.render_lightbox(window, cx))
             })
-            // The quit dialog outranks even the lightbox (priority 3): it is
-            // app-level, and ⌘Q can fire over any open layer.
-            .when(self.quit_dialog_open || self.quit_stopping, |this| {
-                this.child(self.render_quit_dialog(window, cx))
-            })
-            // The About modal (req 2.7): same overlay shape, below the quit
-            // dialog (⌘Q over it still works).
+            // The About modal (req 2.7): the lightbox's deferred overlay
+            // shape.
             .when(self.about_open, |this| {
                 this.child(self.render_about_dialog(window, cx))
             })
@@ -10042,8 +9951,8 @@ impl Workbench {
     /// beside the surface they open, so the drawer opens on their side.
     /// Non-modal by design — no backdrop, so the UI beside it stays fully
     /// interactive; the X, Esc, and the rail toggle close it. Later root
-    /// siblings (sheets, file viewer) and the deferred layers (lightbox,
-    /// quit dialog) paint above.
+    /// siblings (sheets, file viewer) and the deferred layers (lightbox)
+    /// paint above.
     /// The all-providers quota drawer (the one drawer left): slides out
     /// beside the rail, floating above the current surface. The refresh
     /// rides the header; the body is pure content from the shared card
@@ -10218,148 +10127,8 @@ impl Workbench {
         .into_any_element()
     }
 
-    /// The quit dialog (requirements §4): opens when turns THIS app started
-    /// are still running — Quit Only closes the app and leaves every turn
-    /// running (the default), Stop Turns & Quit cancels the own turns first
-    /// and closes once the cancels flushed. Turns other clients started are
-    /// never touched either way; Esc and the backdrop dismiss the dialog and
-    /// keep the window. Deferred like the lightbox — above every layer, one
-    /// priority step higher still.
-    fn render_quit_dialog(&self, window: &mut Window, cx: &Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let wb = cx.entity();
-        let n = self.snap.own_running_session_count;
-        let viewport = window.viewport_size();
-        let stopping = self.quit_stopping;
-
-        let mut card = div()
-            .id("quit-dialog")
-            .test_support()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .w_full()
-            .max_w(px(440.))
-            .p_4()
-            .rounded_lg()
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.title_bar)
-            // The card swallows backdrop clicks (its own close).
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .child(
-                div()
-                    .text_size(ui_text(13.))
-                    .text_color(theme.foreground)
-                    .child(t!("quit.title").into_owned()),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .text_size(ui_text(12.))
-                    .text_color(theme.muted_foreground)
-                    .child(fill(
-                        &t_count("quit.body", n as u64),
-                        &[("n", &n.to_string())],
-                    )),
-            );
-        if stopping {
-            card = card.child(
-                div()
-                    .id("quit-stopping")
-                    .test_support()
-                    .text_size(ui_text(12.))
-                    .text_color(theme.muted_foreground)
-                    .child(t!("quit.stopping").into_owned()),
-            );
-        } else {
-            card = card.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .justify_end()
-                    .child(
-                        Button::new("quit-stop")
-                            .secondary()
-                            .small()
-                            .label(t!("quit.stopAndQuit").into_owned())
-                            .on_click({
-                                let wb = wb.clone();
-                                move |_, window, cx| {
-                                    wb.update(cx, |wb, cx| {
-                                        wb.stop_own_turns_and_quit(window, cx);
-                                    });
-                                }
-                            }),
-                    )
-                    // The default choice (requirements §4): quit as-is.
-                    .child(
-                        Button::new("quit-only")
-                            .primary()
-                            .small()
-                            .label(t!("quit.quitOnly").into_owned())
-                            .on_click({
-                                let wb = wb.clone();
-                                move |_, window, cx| {
-                                    wb.update(cx, |wb, _| {
-                                        wb.quit_confirmed = true;
-                                        wb.quit_dialog_open = false;
-                                    });
-                                    // The confirmed close: the last window
-                                    // closing quits the app
-                                    // (QuitMode::LastWindowClosed, main.rs).
-                                    window.remove_window();
-                                }
-                            }),
-                    ),
-            );
-        }
-        let backdrop = div()
-            .id("quit-backdrop")
-            .on_scroll_wheel(|_, _, cx| {
-                cx.stop_propagation();
-            })
-            // A modal — see the lightbox backdrop: occlude cuts every surface
-            // behind it out of the wheel's hit test, the card stays live.
-            .occlude()
-            .test_support()
-            .flex()
-            .items_center()
-            .justify_center()
-            .absolute()
-            .top_0()
-            .left_0()
-            .w(viewport.width)
-            .h(viewport.height)
-            .bg(gpui::black().opacity(0.55))
-            .when(!stopping, |this| {
-                this.on_mouse_down(MouseButton::Left, {
-                    let wb = wb.clone();
-                    move |_, _, cx| {
-                        wb.update(cx, |this, cx| {
-                            this.quit_dialog_open = false;
-                            cx.notify();
-                        });
-                    }
-                })
-            })
-            .child(card);
-        deferred(
-            anchored()
-                .anchor(Anchor::TopLeft)
-                .position(point(px(0.), px(0.)))
-                .child(backdrop),
-        )
-        // Priority 3: above the lightbox's 2 — quitting outranks every layer.
-        .with_priority(3)
-        .into_any_element()
-    }
-
     /// The About modal (req 2.7): app name, version, and the hub's version —
-    /// the quit dialog's overlay shape at a lower priority.
+    /// the lightbox's overlay shape.
     fn render_about_dialog(&self, window: &mut Window, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let wb = cx.entity();
@@ -10455,7 +10224,6 @@ impl Workbench {
                 .position(point(px(0.), px(0.)))
                 .child(backdrop),
         )
-        // Below the quit dialog's 3, above the lightbox's 2.
         .with_priority(2)
         .into_any_element()
     }
@@ -12005,103 +11773,28 @@ mod ui_tests {
         .unwrap();
     }
 
-    /// The quit dialog gates on turns THIS app started only (§4): other
-    /// clients' running turns never open it; an own turn opens the
-    /// two-choice dialog, Esc dismisses it (keep window), and the stop-all
-    /// path holds the close while its cancels flush.
+    /// Quitting no longer asks (the quit dialog went away 2026-12-10): with
+    /// turns THIS app started still running, ⌘Q still closes the window at
+    /// once and no dialog paints — the turns keep running on the hub.
     #[gpui_kit::test]
-    fn quit_dialog_gates_on_own_turns_only(cx: &mut TestAppContext) {
+    fn quit_closes_at_once_even_with_own_turns_running(cx: &mut TestAppContext) {
         let _windows = super::window_test_lock();
         cx.update(|cx| {
             gpui_kit::init(cx);
             cx.set_reduce_motion(true);
         });
 
-        // Other clients' turns alone: no dialog, the window may close.
-        let mut snap = connected_snapshot();
-        snap.running_session_count = 3;
-        let (handle, wb, _rt) = cx.update(|cx| open(cx, snap, 1000.));
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
-            assert!(
-                wb.update(cx, |wb, cx| wb.request_quit(window, cx)),
-                "other clients' turns never gate quitting"
-            );
-        })
-        .unwrap();
-
-        // An own turn: the dialog opens, vetoes the close, and Esc
-        // dismisses it without quitting.
-        let mut snap = connected_snapshot();
-        snap.own_running_session_count = 1;
-        let (handle, wb, _rt) = cx.update(|cx| open(cx, snap, 1000.));
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
-            assert!(
-                !wb.update(cx, |wb, cx| wb.request_quit(window, cx)),
-                "an own running turn vetoes the close"
-            );
-        })
-        .unwrap();
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
-            assert!(window.find("quit-dialog").visible());
-            assert!(window.find("quit-only").visible());
-            assert!(window.find("quit-stop").visible());
-            wb.update(cx, |wb, cx| wb.on_stop_turn(&super::StopTurn, window, cx));
-        })
-        .unwrap();
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
-            assert!(
-                window.try_find("quit-dialog").is_none(),
-                "Esc dismisses the quit dialog"
-            );
-            assert!(
-                !wb.update(cx, |wb, cx| wb.request_quit(window, cx)),
-                "still gated — the own turn keeps running"
-            );
-        })
-        .unwrap();
-
-        // Stop Turns & Quit: the cancels flush behind a stopping card and
-        // the close stays vetoed until they did.
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
-            assert!(window.find("quit-dialog").visible(), "the reopened dialog");
-            window.click("quit-stop", cx);
-        })
-        .unwrap();
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
-            assert!(
-                window.find("quit-stopping").visible(),
-                "the flush window paints"
-            );
-            assert!(
-                !wb.update(cx, |wb, cx| wb.request_quit(window, cx)),
-                "the close stays vetoed while the cancels flush"
-            );
-        })
-        .unwrap();
-
-        // Quit Only (the default): confirms the close — the window either
-        // already went away or passes the next request through unasked.
         let mut snap = connected_snapshot();
         snap.own_running_session_count = 2;
         let (handle, wb, _rt) = cx.update(|cx| open(cx, snap, 1000.));
-        cx.update_window(handle.into(), |_, window, cx| {
+        let outcome = cx.update_window(handle.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
-            assert!(!wb.update(cx, |wb, cx| wb.request_quit(window, cx)));
-            window.click("quit-only", cx);
-        })
-        .unwrap();
-        match cx.update_window(handle.into(), |_, window, cx| {
+            wb.update(cx, |wb, cx| wb.on_quit_action(&super::QuitApp, window, cx));
             window.draw(cx).clear(cx);
             window.try_find("quit-dialog").is_none()
-                && wb.update(cx, |wb, cx| wb.request_quit(window, cx))
-        }) {
-            Ok(confirmed) => assert!(confirmed, "Quit Only confirms the close"),
+        });
+        match outcome {
+            Ok(no_dialog) => assert!(no_dialog, "no quit dialog gates the close"),
             Err(_) => {} // the window already closed — the stronger outcome
         }
     }

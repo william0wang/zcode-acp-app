@@ -279,10 +279,6 @@ pub enum UiCommand {
     },
     /// The composer's stop control: `session/cancel` on the active tab.
     CancelTurn,
-    /// The quit dialog's stop-all: `session/cancel` on EVERY session whose
-    /// running turn this app started (`SessionCore::own_turn_sessions`), not
-    /// just the active one. Turns other clients started are not ours to stop.
-    CancelOwnTurns,
     /// Stop one background item of the active tab's session (V2): a shell
     /// through `terminal/cancel`, a workflow run through `tool_call/cancel`,
     /// a subagent through its own `session/cancel`
@@ -1831,9 +1827,8 @@ pub struct WorkbenchSnapshot {
     /// tabs — the status bar's number.
     pub running_session_count: usize,
     /// Tabs with a running turn this app started (`SessionCore::own_turns`,
-    /// from the prompt's insertion until the session goes idle) — the quit
-    /// dialog's own-task number (requirements §4): turns other clients
-    /// started keep running untouched and never gate quitting.
+    /// from the prompt's insertion until the session goes idle) — turns
+    /// other clients started keep running untouched.
     pub own_running_session_count: usize,
     /// Background items still in flight across the tabs' sessions (ACP V2:
     /// shells, subagents, workflow runs) — the status bar's second number.
@@ -10513,19 +10508,6 @@ impl Driver {
                 if let Some(t) = self.active_tab_mut() {
                     if let Some(sid) = t.core.active_session_id.clone() {
                         t.core.dismiss_background(&sid, &task.key());
-                    }
-                }
-            }
-            UiCommand::CancelOwnTurns => {
-                // V2: the prompt answers at insertion, so "ours" is the
-                // session whose running turn our prompt started
-                // (SessionCore::own_turn_sessions) — not merely an
-                // unanswered prompt.
-                for t in &self.tabs {
-                    if let Some(conn) = &t.conn {
-                        for sid in t.core.own_turn_sessions() {
-                            conn.notify("session/cancel", json!({ "sessionId": sid }));
-                        }
                     }
                 }
             }

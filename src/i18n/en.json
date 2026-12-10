@@ -863,14 +863,6 @@
     "copied": "Copied",
     "reload": "Reload"
   },
-  "quit": {
-    "title": "Quit with your turns still running",
-    "body_one": "1 turn you started from this app is still running on the hub — it keeps running after it closes. Turns started from other clients are never touched.",
-    "body_other": "{{n}} turns you started from this app are still running on the hub — they keep running after it closes. Turns started from other clients are never touched.",
-    "stopping": "Stopping the running turns…",
-    "stopAndQuit": "Stop Turns & Quit",
-    "quitOnly": "Quit Only"
-  },
   "menu": {
     "about": "About ZCode ACP",
     "services": "Services",

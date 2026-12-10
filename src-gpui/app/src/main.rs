@@ -7,14 +7,12 @@
 //! layer only paints.
 //!
 //! Quit wiring: ⌘Q is bound to the workbench's `QuitApp` action and carried
-//! by a minimal native app menu; the window close rides
-//! `on_window_should_close` (registered in `Workbench::new`). Both routes
-//! run the quit guard — with turns this app started still running, the quit
-//! dialog asks first (Quit Only, the default, or Stop Turns & Quit;
-//! requirements §4); anything else closes at once. Closing the last window
-//! quits the app (`QuitMode::LastWindowClosed`), so the confirmed close and
-//! a confirmed ⌘Q end identically — and neither stops the hub or other
-//! clients' turns.
+//! by a minimal native app menu; the workbench handles the action by closing
+//! the window at once — no confirmation dialog (it went away 2026-12-10).
+//! Turns this app started keep running on the hub, and turns other clients
+//! started are never touched. Closing the last window quits the app
+//! (`QuitMode::LastWindowClosed`), so ⌘Q and the close button end
+//! identically.
 
 // `#[gpui_kit::test]` (gpui::test) nests deeply enough to need this.
 #![recursion_limit = "256"]
@@ -239,7 +237,7 @@ fn main() {
             apply_font_scale_theme(initial_font_scale, cx);
 
             // ⌘Q / Ctrl-Q dispatch the QuitApp action, which the workbench
-            // handles through the quit guard. The menu item gives macOS its
+            // handles by closing the window. The menu item gives macOS its
             // conventional application-menu Quit (key equivalent derived
             // from the binding).
             install_keybindings(cx);
@@ -291,25 +289,13 @@ fn main() {
                 }),
                 ..Default::default()
             };
-            let (window_handle, workbench) = gpui_kit::open_window(options, cx, |window, cx| {
+            let (_window_handle, workbench) = gpui_kit::open_window(options, cx, |window, cx| {
                 let runtime = runtime.clone();
                 cx.new(|cx| {
                     Workbench::new(window, cx, runtime, runtime::WorkbenchSnapshot::initial())
                 })
             })
             .expect("open the workbench window");
-
-            // The quit guard's ⌘Q half: the action may fire while a dialog
-            // layer holds focus, so listen globally rather than only on the
-            // workbench's element tree (which also listens — harmless).
-            let weak = workbench.downgrade();
-            let quit_window = window_handle;
-            cx.on_action::<QuitApp>(move |_, cx| {
-                let weak = weak.clone();
-                let _ = quit_window.update(cx, move |_, window, cx| {
-                    let _ = weak.update(cx, |wb, cx| wb.request_quit(window, cx));
-                });
-            });
 
             // The runtime event pump: snapshots from the driver thread flow into
             // the workbench entity on the main thread.
