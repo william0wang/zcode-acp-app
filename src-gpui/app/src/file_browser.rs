@@ -709,6 +709,49 @@ pub(crate) fn render_files_panel(view: &FilesPanelView, ctx: &FilesPanelCtx, cx:
         .into_any_element()
 }
 
+/// Drag payload for an entry dragged from the Session Files panel into the
+/// chat column (inserts a `@path` reference into the active session's composer).
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SessionFileDrag {
+    pub(crate) path: String,
+    pub(crate) name: String,
+    pub(crate) kind: FsEntryKind,
+}
+
+struct SessionFileDragPreview {
+    label: SharedString,
+    kind: FsEntryKind,
+}
+
+impl Render for SessionFileDragPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let icon = match self.kind {
+            FsEntryKind::Dir => Icon::new(KitIconName::Folder).text_color(theme.accent),
+            FsEntryKind::Symlink => Icon::new(KitIconName::Link2).text_color(theme.muted_foreground),
+            FsEntryKind::File => Icon::new(KitIconName::FileText).text_color(theme.muted_foreground),
+        }
+        .size_4()
+        .flex_none();
+        div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.title_bar)
+            .font_family(theme.mono_font_family.clone())
+            .text_size(ui_text(13.))
+            .text_color(theme.foreground)
+            .max_w(px(280.))
+            .child(icon)
+            .child(div().min_w_0().truncate().child(self.label.clone()))
+    }
+}
+
 fn render_entry_row(
     dir: &str,
     entry: &FsEntry,
@@ -724,6 +767,11 @@ fn render_entry_row(
     .size_4()
     .flex_none();
     let target = join_dir(dir, &entry.name);
+    let drag_payload = SessionFileDrag {
+        path: target.clone(),
+        name: entry.name.clone(),
+        kind: entry.kind,
+    };
     let runtime = runtime.clone();
     div()
         .id(SharedString::from(format!("files-entry-{}", entry.name)))
@@ -736,6 +784,12 @@ fn render_entry_row(
         .rounded_md()
         .hover(|h| h.bg(crate::ui_tokens::hover_bg()))
         .cursor_pointer()
+        .on_drag(drag_payload, |drag, _, _, cx| {
+            cx.stop_propagation();
+            let label = SharedString::from(drag.path.clone());
+            let kind = drag.kind;
+            cx.new(|_| SessionFileDragPreview { label, kind })
+        })
         .child(icon)
         .child(
             div()
@@ -834,7 +888,23 @@ pub(crate) fn render_file_viewer(
                 .text_size(ui_text(12.))
                 .text_color(theme.muted_foreground)
                 .child(format!("{} · {}", fmt_size(view.size), kind_label(view.kind))),
-        );
+        )
+        .child({
+            let wb_insert = wb.clone();
+            let runtime = runtime.clone();
+            let path = view.path.clone();
+            Button::new("file-viewer-insert-chat")
+                .ghost()
+                .xsmall()
+                .icon(KitIconName::MessageSquare)
+                .tooltip(t!("files.insertToChat"))
+                .on_click(move |_, _, cx| {
+                    let _ = wb_insert.update(cx, |wb, cx| {
+                        wb.insert_session_file_reference(&path, false, cx);
+                    });
+                    runtime.send(UiCommand::FilesCloseView);
+                })
+        });
     if md {
         let wb_toggle = wb.clone();
         let path = view.path.clone();

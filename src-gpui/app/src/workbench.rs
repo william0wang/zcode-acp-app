@@ -66,7 +66,7 @@ use crate::approval_card::{
 use crate::diff_view::{blocks_of, DiffBlock, DiffLine, DiffLineKind};
 use crate::file_browser::{
     absolute_dir, is_loopback_hub, render_file_viewer, render_files_header, render_files_panel,
-    FilesPanelCtx,
+    FilesPanelCtx, SessionFileDrag,
 };
 use crate::i18n::{fill, fmt_relative, now_ms, parse_iso_ms, t_count};
 use crate::models_page::ModelsForm;
@@ -3394,6 +3394,10 @@ impl Workbench {
             return;
         };
         let token = &value[start..end];
+        self.sync_mention_listing_for(token);
+    }
+
+    fn sync_mention_listing_for(&mut self, token: &str) {
         let dir = mention_dir_of(token);
         if self.snap.mention_listings.contains_key(&dir) {
             return;
@@ -3442,10 +3446,18 @@ impl Workbench {
         let Some(menu) = self.slash_menu(cx) else {
             return;
         };
-        let Some(item) = menu.matches.get(menu.highlight) else {
+        self.stage_slash_select_at(menu.highlight, cx);
+    }
+
+    fn stage_slash_select_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(menu) = self.slash_menu(cx) else {
+            return;
+        };
+        let Some(item) = menu.matches.get(index) else {
             return;
         };
         let inserted = item.insert.clone();
+        let is_dir = item.dir;
         let value = self.composer.read(cx).value().to_string();
         let mut text = String::with_capacity(value.len() + inserted.len());
         text.push_str(&value[..menu.start]);
@@ -3456,14 +3468,17 @@ impl Workbench {
             text: text.clone(),
             position: caret_position_of(&text, caret),
         });
-        // Dismissal keyed by the inserted token WITHOUT the trailing space,
-        // so the menu stays closed for what just landed.
-        self.slash_dismissed = Some(inserted.trim_end().to_string());
+        // Directory mentions keep drilling: keep the menu open and fetch the
+        // selected subdirectory's listing immediately. Leaf entries dismiss
+        // the menu for what just landed.
+        if is_dir {
+            self.slash_dismissed = None;
+            self.sync_mention_listing_for(&inserted);
+        } else {
+            self.slash_dismissed = Some(inserted.trim_end().to_string());
+        }
         self.slash_highlight = 0;
         self.slash_token = None;
-        // A directory mention keeps drilling: its new token needs the next
-        // listing.
-        self.sync_mention_listing(cx);
         cx.notify();
     }
 
@@ -3498,6 +3513,48 @@ impl Workbench {
     }
 
     // -- attachment staging (ChatView addFiles / onPaste / drag-drop) ------
+
+    pub(crate) fn insert_session_file_reference(
+        &mut self,
+        path: &str,
+        is_dir: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .snap
+            .active
+            .as_ref()
+            .and_then(|t| t.session_id.as_ref())
+            .is_none()
+        {
+            return;
+        }
+        self.append_to_composer(format_session_file_reference(path, is_dir), cx);
+    }
+
+    fn append_to_composer(&mut self, tail: String, cx: &mut Context<Self>) {
+        if tail.is_empty() {
+            return;
+        }
+        match &mut self.composer_append {
+            Some(existing) => {
+                if !existing.is_empty() && !existing.ends_with(char::is_whitespace) {
+                    existing.push(' ');
+                }
+                existing.push_str(&tail);
+            }
+            None => self.composer_append = Some(tail),
+        }
+        cx.notify();
+    }
+
+    fn on_session_file_dropped(&mut self, drag: &SessionFileDrag, cx: &mut Context<Self>) {
+        self.insert_session_file_reference(
+            &drag.path,
+            drag.kind == protocol::hub::FsEntryKind::Dir,
+            cx,
+        );
+    }
 
     /// Runs one batch of raw inputs through the pipeline off the main
     /// thread and stages the survivors, enforcing the MAX_IMAGES cap with a
@@ -4073,6 +4130,8 @@ impl Workbench {
         // plan bar, scroller, notice, toast, composer — the v_resizable
         // split's top panel while the terminal is open.
         let chat_stack = div()
+            .id("chat-drop-zone")
+            .test_support()
             .flex()
             .flex_col()
             .flex_1()
@@ -4082,6 +4141,15 @@ impl Workbench {
             // stack's wide min-contents instead of pushing the column past
             // the window's right edge.
             .overflow_hidden()
+            .border_1()
+            .border_color(theme.background.opacity(0.0))
+            .drag_over::<SessionFileDrag>(|this, _, _, cx| {
+                this.border_color(cx.theme().accent)
+                    .bg(cx.theme().accent.opacity(0.05))
+            })
+            .on_drop(cx.listener(|this, drag: &SessionFileDrag, _window, cx| {
+                this.on_session_file_dropped(drag, cx);
+            }))
             .child(self.render_tab_strip(cx))
             // The plan/todo strip (E3 — ChatScreen's PlanPanel above the
             // chat): only with entries from the active session's `plan`
@@ -8077,54 +8145,77 @@ fn mention_token_range(value: &str, caret: usize) -> Option<(usize, usize)> {
     }
 }
 
-/// The directory part of a mention token: "@/src/rea" → "/src" (trailing
-/// incomplete segment dropped); "@" → "" (the root).
-fn mention_dir_of(token: &str) -> String {
-    let body = &token[1..];
+/// Splits a mention token (`@src/rea`, `@/src/rea`, `@.env`) into its
+/// session-root-relative directory and trailing segment.
+fn mention_dir_and_seg(token: &str) -> (String, String) {
+    let body = token.strip_prefix('@').unwrap_or(token).trim_start_matches('/');
     match body.rfind('/') {
-        Some(ix) => body[..ix].to_string(),
-        None => String::new(),
+        Some(ix) => (body[..ix].to_string(), body[ix + 1..].to_string()),
+        None => (String::new(), body.to_string()),
     }
+}
+
+/// The directory part of a mention token: `@src/rea` → `src`, `@` → `""`.
+fn mention_dir_of(token: &str) -> String {
+    mention_dir_and_seg(token).0
 }
 
 /// The mention entries for a token (req 0.7): the token's directory's
 /// listing, filtered by the last segment (case-insensitive), dirs first —
 /// the server already sorts dirs-first in byte order, the filter keeps
-/// that order. Directories insert with a trailing "/" so the next
-/// keystroke drills in.
+/// that order. Includes hidden/dot files (sorted after normal files unless
+/// the query starts with `.`) and ignored directories returned by `/fs/list`.
+/// Directories insert with a trailing "/" so the next keystroke drills in.
 fn mention_items(
     token: &str,
     listings: &std::collections::HashMap<String, protocol::hub::FsListing>,
 ) -> Vec<CompleteItem> {
-    let dir = mention_dir_of(token);
-    let seg = &token[1 + dir.len()..].to_lowercase();
+    let (dir, seg) = mention_dir_and_seg(token);
+    let seg_lower = seg.to_lowercase();
     let Some(listing) = listings.get(&dir) else {
         return Vec::new();
     };
-    listing
-        .entries
-        .iter()
-        .filter(|e| !e.name.starts_with('.') && e.name.to_lowercase().starts_with(seg))
-        .map(|e| {
-            let dir_entry = e.kind == protocol::hub::FsEntryKind::Dir;
-            let slash_dir = if dir.is_empty() {
-                String::new()
-            } else {
-                format!("{}/", dir.trim_end_matches('/'))
-            };
-            let insert = if dir_entry {
-                format!("@{slash_dir}{}/", e.name)
-            } else {
-                format!("@{slash_dir}{} ", e.name)
-            };
-            CompleteItem {
-                label: e.name.clone(),
-                insert,
-                desc: None,
-                dir: dir_entry,
-            }
-        })
-        .collect()
+    let slash_dir = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("{}/", dir.trim_end_matches('/'))
+    };
+    let mut visible = Vec::new();
+    let mut hidden = Vec::new();
+    for e in &listing.entries {
+        let is_dot = e.name.starts_with('.');
+        let name_lower = e.name.to_lowercase();
+        let matches = if seg_lower.is_empty() {
+            true
+        } else if seg_lower.starts_with('.') {
+            name_lower.starts_with(&seg_lower)
+        } else {
+            name_lower.starts_with(&seg_lower)
+                || (is_dot && name_lower[1..].starts_with(&seg_lower))
+        };
+        if !matches {
+            continue;
+        }
+        let dir_entry = e.kind == protocol::hub::FsEntryKind::Dir;
+        let insert = if dir_entry {
+            format!("@{slash_dir}{}/", e.name)
+        } else {
+            format!("@{slash_dir}{} ", e.name)
+        };
+        let item = CompleteItem {
+            label: e.name.clone(),
+            insert,
+            desc: None,
+            dir: dir_entry,
+        };
+        if is_dot && !seg_lower.starts_with('.') {
+            hidden.push(item);
+        } else {
+            visible.push(item);
+        }
+    }
+    visible.extend(hidden);
+    visible
 }
 
 /// lsp-style (line, character) of a byte offset — parks the caret after a
@@ -8188,6 +8279,23 @@ fn read_dropped_paths(paths: Vec<std::path::PathBuf>) -> (Vec<StageInput>, Optio
     (inputs, tail)
 }
 
+/// Formats a session-relative file or directory path for composer insertion
+/// (drag-drop from Session Files or FileViewer insert). Normal paths use the
+/// `@path ` mention form; whitespace-carrying paths quote so tokens don't split.
+fn format_session_file_reference(path: &str, is_dir: bool) -> String {
+    let trimmed = path.trim_start_matches('/');
+    let rel = if is_dir {
+        format!("{}/", trimmed.trim_end_matches('/'))
+    } else {
+        trimmed.to_string()
+    };
+    if rel.chars().any(char::is_whitespace) {
+        format!("{rel:?} ")
+    } else {
+        format!("@{rel} ")
+    }
+}
+
 /// The drop reference form: the absolute path verbatim, debug-quoted only
 /// when it carries whitespace (a bare space would split the reference).
 fn quoted_drop_path(path: &std::path::Path) -> String {
@@ -8236,6 +8344,151 @@ mod drop_ref_tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod mention_and_file_drop_tests {
+    use super::{format_session_file_reference, mention_dir_and_seg, mention_items};
+    use protocol::hub::{FsEntry, FsEntryKind, FsListing};
+    use std::collections::HashMap;
+
+    fn entry(name: &str, kind: FsEntryKind) -> FsEntry {
+        FsEntry {
+            name: name.to_string(),
+            kind,
+            size: 10,
+            mtime: Some(1),
+        }
+    }
+
+    #[test]
+    fn mention_dir_and_seg_splits_root_hidden_and_subdirectories() {
+        assert_eq!(mention_dir_and_seg("@"), (String::new(), String::new()));
+        assert_eq!(mention_dir_and_seg("@/"), (String::new(), String::new()));
+        assert_eq!(mention_dir_and_seg("@.env"), (String::new(), ".env".to_string()));
+        assert_eq!(
+            mention_dir_and_seg("@src/rea"),
+            ("src".to_string(), "rea".to_string())
+        );
+        assert_eq!(
+            mention_dir_and_seg("@/src/rea"),
+            ("src".to_string(), "rea".to_string())
+        );
+        assert_eq!(
+            mention_dir_and_seg("@.zcode/docs/"),
+            (".zcode/docs".to_string(), String::new())
+        );
+    }
+
+    #[test]
+    fn mention_items_include_hidden_ignored_and_subdirectories() {
+        let mut listings = HashMap::new();
+        listings.insert(
+            String::new(),
+            FsListing {
+                root: "/repo".to_string(),
+                entries: vec![
+                    entry(".zcode", FsEntryKind::Dir),
+                    entry("node_modules", FsEntryKind::Dir),
+                    entry("src", FsEntryKind::Dir),
+                    entry(".env", FsEntryKind::File),
+                    entry(".gitignore", FsEntryKind::File),
+                    entry("README.md", FsEntryKind::File),
+                    entry("env.ts", FsEntryKind::File),
+                ],
+                truncated: false,
+            },
+        );
+        listings.insert(
+            "src".to_string(),
+            FsListing {
+                root: "/repo".to_string(),
+                entries: vec![
+                    entry(".hidden.rs", FsEntryKind::File),
+                    entry("main.rs", FsEntryKind::File),
+                ],
+                truncated: false,
+            },
+        );
+        listings.insert(
+            ".zcode".to_string(),
+            FsListing {
+                root: "/repo".to_string(),
+                entries: vec![
+                    entry("docs", FsEntryKind::Dir),
+                    entry("config.json", FsEntryKind::File),
+                ],
+                truncated: false,
+            },
+        );
+
+        // `@` lists non-dotfiles (including ignored dirs like node_modules) first,
+        // followed by hidden dotfiles so everything is selectable.
+        let root_all: Vec<_> = mention_items("@", &listings)
+            .into_iter()
+            .map(|i| i.label)
+            .collect();
+        assert_eq!(
+            root_all,
+            vec![
+                "node_modules",
+                "src",
+                "README.md",
+                "env.ts",
+                ".zcode",
+                ".env",
+                ".gitignore",
+            ]
+        );
+
+        // `@.` filters straight to hidden entries.
+        let dot_items: Vec<_> = mention_items("@.", &listings)
+            .into_iter()
+            .map(|i| (i.label, i.insert, i.dir))
+            .collect();
+        assert_eq!(
+            dot_items,
+            vec![
+                (".zcode".to_string(), "@.zcode/".to_string(), true),
+                (".env".to_string(), "@.env ".to_string(), false),
+                (".gitignore".to_string(), "@.gitignore ".to_string(), false),
+            ]
+        );
+
+        // `@env` matches both `env.ts` and `.env`.
+        let env_items: Vec<_> = mention_items("@env", &listings)
+            .into_iter()
+            .map(|i| i.label)
+            .collect();
+        assert_eq!(env_items, vec!["env.ts", ".env"]);
+
+        // Subdirectory drill-down works for both normal (`@src/ma`) and hidden (`@.zcode/`) dirs.
+        let src_ma: Vec<_> = mention_items("@src/ma", &listings)
+            .into_iter()
+            .map(|i| i.insert)
+            .collect();
+        assert_eq!(src_ma, vec!["@src/main.rs "]);
+
+        let zcode_dir: Vec<_> = mention_items("@.zcode/", &listings)
+            .into_iter()
+            .map(|i| i.insert)
+            .collect();
+        assert_eq!(zcode_dir, vec!["@.zcode/docs/", "@.zcode/config.json "]);
+    }
+
+    #[test]
+    fn format_session_file_reference_quotes_spaces_and_marks_dirs() {
+        assert_eq!(
+            format_session_file_reference("src/main.rs", false),
+            "@src/main.rs "
+        );
+        assert_eq!(format_session_file_reference(".env", false), "@.env ");
+        assert_eq!(format_session_file_reference("src", true), "@src/ ");
+        assert_eq!(
+            format_session_file_reference("docs/my notes.md", false),
+            "\"docs/my notes.md\" "
+        );
     }
 }
 
@@ -8334,15 +8587,24 @@ fn render_slash_menu(
             .min_w_0()
             .when(selected, |this| this.bg(theme.secondary))
             .hover(|this| this.bg(crate::ui_tokens::hover_bg()))
+            .cursor_pointer()
             .on_click({
                 let wb = wb.clone();
                 move |_, _, cx| {
-                    let _ = wb.update(cx, |this, cx| this.stage_slash_select(cx));
+                    let _ = wb.update(cx, |this, cx| this.stage_slash_select_at(ix, cx));
                 }
             })
             .when(item.dir, |this| {
                 this.child(
                     Icon::new(KitIconName::Folder)
+                        .xsmall()
+                        .flex_none()
+                        .text_color(theme.muted_foreground),
+                )
+            })
+            .when(mention && !item.dir, |this| {
+                this.child(
+                    Icon::new(KitIconName::FileText)
                         .xsmall()
                         .flex_none()
                         .text_color(theme.muted_foreground),
@@ -9655,18 +9917,26 @@ impl Render for Workbench {
         }
         // A dropped non-image file or directory appends its path reference
         // to the composer text — read at apply time, so typing since the
-        // drop survives.
+        // drop survives — and focuses the composer with the caret at the end.
         if let Some(tail) = self.composer_append.take() {
             let composer = self.composer.clone();
             window.defer(cx, move |window, cx| {
-                composer.update(cx, |state, cx| {
+                let focus = composer.update(cx, |state, cx| {
                     let mut text = state.value().to_string();
                     if !text.is_empty() && !text.ends_with(char::is_whitespace) {
                         text.push(' ');
                     }
                     text.push_str(&tail);
+                    let (line, character) = caret_position_of(&text, text.len());
                     state.set_value(&text, window, cx);
+                    state.set_cursor_position(
+                        gpui_kit::base::input::Position::new(line, character),
+                        window,
+                        cx,
+                    );
+                    state.focus_handle(cx).clone()
                 });
+                window.focus(&focus, cx);
             });
         }
         // A committed "/" completion lands the same windowless way: swap the
@@ -14787,6 +15057,195 @@ mod ui_tests {
             window.draw(cx).clear(cx);
             assert!(window.try_find("dock-rail-workflows").is_none());
             assert!(window.find("composer").visible());
+        })
+        .unwrap();
+    }
+
+    /// Clicking a hidden entry in the `@`-mention popup inserts that exact row
+    /// (not row 0), and picking a directory drills straight in without
+    /// dismissing the popup.
+    #[gpui_kit::test]
+    fn mention_menu_selects_hidden_files_and_drills_into_directories(cx: &mut TestAppContext) {
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut snap = connected_snapshot();
+        snap.mention_listings.insert(
+            String::new(),
+            protocol::hub::FsListing {
+                root: "/repo".to_string(),
+                entries: vec![
+                    protocol::hub::FsEntry {
+                        name: ".zcode".to_string(),
+                        kind: protocol::hub::FsEntryKind::Dir,
+                        size: 0,
+                        mtime: Some(1),
+                    },
+                    protocol::hub::FsEntry {
+                        name: ".env".to_string(),
+                        kind: protocol::hub::FsEntryKind::File,
+                        size: 32,
+                        mtime: Some(1),
+                    },
+                    protocol::hub::FsEntry {
+                        name: ".gitignore".to_string(),
+                        kind: protocol::hub::FsEntryKind::File,
+                        size: 64,
+                        mtime: Some(1),
+                    },
+                ],
+                truncated: false,
+            },
+        );
+        snap.mention_listings.insert(
+            ".zcode".to_string(),
+            protocol::hub::FsListing {
+                root: "/repo".to_string(),
+                entries: vec![protocol::hub::FsEntry {
+                    name: "rules.md".to_string(),
+                    kind: protocol::hub::FsEntryKind::File,
+                    size: 100,
+                    mtime: Some(1),
+                }],
+                truncated: false,
+            },
+        );
+
+        let (handle, wb, _runtime) = open(cx, snap, 1000.);
+        cx.update_window(handle.into(), |_, window, cx| {
+            // First paint populates composer.input_bounds() before typing.
+            window.draw(cx).clear(cx);
+            let composer = wb.read(cx).composer.clone();
+            composer.update(cx, |state, cx| {
+                state.set_value("@.", window, cx);
+                state.set_cursor_position(gpui_kit::base::input::Position::new(0, 2), window, cx);
+            });
+            window.draw(cx).clear(cx);
+            assert!(window.find("slash-menu").visible());
+            assert!(window.find("slash-row-0").visible());
+            assert!(window.find("slash-row-1").visible());
+
+            // Clicking row 1 (.env) inserts `@.env `, not row 0 (.zcode).
+            window.click("slash-row-1", cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(wb.read(cx).composer.read(cx).value(), "@.env ");
+
+            // Selecting directory row 0 (.zcode) inserts `@.zcode/` and keeps
+            // the menu open showing `.zcode/rules.md`.
+            let composer = wb.read(cx).composer.clone();
+            composer.update(cx, |state, cx| {
+                state.set_value("@.", window, cx);
+                state.set_cursor_position(gpui_kit::base::input::Position::new(0, 2), window, cx);
+            });
+            window.draw(cx).clear(cx);
+            window.click("slash-row-0", cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(wb.read(cx).composer.read(cx).value(), "@.zcode/");
+            assert!(
+                window.find("slash-menu").visible(),
+                "directory drill-down keeps the mention menu open"
+            );
+            window.click("slash-row-0", cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(wb.read(cx).composer.read(cx).value(), "@.zcode/rules.md ");
+        })
+        .unwrap();
+    }
+
+    /// Dragging a file row from the Session Files panel and dropping it onto the
+    /// chat area appends its `@path ` reference to the composer.
+    #[gpui_kit::test]
+    fn dragging_a_file_from_the_files_panel_into_chat_inserts_its_reference(
+        cx: &mut TestAppContext,
+    ) {
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut snap = connected_snapshot();
+        let mut view = active_view(TabPhase::Connected);
+        view.fs_capable = true;
+        snap.active = Some(view);
+        snap.files.listing = Some(protocol::hub::FsListing {
+            root: "/repo".to_string(),
+            entries: vec![
+                protocol::hub::FsEntry {
+                    name: "src".to_string(),
+                    kind: protocol::hub::FsEntryKind::Dir,
+                    size: 0,
+                    mtime: Some(1),
+                },
+                protocol::hub::FsEntry {
+                    name: ".env".to_string(),
+                    kind: protocol::hub::FsEntryKind::File,
+                    size: 16,
+                    mtime: Some(1),
+                },
+            ],
+            truncated: false,
+        });
+
+        let (handle, wb, _runtime) = open(cx, snap, 1100.);
+        cx.update_window(handle.into(), |_, window, cx| {
+            wb.update(cx, |wb, cx| {
+                wb.files_show_hidden = true;
+                if !wb.session_panel_open {
+                    wb.toggle_session_panel(cx);
+                }
+            });
+            window.draw(cx).clear(cx);
+            let row = window.find("files-entry-.env").bounds().center();
+            let drop = window.find("chat-drop-zone").bounds().center();
+
+            // Simulate dragging the `.env` row from the files panel to the chat drop zone.
+            window.dispatch_event(
+                gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    button: gpui_kit::MouseButton::Left,
+                    position: row,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                    position: drop,
+                    pressed_button: Some(gpui_kit::MouseButton::Left),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+            window.dispatch_event(
+                gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                    button: gpui_kit::MouseButton::Left,
+                    position: drop,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(wb.read(cx).composer.read(cx).value(), "@.env ");
         })
         .unwrap();
     }

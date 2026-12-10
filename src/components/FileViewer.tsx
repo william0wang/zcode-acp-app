@@ -39,6 +39,7 @@ import Zoom from "yet-another-react-lightbox/plugins/zoom";
 import "yet-another-react-lightbox/styles.css";
 import {
   ArrowLeft,
+  AtSign,
   Code,
   Download,
   ExternalLink,
@@ -50,6 +51,7 @@ import {
   X,
 } from "lucide-react";
 import type { FsEntry } from "../lib/types";
+import { formatSessionFileReference } from "../chat/mention";
 import { useBackHandler } from "../lib/backNav";
 import { openLocalPath } from "../lib/localOpen";
 import { useAppStore } from "../store/appStore";
@@ -702,6 +704,22 @@ export function FileViewer({ file, path, localPath, onClose, onExit }: FileViewe
           <div className="truncate text-base font-medium">{file.name}</div>
           <div className="text-2xs text-faint">{fmtSize(file.size)}</div>
         </div>
+        <button
+          onClick={() => {
+            const refText = formatSessionFileReference(path, false);
+            window.dispatchEvent(
+              new CustomEvent("chat:text-dropped", {
+                detail: { text: refText },
+              }),
+            );
+            (onExit ?? onClose)();
+          }}
+          aria-label={t("files.insertToChat")}
+          title={t("files.insertToChat")}
+          className="flex size-9 shrink-0 items-center justify-center rounded-full text-dim hover:bg-hover active:bg-active"
+        >
+          <AtSign className="size-5" />
+        </button>
         {localPath && (
           <>
             <button

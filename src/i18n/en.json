@@ -895,6 +895,7 @@
     "openTerminal": "Open a terminal in this directory",
     "openZed": "Open this directory in Zed",
     "reread": "Re-read this directory",
+    "insertToChat": "Reference in chat",
     "backToList": "Back to the file list",
     "togglePreview": "Toggle markdown preview / source",
     "openFileZed": "Open this file in Zed",

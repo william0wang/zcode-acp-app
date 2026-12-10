@@ -28,6 +28,11 @@ import Zoom from "yet-another-react-lightbox/plugins/zoom";
 import "yet-another-react-lightbox/styles.css";
 import { AUTO_EXPAND_TOP_PX, shouldAutoExpand } from "./autoExpand";
 import {
+  filterMentionEntries,
+  insertTextAtCaret,
+  parseMentionToken,
+} from "./mention";
+import {
   ArrowDown,
   ArrowUp,
   Bell,
@@ -1318,12 +1323,9 @@ function Composer() {
   // ---- completion: "/" commands and "@" workspace files (0.7) ----
 
   const mentionKind = token.startsWith("@") && fsCapable;
-  const mentionDir = mentionKind
-    ? token.slice(1).split("/").slice(0, -1).join("/")
-    : "";
-  const mentionSeg = mentionKind
-    ? (token.slice(1).split("/").pop() ?? "")
-    : "";
+  const { dir: mentionDir, seg: mentionSeg } = mentionKind
+    ? parseMentionToken(token)
+    : { dir: "", seg: "" };
   // Directory listing for the mention's current directory; fetched when the
   // DIR changes (segment filtering is client-side), served from cache.
   const [mentionEntries, setMentionEntries] = useState<FsEntry[] | null>(null);
@@ -1342,9 +1344,7 @@ function Composer() {
     setMentionEntries(null);
     void fsList(mentionDir).then((res) => {
       if (!alive) return;
-      const entries = res
-        ? res.entries.filter((e) => e.kind !== "symlink")
-        : [];
+      const entries = res ? res.entries : [];
       cacheMentionListing(key, entries);
       setMentionEntries(entries);
     });
@@ -1372,23 +1372,7 @@ function Composer() {
         }));
     }
     if (mentionKind && mentionEntries) {
-      const seg = mentionSeg.toLowerCase();
-      return mentionEntries
-        .filter(
-          (e) => !e.name.startsWith(".") || seg.startsWith("."),
-        )
-        .filter((e) => e.name.toLowerCase().startsWith(seg))
-        .sort((a, b) =>
-          a.kind === b.kind ? 0 : a.kind === "dir" ? -1 : 1,
-        )
-        .slice(0, 20)
-        .map((e) => ({
-          key: `${e.kind}:${e.name}`,
-          insert: `@${mentionDir ? `${mentionDir}/` : ""}${e.name}${e.kind === "dir" ? "/" : " "}`,
-          name: e.name,
-          desc: "",
-          dir: e.kind === "dir",
-        }));
+      return filterMentionEntries(mentionEntries, mentionDir, mentionSeg);
     }
     return [];
   }, [token, commands, mentionKind, mentionEntries, mentionDir, mentionSeg]);
@@ -1408,13 +1392,13 @@ function Composer() {
   }, [idx, open]);
 
   const select = useCallback(
-    (opt: { insert: string }) => {
+    (opt: { insert: string; dir: boolean }) => {
       setText(
         value.slice(0, tokenStart) +
           opt.insert +
           value.slice(tokenStart + token.length).trimStart(),
       );
-      setDismissedToken(opt.insert.trimEnd());
+      setDismissedToken(opt.dir ? null : opt.insert.trimEnd());
       // setText's value swap resets the caret to the draft's end; park it
       // right after the inserted completion instead. rAF runs after React
       // commits the new value but before paint.
@@ -1567,8 +1551,9 @@ function Composer() {
       if (!text) return;
       const el = inputRef.current;
       const pos = el?.selectionStart ?? value.length;
-      setText(value.slice(0, pos) + text + value.slice(pos));
-      const p = pos + text.length;
+      const next = insertTextAtCaret(value, pos, text);
+      setText(next.text);
+      const p = next.caret;
       requestAnimationFrame(() => {
         const node = inputRef.current;
         if (node) {

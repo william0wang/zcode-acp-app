@@ -895,6 +895,7 @@
     "openTerminal": "在此目录打开终端",
     "openZed": "在 Zed 中打开此目录",
     "reread": "重新读取此目录",
+    "insertToChat": "引用到会话",
     "backToList": "返回文件列表",
     "togglePreview": "切换 Markdown 预览/源码",
     "openFileZed": "在 Zed 中打开此文件",

@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   ArrowLeft,
+  AtSign,
   ChevronRight,
   Eye,
   EyeOff,
@@ -14,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import type { FsEntry, FsListing } from "../lib/types";
+import { formatSessionFileReference } from "../chat/mention";
 import { useBackHandler } from "../lib/backNav";
 import {
   inTauriShell,
@@ -307,14 +309,22 @@ export function FileBrowser({ onClose, initialPath }: FileBrowserProps) {
           >
             {virtualizer.getVirtualItems().map((item) => {
               const entry = entries[item.index];
+              const target = joinPath(path, entry.name);
+              const insertIntoChat = () => {
+                const refText = formatSessionFileReference(
+                  target,
+                  entry.kind === "dir",
+                );
+                window.dispatchEvent(
+                  new CustomEvent("chat:text-dropped", {
+                    detail: { text: refText },
+                  }),
+                );
+                onClose();
+              };
               return (
-                <button
+                <div
                   key={item.key}
-                  onClick={() =>
-                    entry.kind === "dir"
-                      ? setPath(joinPath(path, entry.name))
-                      : setViewing({ entry, path: joinPath(path, entry.name) })
-                  }
                   style={{
                     position: "absolute",
                     top: 0,
@@ -323,21 +333,39 @@ export function FileBrowser({ onClose, initialPath }: FileBrowserProps) {
                     height: item.size,
                     transform: `translateY(${item.start}px)`,
                   }}
-                  className="flex items-center gap-2.5 border-b border-hairline px-4 text-left hover:bg-hover active:bg-active"
+                  className="flex items-center border-b border-hairline"
                 >
-                  <EntryIcon kind={entry.kind} />
-                  <span className="min-w-0 flex-1 truncate text-[14px]">
-                    {entry.name}
-                  </span>
-                  {entry.kind === "file" && (
-                    <span className="shrink-0 text-2xs text-faint">
-                      {fmtSize(entry.size)}
+                  <button
+                    onClick={() =>
+                      entry.kind === "dir"
+                        ? setPath(target)
+                        : setViewing({ entry, path: target })
+                    }
+                    className="flex h-full min-w-0 flex-1 items-center gap-2.5 pl-4 pr-2 text-left hover:bg-hover active:bg-active"
+                  >
+                    <EntryIcon kind={entry.kind} />
+                    <span className="min-w-0 flex-1 truncate text-[14px]">
+                      {entry.name}
                     </span>
-                  )}
-                  {entry.kind === "dir" && (
-                    <ChevronRight className="size-4 shrink-0 text-faint" />
-                  )}
-                </button>
+                    {entry.kind === "file" && (
+                      <span className="shrink-0 text-2xs text-faint">
+                        {fmtSize(entry.size)}
+                      </span>
+                    )}
+                    {entry.kind === "dir" && (
+                      <ChevronRight className="size-4 shrink-0 text-faint" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={insertIntoChat}
+                    aria-label={t("files.insertToChat")}
+                    title={t("files.insertToChat")}
+                    className="mr-1.5 flex size-9 shrink-0 items-center justify-center rounded-full text-dim hover:bg-hover active:bg-active"
+                  >
+                    <AtSign className="size-4" />
+                  </button>
+                </div>
               );
             })}
           </div>
