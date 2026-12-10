@@ -11194,8 +11194,7 @@ mod ui_tests {
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::InputEvent as _;
     use gpui_kit::{
-        px, AnyWindowHandle, App, AppContext as _, Bounds, Entity, Point, Size, TestAppContext,
-        WindowBounds, WindowOptions,
+        px, AnyWindowHandle, App, AppContext as _, Bounds, Entity, Size, TestAppContext,
     };
     use protocol::chat::ChatRole;
 
@@ -11219,30 +11218,33 @@ mod ui_tests {
     }
 
     fn open(
-        cx: &mut App,
+        cx: &mut TestAppContext,
         snap: WorkbenchSnapshot,
         width: f32,
     ) -> (AnyWindowHandle, Entity<Workbench>, ProtocolRuntime) {
         let runtime = ProtocolRuntime::inert();
-        let (handle, wb) = gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Point::default(),
-                    size: Size {
-                        width: px(width),
-                        height: px(700.),
-                    },
-                })),
-                ..Default::default()
+        // gpui-kit 0.13 opens windows through a Task; the tests keep the old
+        // synchronous shape by building what `gpui_kit::open_window` builds —
+        // the workbench wrapped in the kit's `Root` — on the test context's
+        // synchronous path (`TestAppContext::open_window`).
+        let built = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let handle = cx.open_window(
+            Size {
+                width: px(width),
+                height: px(700.),
             },
-            cx,
             {
+                let built = built.clone();
                 let runtime = runtime.clone();
-                move |window, cx| cx.new(|cx| Workbench::new(window, cx, runtime, snap))
+                move |window, cx| {
+                    let view = cx.new(|cx| Workbench::new(window, cx, runtime, snap));
+                    *built.borrow_mut() = Some(view.clone());
+                    gpui_kit::base::Root::new(view, window, cx)
+                }
             },
-        )
-        .expect("open test window");
-        (handle, wb, runtime)
+        );
+        let view = built.borrow_mut().take().expect("open test window");
+        (handle.into(), view, runtime)
     }
 
     /// Fenced code blocks in the chat's markdown colour through the kit's
@@ -11293,7 +11295,7 @@ mod ui_tests {
             cx.set_reduce_motion(true);
         });
         let snap = connected_snapshot();
-        let (handle, wb, _rt) = cx.update(|cx| open(cx, snap, 1000.));
+        let (handle, wb, _rt) = open(cx, snap, 1000.);
         cx.update_window(handle.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
             assert!(
@@ -11328,7 +11330,7 @@ mod ui_tests {
             cx.set_reduce_motion(true);
         });
         let snap = connected_snapshot();
-        let (handle, wb, rt) = cx.update(|cx| open(cx, snap, 1000.));
+        let (handle, wb, rt) = open(cx, snap, 1000.);
         cx.update_window(handle.into(), |_, window, cx| {
             wb.update(cx, |wb, cx| {
                 wb.on_runtime_event(
@@ -11414,7 +11416,7 @@ mod ui_tests {
             snap.active_tab = active;
             snap
         };
-        let (handle, wb, _rt) = cx.update(|cx| open(cx, two_tabs(Some(7), true), 1000.));
+        let (handle, wb, _rt) = open(cx, two_tabs(Some(7), true), 1000.);
         cx.update_window(handle.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
             window.click("dock-rail-terminal", cx);
@@ -11513,7 +11515,7 @@ mod ui_tests {
             gpui_kit::init(cx);
             cx.set_reduce_motion(true);
         });
-        let (handle, wb, _rt) = cx.update(|cx| open(cx, connected_snapshot(), 1400.));
+        let (handle, wb, _rt) = open(cx, connected_snapshot(), 1400.);
         cx.update_window(handle.into(), |_, window, cx| {
             fn pane_count(wb: &Entity<Workbench>, cx: &mut App) -> usize {
                 wb.update(cx, |wb, _| {
@@ -11596,7 +11598,7 @@ mod ui_tests {
             cx.set_reduce_motion(true);
             crate::install_keybindings(cx);
         });
-        let (handle, _wb, _rt) = cx.update(|cx| open(cx, connected_snapshot(), 1000.));
+        let (handle, _wb, _rt) = open(cx, connected_snapshot(), 1000.);
         let ctrl_backquote =
             || gpui_kit::Keystroke::parse("ctrl-`").expect("the binding's own spelling parses");
         cx.update_window(handle.into(), |_, window, cx| {
@@ -11665,7 +11667,7 @@ mod ui_tests {
             gpui_kit::init(cx);
             cx.set_reduce_motion(true);
         });
-        let (handle, wb, _rt) = cx.update(|cx| open(cx, connected_snapshot(), 1400.));
+        let (handle, wb, _rt) = open(cx, connected_snapshot(), 1400.);
         cx.update_window(handle.into(), |_, window, cx| {
             // The test-mode toggle mounts the placeholder only; mount the
             // real dock by hand (the production spawn path).
@@ -11720,7 +11722,7 @@ mod ui_tests {
             cx.set_reduce_motion(true);
             crate::install_keybindings(cx);
         });
-        let (handle, wb, _rt) = cx.update(|cx| open(cx, connected_snapshot(), 1000.));
+        let (handle, wb, _rt) = open(cx, connected_snapshot(), 1000.);
         cx.update_window(handle.into(), |_, window, cx| {
             wb.update(cx, |wb, cx| {
                 // An IN-MEMORY terminal, not a spawned shell: this test only
@@ -11786,7 +11788,7 @@ mod ui_tests {
 
         let mut snap = connected_snapshot();
         snap.own_running_session_count = 2;
-        let (handle, wb, _rt) = cx.update(|cx| open(cx, snap, 1000.));
+        let (handle, wb, _rt) = open(cx, snap, 1000.);
         let outcome = cx.update_window(handle.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
             wb.update(cx, |wb, cx| wb.on_quit_action(&super::QuitApp, window, cx));
@@ -11811,7 +11813,7 @@ mod ui_tests {
             gpui_kit::init(cx);
             cx.set_reduce_motion(true);
         });
-        let (handle, _wb, _rt) = cx.update(|cx| open(cx, connected_snapshot(), 1200.));
+        let (handle, _wb, _rt) = open(cx, connected_snapshot(), 1200.);
         cx.update_window(handle.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
             window.draw(cx).clear(cx);
@@ -11899,7 +11901,7 @@ mod ui_tests {
         };
         let mut snap = connected_snapshot();
         snap.active = Some(view("one line".to_string()));
-        let (handle, wb, _rt) = cx.update(|cx| open(cx, snap, 1200.));
+        let (handle, wb, _rt) = open(cx, snap, 1200.);
         cx.update_window(handle.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
             window.draw(cx).clear(cx);
@@ -11969,7 +11971,7 @@ mod ui_tests {
         }];
         let mut snap = connected_snapshot();
         snap.active = Some(view);
-        let (handle, _wb, _rt) = cx.update(|cx| open(cx, snap, 900.));
+        let (handle, _wb, _rt) = open(cx, snap, 900.);
         cx.update_window(handle.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
             window.draw(cx).clear(cx);
@@ -12014,7 +12016,7 @@ mod ui_tests {
             });
             snap
         };
-        let (handle, wb, _rt) = cx.update(|cx| open(cx, with_toast("short".to_string()), 600.));
+        let (handle, wb, _rt) = open(cx, with_toast("short".to_string()), 600.);
         cx.update_window(handle.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
             window.draw(cx).clear(cx);
@@ -12095,7 +12097,7 @@ mod ui_tests {
             });
             snap
         };
-        let (handle, wb, rt) = cx.update(|cx| open(cx, with_notice(None), 600.));
+        let (handle, wb, rt) = open(cx, with_notice(None), 600.);
         cx.update_window(handle.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
             window.draw(cx).clear(cx);
@@ -12173,7 +12175,7 @@ mod ui_tests {
             gpui_kit::init(cx);
             cx.set_reduce_motion(true);
         });
-        let (handle, wb, runtime) = cx.update(|cx| open(cx, connected_snapshot(), 1000.));
+        let (handle, wb, runtime) = open(cx, connected_snapshot(), 1000.);
 
         // The gear opens the overlay; the General pane is the landing.
         cx.update_window(handle.into(), |_, window, cx| {
@@ -12353,7 +12355,7 @@ mod ui_tests {
             snap.active_tab = Some(id);
             snap
         };
-        let (handle, wb, _rt) = cx.update(|cx| open(cx, with_active(7), 1000.));
+        let (handle, wb, _rt) = open(cx, with_active(7), 1000.);
         cx.update_window(handle.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
             wb.update(cx, |wb, cx| {
@@ -12429,7 +12431,7 @@ mod ui_tests {
         snap.quota_dock = Some(
             "GLM coding plan · 5h 42% ↻ 2h13m · week 12% ↻ 3d 4h · month 61% · $3.50".to_string(),
         );
-        let (handle, _wb, _runtime) = cx.update(|cx| open(cx, snap, 1000.));
+        let (handle, _wb, _runtime) = open(cx, snap, 1000.);
         cx.update_window(handle.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
             let dock = window.find("status-quota-dock").bounds();
@@ -12444,7 +12446,7 @@ mod ui_tests {
 
         let mut snap = connected_snapshot();
         snap.quota_dock = Some("x".repeat(400));
-        let (handle, _wb, _runtime) = cx.update(|cx| open(cx, snap, 1000.));
+        let (handle, _wb, _runtime) = open(cx, snap, 1000.);
         cx.update_window(handle.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
             let dock = window.find("status-quota-dock").bounds();
@@ -12477,7 +12479,7 @@ mod ui_tests {
             token: "tok".to_string(),
         }];
         snap.active_server_id = Some("srv-1".to_string());
-        let (handle, _wb, runtime) = cx.update(|cx| open(cx, snap, 1000.));
+        let (handle, _wb, runtime) = open(cx, snap, 1000.);
         cx.update_window(handle.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
             window.click("dock-rail-settings", cx);
@@ -12555,7 +12557,7 @@ mod ui_tests {
             hub_port: 18377,
             hub_host: "127.0.0.1".to_string(),
         });
-        let (handle, _wb, runtime) = cx.update(|cx| open(cx, snap, 1000.));
+        let (handle, _wb, runtime) = open(cx, snap, 1000.);
         cx.update_window(handle.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
             window.click("dock-rail-settings", cx);
@@ -12661,7 +12663,7 @@ mod ui_tests {
         // otherwise the containment assertion below proves nothing.
         let mut closed = snap.clone();
         closed.history.open = false;
-        let (ctl_handle, _ctl_wb, _ctl_rt) = cx.update(|cx| open(cx, closed, 1200.));
+        let (ctl_handle, _ctl_wb, _ctl_rt) = open(cx, closed, 1200.);
         cx.update_window(ctl_handle.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
             // The dock opens by default — the sessions panel is mounted.
@@ -12684,7 +12686,7 @@ mod ui_tests {
         })
         .unwrap();
 
-        let (handle, _wb, _rt) = cx.update(|cx| open(cx, snap, 1200.));
+        let (handle, _wb, _rt) = open(cx, snap, 1200.);
         cx.update_window(handle.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
             let before = window.find("session-row-sess_0").bounds();
@@ -12804,7 +12806,7 @@ mod ui_tests {
         active.session_id = Some("sess_1".to_string());
         snap.active = Some(active);
 
-        let (handle, _wb, _rt) = cx.update(|cx| open(cx, snap, 1000.));
+        let (handle, _wb, _rt) = open(cx, snap, 1000.);
         cx.update_window(handle.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
             let bubble = window.find("user-bubble-m_user").bounds();
@@ -12870,7 +12872,7 @@ mod ui_tests {
             busy: false,
         });
 
-        let (handle, wb, _rt) = cx.update(|cx| open(cx, snap, 1000.));
+        let (handle, wb, _rt) = open(cx, snap, 1000.);
         cx.update_window(handle.into(), |_, window, cx| {
             // The page renders inside the settings overlay now (ADR-0014 §1).
             wb.update(cx, |wb, cx| {
@@ -12937,7 +12939,7 @@ mod ui_tests {
             busy: false,
         });
 
-        let (handle, wb, _rt) = cx.update(|cx| open(cx, snap, 1000.));
+        let (handle, wb, _rt) = open(cx, snap, 1000.);
         cx.update_window(handle.into(), |_, window, cx| {
             // The page renders inside the settings overlay now (ADR-0014 §1).
             wb.update(cx, |wb, cx| {
@@ -12994,7 +12996,7 @@ mod ui_tests {
         });
 
         let snap = connected_snapshot();
-        let (handle, wb, rt) = cx.update(|cx| open(cx, snap, 1000.));
+        let (handle, wb, rt) = open(cx, snap, 1000.);
         cx.update_window(handle.into(), |_, window, cx| {
             wb.update(cx, |this, cx| {
                 this.open_provider_form(
@@ -13079,7 +13081,7 @@ mod ui_tests {
             busy: false,
         });
 
-        let (handle, wb, _rt) = cx.update(|cx| open(cx, snap, 1000.));
+        let (handle, wb, _rt) = open(cx, snap, 1000.);
         cx.update_window(handle.into(), |_, window, cx| {
             // The form renders inside the settings overlay, so the strip is
             // findable only with the overlay hosting the models page.
@@ -13167,7 +13169,7 @@ mod ui_tests {
             busy: false,
         });
 
-        let (handle, wb, _rt) = cx.update(|cx| open(cx, snap, 1000.));
+        let (handle, wb, _rt) = open(cx, snap, 1000.);
         cx.update_window(handle.into(), |_, window, cx| {
             wb.update(cx, |wb, cx| {
                 wb.open_settings(
@@ -13236,7 +13238,7 @@ mod ui_tests {
             session_runs: std::collections::HashMap::new(),
         });
 
-        let (handle, wb, _rt) = cx.update(|cx| open(cx, snap, 1000.));
+        let (handle, wb, _rt) = open(cx, snap, 1000.);
         cx.update_window(handle.into(), |_, window, cx| {
             wb.update(cx, |wb, cx| {
                 wb.open_settings(
@@ -13323,7 +13325,7 @@ mod ui_tests {
             session_runs: std::collections::HashMap::new(),
         });
 
-        let (handle, wb, _rt) = cx.update(|cx| open(cx, snap, 1000.));
+        let (handle, wb, _rt) = open(cx, snap, 1000.);
         cx.update_window(handle.into(), |_, window, cx| {
             wb.update(cx, |wb, cx| {
                 wb.open_settings(
@@ -13400,7 +13402,7 @@ mod ui_tests {
             busy: false,
         });
 
-        let (handle, wb, _rt) = cx.update(|cx| open(cx, snap, 1000.));
+        let (handle, wb, _rt) = open(cx, snap, 1000.);
         cx.update_window(handle.into(), |_, window, cx| {
             let target = ModelRef {
                 provider_id: Some("prov_1".to_string()),
@@ -13478,7 +13480,7 @@ mod ui_tests {
         let mut snap = connected_snapshot();
         snap.tabs[0].phase = TabPhase::Unsupported;
         snap.active = Some(active_view(TabPhase::Unsupported));
-        let (handle, _wb, rt) = cx.update(|cx| open(cx, snap, 800.));
+        let (handle, _wb, rt) = open(cx, snap, 800.);
         cx.update_window(handle.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
             window.draw(cx).clear(cx);
@@ -13538,7 +13540,7 @@ mod ui_tests {
             item("q_compact", Some("compact"), None, None, false),
         ];
         snap.active = Some(view);
-        let (handle, _wb, rt) = cx.update(|cx| open(cx, snap, 900.));
+        let (handle, _wb, rt) = open(cx, snap, 900.);
         cx.update_window(handle.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
             window.draw(cx).clear(cx);
@@ -13641,7 +13643,7 @@ mod ui_tests {
         });
         snap.active = Some(view);
 
-        let (handle, wb, rt) = cx.update(|cx| open(cx, snap, 900.));
+        let (handle, wb, rt) = open(cx, snap, 900.);
         cx.update_window(handle.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
             window.draw(cx).clear(cx);
@@ -13727,7 +13729,7 @@ mod ui_tests {
             ops: protocol::engines::SessionOps::ALL,
         });
 
-        let (handle, wb, rt) = cx.update(|cx| open(cx, snap, 1000.));
+        let (handle, wb, rt) = open(cx, snap, 1000.);
         cx.update_window(handle.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
             window.draw(cx).clear(cx);
@@ -13868,7 +13870,7 @@ mod ui_tests {
             }),
         ];
         snap.active = Some(view);
-        let (handle, wb, _rt) = cx.update(|cx| open(cx, snap, 900.));
+        let (handle, wb, _rt) = open(cx, snap, 900.);
         let label = || gpui_kit::SharedString::from("compaction-c1-0");
         let summary = || gpui_kit::SharedString::from("compaction-summary-c1-0");
         cx.update_window(handle.into(), |_, window, cx| {
@@ -14002,7 +14004,7 @@ mod ui_tests {
         snap.active = Some(view);
         snap.tabs[0].background = 2;
         snap.background_count = 2;
-        let (handle, _wb, rt) = cx.update(|cx| open(cx, snap, 900.));
+        let (handle, _wb, rt) = open(cx, snap, 900.);
         let label = |name: &str| gpui_kit::SharedString::from(name.to_string());
         cx.update_window(handle.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
@@ -14126,7 +14128,7 @@ mod ui_tests {
             })
             .collect();
         snap.active = Some(view);
-        let (handle, wb, _rt) = cx.update(|cx| open(cx, snap, 900.));
+        let (handle, wb, _rt) = open(cx, snap, 900.);
         let label = |name: &str| gpui_kit::SharedString::from(name.to_string());
         cx.update_window(handle.into(), |_, window, cx| {
             wb.update(cx, |wb, cx| wb.open_background_panel(cx));
@@ -14189,7 +14191,7 @@ mod ui_tests {
         }];
         snap.active = Some(view);
 
-        let (handle, wb, rt) = cx.update(|cx| open(cx, snap.clone(), 960.));
+        let (handle, wb, rt) = open(cx, snap.clone(), 960.);
         cx.update_window(handle.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
             window.draw(cx).clear(cx);
@@ -14273,7 +14275,7 @@ mod ui_tests {
         });
         let mut snap = connected_snapshot();
         snap.active = Some(active_view(TabPhase::Connected));
-        let (handle, wb, _rt) = cx.update(|cx| open(cx, snap, 900.));
+        let (handle, wb, _rt) = open(cx, snap, 900.);
         cx.update_window(handle.into(), |_, window, cx| {
             let composer = wb.read(cx).composer.clone();
             window.draw(cx).clear(cx);
@@ -14355,7 +14357,7 @@ mod ui_tests {
         let mut view = active_view(TabPhase::Connected);
         // Idle foreground with 0 background tasks -> no composer-background button.
         snap.active = Some(view.clone());
-        let (handle, wb, _rt) = cx.update(|cx| open(cx, snap.clone(), 900.));
+        let (handle, wb, _rt) = open(cx, snap.clone(), 900.);
         cx.update_window(handle.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
             window.draw(cx).clear(cx);
@@ -14465,7 +14467,7 @@ mod ui_tests {
             error: None,
             viewing: None,
         };
-        let (handle, wb, _rt) = cx.update(|cx| open(cx, snap, 1000.));
+        let (handle, wb, _rt) = open(cx, snap, 1000.);
         let label = |name: &str| gpui_kit::SharedString::from(name.to_string());
         cx.update_window(handle.into(), |_, window, cx| {
             wb.update(cx, |wb, cx| {
@@ -14593,7 +14595,7 @@ mod ui_tests {
             error: None,
             viewing: None,
         };
-        let (handle, wb, _rt) = cx.update(|cx| open(cx, snap, 1000.));
+        let (handle, wb, _rt) = open(cx, snap, 1000.);
         let id = |name: &str| gpui_kit::SharedString::from(name.to_string());
         // Paint order, left to right: what a too-narrow strip gives up first
         // comes first, and Refresh always survives.
@@ -14737,7 +14739,7 @@ mod ui_tests {
             source: "remote".to_string(),
             r#override: None,
         });
-        let (handle, wb, runtime) = cx.update(|cx| open(cx, snap, 1000.));
+        let (handle, wb, runtime) = open(cx, snap, 1000.);
         cx.update_window(handle.into(), |_, window, cx| {
             window.draw(cx).clear(cx);
             // The door sits on the rail next to the settings gear; the old

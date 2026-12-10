@@ -24,7 +24,7 @@ description = "Vendored terminal emulator component for gpui (upstream zortax/gp
 #   - unused upstream deps (ropey, anyhow) are dropped.
 
 [dependencies]
-gpui = { package = "gpui-kit", version = "0.7" }
+gpui = { package = "gpui-kit", version = "0.13" }
 alacritty_terminal = "0.25.1"
 flume = "0.12"
 parking_lot = "0.12"

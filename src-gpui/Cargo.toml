@@ -72,10 +72,11 @@ libc = "0.2"
 # only with the component's `tree-sitter` feature on (every language
 # feature implies it; JSON rides the base), one grammar feature per
 # language. This is the kit's own `tree-sitter-languages` bundle spelled
-# out MINUS sql: tree-sitter-sequel pins `cc ~1.2` and the tree is on cc
-# 1.8 (aws-lc-sys, cmake), so the bundle feature cannot resolve. Covers the
+# out MINUS sql: tree-sitter-sequel cannot resolve either way — the old
+# releases pin `cc ~1.2.1` against the tree's cc 1.13 (ring), the newer
+# ones pin tree-sitter ~0.25 against the kit's 0.27. Covers the
 # same ground as the TS side's highlight.js registration (FileViewer.tsx).
-gpui-kit = { version = "0.7", features = [
+gpui-kit = { version = "0.13", features = [
   "tree-sitter-astro",
   "tree-sitter-bash",
   "tree-sitter-c",

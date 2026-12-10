@@ -289,17 +289,16 @@ fn main() {
                 }),
                 ..Default::default()
             };
-            let (_window_handle, workbench) = gpui_kit::open_window(options, cx, |window, cx| {
-                let runtime = runtime.clone();
+            // Async since gpui-kit 0.13: the window opens through a Task, so
+            // the runtime event pump awaits it, then flows the driver thread's
+            // snapshots into the workbench entity on the main thread.
+            let open = gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| {
                     Workbench::new(window, cx, runtime, runtime::WorkbenchSnapshot::initial())
                 })
-            })
-            .expect("open the workbench window");
-
-            // The runtime event pump: snapshots from the driver thread flow into
-            // the workbench entity on the main thread.
+            });
             cx.spawn(async move |cx| {
+                let (_, workbench) = open.await.expect("open the workbench window");
                 while let Some(event) = event_rx.recv().await {
                     let _ = cx.update_entity(&workbench, |wb, cx| wb.on_runtime_event(event, cx));
                 }
