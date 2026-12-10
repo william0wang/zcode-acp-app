@@ -10466,7 +10466,11 @@ impl Workbench {
             .border_1()
             .border_color(theme.border)
             .bg(theme.title_bar)
-            // The card swallows backdrop clicks (the sheet's own close).
+            // The card swallows the press and the click (the sheet's own
+            // close): a text-selection drag that starts here and releases
+            // past the card would leave only the mouse-up on the backdrop,
+            // whose click handler then closes the sheet mid-selection.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(
                 div()

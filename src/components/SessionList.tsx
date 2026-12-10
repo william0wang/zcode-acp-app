@@ -255,6 +255,11 @@ export function SessionList({
   // a prefilled title input.
   const [renaming, setRenaming] = useState(false);
   const [draftTitle, setDraftTitle] = useState("");
+  // A backdrop tap dismisses the sheet — but a text-selection drag that
+  // starts in the card synthesizes its click on the backdrop (the DOM click
+  // lands on the down/up common ancestor). Only a press that also started
+  // out on the backdrop may dismiss.
+  const backdropDown = useRef(false);
   const closeRemoteSession = useAppStore((s) => s.closeRemoteSession);
   const renameSession = useAppStore((s) => s.renameSession);
   const archiveSession = useAppStore((s) => s.archiveSession);
@@ -368,7 +373,13 @@ export function SessionList({
       {actionTarget && (
         <div
           className="fixed inset-0 z-50 flex items-end justify-center bg-black/60 p-3 pb-[max(var(--safe-bottom),1rem)]"
-          onClick={() => setActionTarget(null)}
+          onPointerDown={(e) => {
+            backdropDown.current = e.target === e.currentTarget;
+          }}
+          onClick={(e) => {
+            if (backdropDown.current && e.target === e.currentTarget)
+              setActionTarget(null);
+          }}
         >
           <div
             className="w-full max-w-md overflow-hidden rounded-2xl border border-hairline bg-surface"
