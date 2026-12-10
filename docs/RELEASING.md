@@ -88,9 +88,8 @@ with `cd src-tauri/gen/android && ./gradlew --stop && pkill -f KotlinCompileDaem
    already committed at that number, e.g. after a tested pre-release build),
    tags `v<version>`, pushes `main` + the tag, and creates the GitHub
    Release with the APK attached.
-4. If `src-gpui/` changed since the previous release — code or just the
-   version bump in step 2 — rebuild the desktop workbench so it reports the
-   new version: `scripts/build-macos-gpui.sh` refreshes `dist/ZCode-acp.app`
-   from the bumped `src-gpui/Cargo.toml`. The step is not part of
-   `release.sh`; the bundle has no release channel (see "Desktop workbench"),
-   so it stays a local build on the maintainer's machine.
+4. Rebuilds the desktop workbench so it reports the new version:
+   `scripts/build-macos-gpui.sh` refreshes `dist/ZCode-acp.app` from the
+   bumped `src-gpui/Cargo.toml`. The bundle has no release channel (see
+   "Desktop workbench"), so this stays a local build; a failure here leaves
+   the release shipped — rerun the script by hand.

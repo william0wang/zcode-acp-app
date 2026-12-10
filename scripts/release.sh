@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# One-shot release flow: bump version -> build APK -> commit + tag -> push -> GitHub Release.
+# One-shot release flow: bump version -> build APK -> commit + tag -> push
+# -> GitHub Release -> rebuild the desktop workbench (RELEASING.md step 4).
 # Usage: scripts/release.sh <version>   (e.g. scripts/release.sh 0.2.16)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -68,9 +69,15 @@ git push origin main "${TAG}"
 # Repository". Drop it so the interactive `gh auth` credentials win.
 unset GITHUB_TOKEN GH_TOKEN
 gh release create "${TAG}" "${APK}" --title "${TAG}" --generate-notes
-# Only reached on a successful release (set -e bails out above otherwise).
-# The Rust target dir is disposable build state that grows to gigabytes;
-# dropping it also forces the next release to compile from scratch.
-rm -rf src-tauri/target
 echo "==> released ${TAG}: ${APK}"
+# RELEASING.md step 4: src-gpui/ changed since the last release (code and/or
+# the version bump), so refresh the local bundle so it reports this version.
+# The bundle has no release channel — a failure here leaves the release
+# shipped; rerun `scripts/build-macos-gpui.sh` by hand.
+echo "==> rebuilding the desktop workbench"
+bash scripts/build-macos-gpui.sh
+# Only reached on a fully successful release (set -e bails out above
+# otherwise). The Rust target dirs are disposable build state that grows
+# to gigabytes; dropping them leaves only the release artifacts behind.
+rm -rf src-tauri/target
 echo "==> cleaned src-tauri/target"
