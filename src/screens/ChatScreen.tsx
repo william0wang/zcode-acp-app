@@ -5,12 +5,13 @@ import {
   ChevronDown,
   ChevronRight,
   Circle,
+  ListChecks,
   Menu,
   SlidersHorizontal,
   TriangleAlert,
 } from "lucide-react";
 import { ChatView } from "../chat/ChatView";
-import { BackgroundBar, BackgroundSheet } from "../chat/BackgroundBar";
+import { BackgroundSheet } from "../chat/BackgroundBar";
 import { Drawer } from "../components/Drawer";
 import { ProjectCreateDialog } from "../components/ProjectCreateDialog";
 import { ProjectHistoryDialog } from "../components/ProjectHistoryDialog";
@@ -29,6 +30,7 @@ import { useTerminalLive } from "../lib/terminalSession";
 import { haptic } from "../lib/haptic";
 import { Popover } from "../ui";
 import { useAppStore, type PlanEntry } from "../store/appStore";
+import { isTaskLive } from "../store/background";
 import type { TurnStats } from "../lib/types";
 
 function baseName(path: string | undefined): string {
@@ -315,6 +317,15 @@ export function ChatScreen() {
   // Remote Terminal (ADR-0011) background state — amber pulse while a turn
   // runs, blue while the socket is up.
   const terminalLive = useTerminalLive();
+  // The in-transcript strip is gone: the header carries only the running
+  // count, and tapping it opens the sheet (the finished tasks inside are the
+  // history, so the badge hides the moment nothing runs).
+  const liveBgCount = useAppStore((s) => {
+    const tasks = activeSessionId
+      ? s.background[activeSessionId]?.tasks
+      : undefined;
+    return tasks ? tasks.filter(isTaskLive).length : 0;
+  });
 
   // Route-level back: leave the session for the picker. Overlays mounted on
   // top (drawer, panels, file browser, config screens) register later and so
@@ -456,6 +467,21 @@ export function ChatScreen() {
           className={`mr-1.5 size-2 shrink-0 rounded-full ${statusDot}`}
           aria-label={connState}
         />
+        {liveBgCount > 0 && (
+          <button
+            onClick={() => {
+              haptic();
+              setBackgroundOpen(true);
+            }}
+            aria-label={t("panel.background")}
+            className="relative flex size-9 shrink-0 items-center justify-center rounded-full text-dim hover:bg-hover active:bg-active"
+          >
+            <ListChecks className="size-5" />
+            <span className="absolute right-0.5 top-0.5 flex size-4 min-w-4 items-center justify-center rounded-full bg-info px-1 text-2xs font-semibold text-white tabular-nums">
+              {liveBgCount}
+            </span>
+          </button>
+        )}
         <button
           onClick={() => setPanelOpen(true)}
           aria-label={t("panel.session")}
@@ -503,10 +529,6 @@ export function ChatScreen() {
       {planEntries && planEntries.length > 0 && (
         <PlanPanel entries={planEntries} />
       )}
-
-      {/* Background work outlives the foreground turn on V2: keep it in view
-          between the header furniture and the transcript. */}
-      <BackgroundBar />
 
       <div className="min-h-0 flex-1">
         <ChatView />

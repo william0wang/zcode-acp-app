@@ -122,7 +122,7 @@ export function SessionPanel({
   const openTerminal = useAppStore((s) => s.openTerminal);
   const terminalLive = useTerminalLive();
   // How much the background list holds — the finished tasks included: they
-  // are the history the strip above the transcript cannot show.
+  // are the history the header's running count cannot show.
   const backgroundCount = useAppStore(
     (s) =>
       (activeSessionId ? s.background[activeSessionId]?.tasks.length : undefined) ?? 0,
@@ -216,8 +216,7 @@ export function SessionPanel({
             <ChevronRight className="size-4 shrink-0 text-faint" />
           </button>
           )}
-          {/* The session's background work as one list. The strip above the
-              transcript scrolls sideways through cards; the finished tasks —
+          {/* The session's background work as one list; the finished tasks —
               the history — are read here. */}
           {activeSessionId != null && (
             <button

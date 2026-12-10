@@ -1,14 +1,12 @@
-// Background task bar (ADR-0011 R5; server ADR-0039 B6). On the V2 wire the
-// foreground turn ending leaves a session idle while its background work —
-// shells, subagents, workflow runs — stays listed on the session, each with
-// its own stop. The bar lists each task as a tap target into its detail sheet
-// (shell output, subagent transcript, or workflow run details), where stop and
-// dismiss controls live to prevent accidental dismissal from the compact bar.
-// The strip shows a card or two, so the session's whole list is read in
-// `BackgroundSheet` (the desktop session panel's Background page): finished
-// tasks linger until dismissed, and that is the task history.
+// Background task surfaces (ADR-0011 R5; server ADR-0039 B6). On the V2 wire
+// the foreground turn ending leaves a session idle while its background work —
+// shells, subagents, workflow runs — stays listed on the session. The chat
+// header shows only the running count; its tap opens `BackgroundSheet` (the
+// desktop session panel's Background page), the session's whole list where
+// finished tasks linger until dismissed — the task history. Stop and dismiss
+// controls live inside the detail sheets to prevent accidental dismissal.
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import {
@@ -128,36 +126,6 @@ function useOpenTask(openOwn: (task: TerminalTask | WorkflowTask) => void) {
     if (task.type === "subagent") openSubagent(task.sessionId);
     else openOwn(task);
   };
-}
-
-function TaskCardBody({
-  task,
-  title,
-  icon,
-}: {
-  task: BackgroundTask;
-  title: string;
-  icon: ReactNode;
-}) {
-  const { t } = useTranslation();
-  const live = isTaskLive(task);
-  const final = verdict(task, t);
-  const tail = live && task.type === "terminal" ? lastLine(task.output) : "";
-  const preview = tail || liveLabel(task, t);
-  return (
-    <>
-      {icon}
-      <span className="flex min-w-0 flex-1 flex-col">
-        <span className="truncate text-xs font-medium text-ink">{title}</span>
-        <span
-          className={`flex items-center gap-1 text-2xs ${final ? final.tone : "text-faint"}`}
-        >
-          {live && <Spinner className="size-3 shrink-0" />}
-          <span className="truncate">{final ? final.text : preview}</span>
-        </span>
-      </span>
-    </>
-  );
 }
 
 // Shared Stop / Stopping / Dismiss footer control rendered inside background
@@ -365,33 +333,6 @@ function WorkflowTaskSheet({
   );
 }
 
-function TaskCard({ task }: { task: BackgroundTask }) {
-  const [detailOpen, setDetailOpen] = useState(false);
-  const title = useTaskTitle(task);
-  const icon = taskIcon(task);
-  // Every task opens its detail sheet on tap (subagent transcript, shell
-  // output, or workflow run details); stop and dismiss live inside the sheet.
-  const openDetail = useOpenTask(() => setDetailOpen(true));
-  return (
-    <>
-      <button
-        onClick={() => openDetail(task)}
-        className="flex w-52 shrink-0 items-center gap-2 rounded-xl bg-raised py-1.5 pl-2.5 pr-2 text-left ring-1 ring-inset ring-hairline hover:bg-hover active:opacity-70"
-      >
-        <TaskCardBody task={task} title={title} icon={icon} />
-        <ChevronRight className="size-3.5 shrink-0 text-faint" />
-      </button>
-      {task.type !== "subagent" && (
-        <TaskDetailSheets
-          task={task}
-          open={detailOpen}
-          onClose={() => setDetailOpen(false)}
-        />
-      )}
-    </>
-  );
-}
-
 // The detail sheets of one task that is not a subagent (that one is the
 // store's own sheet, rendered by the chat screen).
 function TaskDetailSheets({
@@ -408,23 +349,6 @@ function TaskDetailSheets({
     <TerminalOutputSheet task={task} open={open} onClose={onClose} />
   ) : (
     <WorkflowTaskSheet task={task} title={title} open={open} onClose={onClose} />
-  );
-}
-
-export function BackgroundBar() {
-  const activeSessionId = useAppStore((s) => s.activeSessionId);
-  const tasks = useAppStore(
-    (s) => (activeSessionId ? s.background[activeSessionId]?.tasks : undefined) ?? NO_TASKS,
-  );
-  if (tasks.length === 0) return null;
-  return (
-    <div className="flex shrink-0 gap-2 overflow-x-auto border-b border-hairline bg-surface/60 px-3 py-1.5">
-      {/* Newest first: finished tasks linger until dismissed, so in arrival
-          order the newest card sat past the right edge of the strip. */}
-      {[...tasks].reverse().map((task) => (
-        <TaskCard key={taskItemId(task)} task={task} />
-      ))}
-    </div>
   );
 }
 
@@ -461,9 +385,7 @@ function TaskRow({ task, onOpen }: { task: BackgroundTask; onOpen: () => void })
 
 // The session's background tasks as one vertical list, newest first — the
 // desktop session panel's Background page, and the way to the finished work
-// (the task history): the bar above the transcript scrolls sideways through
-// cards and shows the first one or two. A row opens the task's detail sheet,
-// the same the bar's cards open.
+// (the task history). A row opens the task's detail sheet.
 export function BackgroundSheet({ onClose }: { onClose: () => void }) {
   const { t } = useTranslation();
   const activeSessionId = useAppStore((s) => s.activeSessionId);
