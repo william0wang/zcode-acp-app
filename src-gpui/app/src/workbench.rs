@@ -7827,7 +7827,9 @@ impl Workbench {
             let tab = self.tab.as_ref();
             let usage = tab.and_then(|t| t.usage).filter(|u| u.size > 0);
             let has_stats = usage.is_some()
-                || tab.is_some_and(|t| t.cache_hit.is_some() || t.turn_stats.is_some());
+                || tab.is_some_and(|t| {
+                    t.cache_hit.is_some() || t.turn_stats.is_some() || t.live_tps.is_some()
+                });
             let connected_tab = tab.filter(|t| matches!(t.phase, TabPhase::Connected));
             let chip_opts: &[protocol::acp::ConfigOption] = connected_tab
                 .map(|t| t.config_options.as_slice())
@@ -7874,14 +7876,23 @@ impl Workbench {
                             .test_support(),
                     );
                 }
-                if let Some(turn) = tab.and_then(|t| t.turn_stats) {
+                // The rate of the turn under way, once the bridge has one
+                // (bridge ADR-0037, 2026-12-11), stands in for the last
+                // turn's; the last turn's token count and duration stay
+                // until this one ends.
+                let shown_tps = tab
+                    .and_then(|t| t.live_tps)
+                    .or_else(|| tab.and_then(|t| t.turn_stats).map(|turn| turn.tps));
+                if let Some(tps) = shown_tps {
                     stats = stats.child(
                         div()
                             .id("stat-tps")
                             .flex_none()
-                            .child(format!("{} tok/s", turn.tps))
+                            .child(format!("{tps} tok/s"))
                             .test_support(),
                     );
+                }
+                if let Some(turn) = tab.and_then(|t| t.turn_stats) {
                     stats = stats.child(
                         div()
                             .id("stat-turn")
@@ -12304,6 +12315,7 @@ mod ui_tests {
                 usage: None,
                 cache_hit: None,
                 turn_stats: None,
+                live_tps: None,
                 plan_entries: None,
                 fs_capable: false,
                 rewind_capable: false,
@@ -13016,6 +13028,7 @@ mod ui_tests {
             usage: None,
             cache_hit: None,
             turn_stats: None,
+            live_tps: None,
             plan_entries: None,
             fs_capable: false,
             rewind_capable: false,
@@ -13676,6 +13689,7 @@ mod ui_tests {
             usage: None,
             cache_hit: None,
             turn_stats: None,
+            live_tps: None,
             plan_entries: None,
             fs_capable: false,
             rewind_capable: false,

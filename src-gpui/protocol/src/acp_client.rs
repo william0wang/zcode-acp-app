@@ -71,6 +71,12 @@ pub struct StateInfo {
     /// Bridge-measured LLM-only turn time (tool windows excluded); absent on
     /// older bridges, where the readout falls back to `turn_ms`.
     pub llm_ms: Option<f64>,
+    /// The bridge's turn rate (`tps`, bridge ADR-0037's 2026-12-11
+    /// amendment): the rate the last work ended with on an idle snapshot, the
+    /// turn under way's estimate so far on any other. Absent on older
+    /// bridges, until a running turn has a reading, and for work that
+    /// reported no output tokens.
+    pub tps: Option<f64>,
     pub stop_reason: Option<String>,
     /// Why the last work failed — present beside `stopReason: "error"`.
     pub error: Option<String>,
@@ -88,7 +94,8 @@ pub trait AcpHandlers: Send + Sync {
     /// The running state derived from a V2 `state_update` (the update itself
     /// still reaches `on_update`). `running` covers `running`,
     /// `requires_action` and the bridge's `_zcode_loading`; the idle snapshot
-    /// carries the turn's usage block, its clocks and its stop reason.
+    /// carries the turn's usage block, its clocks, its rate and its stop
+    /// reason, a running one may carry the turn's live rate.
     fn on_state_update(&self, session_id: &str, running: bool, turn: Option<StateInfo>);
     fn on_workflow_list_changed(&self) {}
     /// `_zcode/session_closed` — the bridge's cross-client retirement
@@ -530,13 +537,14 @@ async fn pump(
 /// A V2 `state_update` snapshot → the running-state entry point (the TS
 /// `dispatchState`). Idle carries the last foreground work's usage, clocks
 /// and stop reason; every other state (`running`, `requires_action`, the
-/// bridge's `_zcode_loading`) reads as running.
+/// bridge's `_zcode_loading`) reads as running, and may carry the turn's live
+/// rate.
 fn dispatch_state(core: &Arc<ConnCore>, session_id: &str, update: &SessionUpdate) {
     let rest = &update.rest;
     let state = rest.get("state").and_then(Value::as_str).unwrap_or("");
+    let meta = rest.get("_meta").and_then(|m| m.get("zcode"));
+    let num = |k: &str| meta.and_then(|m| m.get(k)).and_then(Value::as_f64);
     if state == "idle" {
-        let meta = rest.get("_meta").and_then(|m| m.get("zcode"));
-        let num = |k: &str| meta.and_then(|m| m.get(k)).and_then(Value::as_f64);
         core.handlers.on_state_update(
             session_id,
             false,
@@ -544,6 +552,7 @@ fn dispatch_state(core: &Arc<ConnCore>, session_id: &str, update: &SessionUpdate
                 usage: rest.get("usage").filter(|u| !u.is_null()).cloned(),
                 turn_ms: num("turnMs"),
                 llm_ms: num("llmMs"),
+                tps: num("tps"),
                 stop_reason: rest
                     .get("stopReason")
                     .and_then(Value::as_str)
@@ -557,13 +566,25 @@ fn dispatch_state(core: &Arc<ConnCore>, session_id: &str, update: &SessionUpdate
         );
         return;
     }
-    let turn = if state == "_zcode_loading" {
-        rest.get("loading")
-            .filter(|l| !l.is_null())
-            .map(|loading| StateInfo {
-                loading: Some(loading.clone()),
-                ..StateInfo::default()
-            })
+    let tps = num("tps");
+    // The loading progress and the live rate ride independently: either
+    // alone makes the snapshot a turn block.
+    let loading = if state == "_zcode_loading" {
+        rest.get("loading").filter(|l| !l.is_null()).cloned()
+    } else {
+        None
+    };
+    let turn = if let Some(loading) = loading {
+        Some(StateInfo {
+            loading: Some(loading),
+            tps,
+            ..StateInfo::default()
+        })
+    } else if tps.is_some() {
+        Some(StateInfo {
+            tps,
+            ..StateInfo::default()
+        })
     } else {
         None
     };

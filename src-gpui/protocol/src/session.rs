@@ -681,6 +681,12 @@ pub struct SessionCore {
     /// reports cache numbers.
     pub cache_hit: Option<u32>,
     pub turn_stats: Option<TurnStats>,
+    /// The rate of the turn UNDER WAY — the bridge's own estimate (`tps` on a
+    /// running snapshot, bridge ADR-0037's 2026-12-11 amendment), rounded,
+    /// shown in place of `turn_stats.tps` until the turn ends. None while
+    /// no turn runs: every close of the running window clears it
+    /// (`stop_running`), so it is set only while `is_running` is.
+    pub live_tps: Option<f64>,
     /// Slash commands from available_commands_update (overwrite semantics).
     pub available_commands: Vec<SlashCommand>,
     /// Per-session running/permission state from bridge-wide broadcasts.
@@ -1144,21 +1150,24 @@ impl SessionCore {
 
     // ---- turn usage readouts ----
 
-    /// Folds a turn's usage block (prompt response, or the turn-end
-    /// broadcast a NEW bridge attaches for attach-only clients) into the
-    /// title-bar readouts. Turns without cache numbers keep the previous
-    /// rate; tps needs output tokens plus a wall time (absent on foreign
-    /// turns from an old bridge). `llm_secs` — the bridge-measured LLM-only
-    /// clock (`llmMs`: wall time minus the union of tool-execution windows,
-    /// bridge ADR-0037) — is the preferred tps denominator when present, so
-    /// tool-heavy turns stop diluting the rate; `seconds` stays the wall
-    /// duration on the readout.
+    /// Folds a turn's usage block (the turn-end snapshot a NEW bridge sends
+    /// for attach-only clients alike) into the title-bar readouts. Turns
+    /// without cache numbers keep the previous rate; tps needs output tokens
+    /// plus a wall time (absent on foreign turns from an old bridge).
+    /// `tps` is the rate the bridge publishes (bridge ADR-0037's 2026-12-11
+    /// amendment) — only displayed here. On an older bridge it is absent and
+    /// the rate is divided instead: by `llm_secs`, the bridge-measured
+    /// LLM-only clock (`llmMs`: wall time minus the union of tool-execution
+    /// windows) when present, so tool-heavy turns stop diluting the rate,
+    /// else by the wall time. `seconds` stays the wall duration on the
+    /// readout.
     fn apply_turn_usage(
         &mut self,
         session_id: &str,
         usage: &Value,
         seconds: Option<f64>,
         llm_secs: Option<f64>,
+        tps: Option<f64>,
     ) {
         let hit = cache_hit_rate(usage);
         let out_tok = usage
@@ -1180,7 +1189,7 @@ impl SessionCore {
                 .or_else(|| seconds.filter(|s| *s > 0.0));
             if let Some(secs) = denom {
                 self.turn_stats = Some(TurnStats {
-                    tps: (out_tok / secs).round(),
+                    tps: tps.map_or_else(|| (out_tok / secs).round(), |t| t.round()),
                     output_tokens: out_tok.round() as u64,
                     seconds: (seconds.unwrap_or(0.0) * 10.0).round() / 10.0,
                 });
@@ -1294,14 +1303,29 @@ impl SessionCore {
             return;
         }
         if running {
+            let was_running = self.is_running;
             self.is_running = true;
+            // The bridge's live rate of the turn under way (bridge ADR-0037's
+            // 2026-12-11 amendment). A running window opens on no reading —
+            // the first lands some seconds in — so the previous turn's never
+            // shows there; a snapshot that carries none keeps the one shown
+            // (an older bridge never has one, and an open question pauses the
+            // bridge's publication).
+            self.live_tps = match turn.and_then(|info| info.tps).filter(|t| *t > 0.0) {
+                Some(tps) => Some(tps.round()),
+                None if was_running => self.live_tps,
+                None => None,
+            };
             return;
         }
+        // A turn that ended takes its live rate with it; the last turn's
+        // readouts below are the figure it ended with.
+        self.live_tps = None;
         if let Some(info) = turn {
             if let Some(usage) = info.usage.as_ref().filter(|u| !u.is_null()) {
                 let seconds = info.turn_ms.map(|ms| (ms / 1000.0).max(0.1));
                 let llm_secs = info.llm_ms.map(|ms| ms / 1000.0);
-                self.apply_turn_usage(session_id, usage, seconds, llm_secs);
+                self.apply_turn_usage(session_id, usage, seconds, llm_secs, info.tps);
             }
         }
         // A turn that ended while our own prompt was still unanswered is
@@ -1316,13 +1340,22 @@ impl SessionCore {
 
     // ---- the outbox ----
 
+    /// Close the running window. The live rate of the turn under way goes
+    /// with it: the figure belongs to the turn that was left, never to the
+    /// next one opened on this screen — a session switch or a dropped link
+    /// ends a window with no idle snapshot.
+    fn stop_running(&mut self) {
+        self.is_running = false;
+        self.live_tps = None;
+    }
+
     /// Turn end: the spinner goes, the view is cached, the outbox's head
     /// goes out.
     fn settle_turn_end(&mut self, now_ms: u64, session_id: &str) {
         if self.active_session_id.as_deref() != Some(session_id) {
             return;
         }
-        self.is_running = false;
+        self.stop_running();
         self.disarm_force_send_stall();
         self.cache_active_snapshot();
         self.flush_pending(now_ms);
@@ -1838,7 +1871,7 @@ impl SessionCore {
                     .map(|s| s.running)
                     .unwrap_or(false)
             {
-                self.is_running = false;
+                self.stop_running();
             }
             if delivery == Some("queued") {
                 // Show the item now rather than on the next push.
@@ -1923,7 +1956,7 @@ impl SessionCore {
         if !self.local_prompt_active
             && self.active_session_id.as_deref() == Some(req.session_id.as_str())
         {
-            self.is_running = false;
+            self.stop_running();
             self.cache_active_snapshot();
         }
         Some(match error.reason_code() {
@@ -2033,7 +2066,7 @@ impl SessionCore {
             // when the prompt lands refuses the images
             // (`attachmentsNotQueued`) and the draft returns to the outbox
             // for the next settle.
-            self.is_running = false;
+            self.stop_running();
             self.cache_active_snapshot();
             self.flush_pending(now_ms);
             return ForceSendOutcome::Sent;
@@ -2099,7 +2132,7 @@ impl SessionCore {
         self.sending_prompts.clear();
         self.turn_starter_prompts.clear();
         if self.is_running {
-            self.is_running = false;
+            self.stop_running();
             self.cache_active_snapshot();
         }
         self.flush_pending(now_ms);
@@ -2499,7 +2532,7 @@ impl SessionCore {
     /// The rewind request failed: undo the optimistic lock (the TS notice
     /// path is not ported; the runtime logs the message).
     pub fn on_rewind_failed(&mut self, _message: &str) {
-        self.is_running = false;
+        self.stop_running();
         self.pending_rewind_mark = None;
     }
 
@@ -2538,7 +2571,7 @@ impl SessionCore {
         self.available_commands = info.available_commands.clone();
         self.loading_earlier = false;
         self.loading_session = false;
-        self.is_running = false;
+        self.stop_running();
         self.rewind_mark = None;
         self.pending_rewind_mark = None;
         self.local_prompt_active = false;
@@ -2607,7 +2640,7 @@ impl SessionCore {
         }
         self.loading_earlier = false;
         self.loading_session = true;
-        self.is_running = false;
+        self.stop_running();
         // A rewind result handler re-arms pending_rewind_mark AFTER its
         // load_session call, so clearing here is safe for both callers.
         self.rewind_mark = None;
@@ -2731,7 +2764,7 @@ impl SessionCore {
                     // not be stored.
                     self.set_config_options(config_options.clone());
                     self.available_commands = commands;
-                    self.is_running = false;
+                    self.stop_running();
                     self.loading_session = false;
                 }
                 let mut updated = cached;
@@ -2842,14 +2875,14 @@ impl SessionCore {
         // The resume's loading snapshot read as running; with the load dead
         // nothing would clear it.
         if self.active_session_id.as_deref() == Some(req.session_id.as_str()) {
-            self.is_running = false;
+            self.stop_running();
         }
         // A post-rewind reload that fails leaves the optimistic lock on
         // forever — settle it here (a turn genuinely running re-raises it
         // with its next state snapshot).
         if self.pending_rewind_mark.is_some() {
             self.pending_rewind_mark = None;
-            self.is_running = false;
+            self.stop_running();
         }
         if req.limit == REPLAY_TAIL_LIMIT
             && self.active_session_id.as_deref() == Some(req.session_id.as_str())
@@ -2878,7 +2911,7 @@ impl SessionCore {
         self.turn_stats = None;
         self.available_commands.clear();
         self.loading_session = false;
-        self.is_running = false;
+        self.stop_running();
         self.rewind_mark = None;
         self.pending_rewind_mark = None;
         self.local_prompt_active = false;
@@ -3274,6 +3307,19 @@ mod tests {
         turn_ms: f64,
         llm_ms: Option<f64>,
     ) {
+        idle_with_rate(core, now_ms, sid, usage, turn_ms, llm_ms, None);
+    }
+
+    /// `idle_with`, with the rate the bridge publishes beside the clocks.
+    fn idle_with_rate(
+        core: &mut SessionCore,
+        now_ms: u64,
+        sid: &str,
+        usage: Value,
+        turn_ms: f64,
+        llm_ms: Option<f64>,
+        tps: Option<f64>,
+    ) {
         core.on_state_update(
             now_ms,
             sid,
@@ -3282,9 +3328,23 @@ mod tests {
                 usage: Some(usage),
                 turn_ms: Some(turn_ms),
                 llm_ms,
+                tps,
                 stop_reason: Some("end_turn".to_owned()),
                 error: None,
                 loading: None,
+            }),
+        );
+    }
+
+    /// A running `state_update` carrying the bridge's live rate.
+    fn running_with_rate(core: &mut SessionCore, now_ms: u64, sid: &str, tps: f64) {
+        core.on_state_update(
+            now_ms,
+            sid,
+            true,
+            Some(&StateInfo {
+                tps: Some(tps),
+                ..StateInfo::default()
             }),
         );
     }
@@ -4083,6 +4143,68 @@ mod tests {
             None,
         );
         assert_eq!(core.turn_stats.expect("turnStats set").tps, 50.0);
+    }
+
+    #[test]
+    fn the_bridges_tps_is_shown_as_it_comes_and_a_running_one_is_the_live_rate() {
+        // Bridge ADR-0037 (2026-12-11): the bridge publishes the rate — the
+        // figure the turn ended with on its idle snapshot, an estimate of it
+        // while the turn runs. Only displayed here.
+        let mut core = fresh_core_with_replay(resume_result(json!({})));
+        running(&mut core, 2000, "sess_1");
+        // The first seconds of a turn carry no reading.
+        assert_eq!(core.live_tps, None);
+        running_with_rate(&mut core, 2500, "sess_1", 87.3);
+        assert_eq!(core.live_tps, Some(87.0));
+        assert_eq!(core.turn_stats, None, "nothing of a finished turn yet");
+        // A running snapshot with no rate of its own keeps the one shown.
+        running(&mut core, 2600, "sess_1");
+        assert_eq!(core.live_tps, Some(87.0));
+
+        // The idle snapshot's figure wins over the readout's own division —
+        // a different number on purpose: 200 tokens over 1s would read 200.
+        idle_with_rate(
+            &mut core,
+            2700,
+            "sess_1",
+            json!({ "totalTokens": 1200, "inputTokens": 1000, "outputTokens": 200 }),
+            4000.0,
+            Some(1000.0),
+            Some(150.4),
+        );
+        assert_eq!(core.live_tps, None, "the turn that ended takes it");
+        let ts = core.turn_stats.expect("turnStats set");
+        assert_eq!(ts.tps, 150.0);
+        assert_eq!(ts.seconds, 4.0);
+
+        // The next turn opens on none, and a turn that ends without a figure
+        // of its own (a cancelled one) leaves none behind.
+        running(&mut core, 3000, "sess_1");
+        assert_eq!(core.live_tps, None);
+        running_with_rate(&mut core, 3500, "sess_1", 61.2);
+        assert_eq!(core.live_tps, Some(61.0));
+        idle(&mut core, 3600, "sess_1");
+        assert_eq!(core.live_tps, None);
+        assert!(!core.is_running);
+        // A turn elsewhere in the session list is no reading of this tab's.
+        running_with_rate(&mut core, 3700, "sess_1", 61.2);
+        running_with_rate(&mut core, 3750, "sess_2", 99.0);
+        assert_eq!(core.live_tps, Some(61.0));
+    }
+
+    #[test]
+    fn leaving_a_running_session_takes_its_live_rate_along() {
+        // A switch (or a reload) closes the running window with no idle
+        // snapshot of the turn that was left: its reading must not survive
+        // into the next turn opened on this screen.
+        let mut core = fresh_core_with_replay(resume_result(json!({})));
+        running_with_rate(&mut core, 2000, "sess_1", 70.4);
+        assert_eq!(core.live_tps, Some(70.0));
+        core.load_session("sess_1");
+        assert!(!core.is_running);
+        assert_eq!(core.live_tps, None);
+        running(&mut core, 3000, "sess_1");
+        assert_eq!(core.live_tps, None);
     }
 
     #[test]

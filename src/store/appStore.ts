@@ -643,8 +643,18 @@ export interface AppState extends ConfigSlice, EnginesSlice {
   // response usage. Null until a turn reports cache numbers.
   cacheHit: number | null;
   // Last turn's speed readout (desktop status bar): output tokens, wall
-  // seconds, and their ratio. Null until a turn reports output tokens.
+  // seconds, and the rate the bridge publishes (tps; divided here off the
+  // clocks on an older bridge). Null until a turn reports output tokens.
   turnStats: TurnStats | null;
+  // The rate of the turn UNDER WAY, the bridge's own estimate (bridge
+  // ADR-0037, 2026-12-11), republished every few seconds on a running
+  // snapshot — shown in the title bar in place of the last turn's. Null
+  // until a running turn has a reading, and from the moment it ends. It is
+  // set only while `isRunning` is, and every write that clears `isRunning`
+  // clears it too: the figure belongs to the turn that was left, never to
+  // the next one opened on this screen (a session switch closes the window
+  // with no idle snapshot).
+  liveTps: number | null;
   // Slash commands from available_commands_update (overwrite semantics),
   // driving the "/" completion menu in the composer.
   availableCommands: SlashCommand[];
@@ -1379,6 +1389,7 @@ function connectionResetPatch(): Partial<AppState> {
     rewindMark: null,
     loadingSession: false,
     isRunning: false,
+    liveTps: null,
     // Configuration state describes ONE machine, so it is re-probed on the
     // next hub rather than carried across. Two things make that mandatory:
     // the in-flight install polling and the reset-card session name a provider
@@ -1467,19 +1478,22 @@ export const useAppStore = create<AppState>((set, get) => {
     { seq: number; running: boolean }
   >();
 
-  // Fold a turn's usage block (prompt response, or the turn-end broadcast a
-  // NEW bridge attaches for attach-only clients) into the title-bar readouts.
-  // Turns without cache numbers keep the previous rate; tps needs output
-  // tokens plus a wall time (absent on foreign turns from an old bridge).
-  // `llmMs` — the bridge-measured LLM-only clock (wall time minus the union
-  // of tool-execution windows, bridge ADR-0037) — is the preferred tps
-  // denominator when present: tool-heavy turns stop diluting the rate.
-  // `seconds` stays the displayed wall duration.
+  // Fold a turn's usage block (the turn-end broadcast a NEW bridge attaches
+  // for attach-only clients) into the title-bar readouts. Turns without cache
+  // numbers keep the previous rate; tps needs output tokens plus a wall time
+  // (absent on foreign turns from an old bridge).
+  // `tps` is the rate the bridge publishes (bridge ADR-0037, 2026-12-11):
+  // the client only displays it. On an older bridge it is absent and the
+  // rate is divided here instead — by `llmMs`, the bridge-measured LLM-only
+  // clock (wall time minus the union of tool-execution windows), when
+  // present, so tool-heavy turns stop diluting the rate; else by the wall
+  // time. `seconds` stays the displayed wall duration.
   function applyTurnUsage(
     sessionId: string,
     usage: unknown,
     seconds?: number,
     llmMs?: number,
+    tps?: number,
   ): void {
     const hit = cacheHitRate(usage);
     const v = usage as {
@@ -1509,7 +1523,8 @@ export const useAppStore = create<AppState>((set, get) => {
           : {}),
       };
       patch.turnStats = {
-        tps: Math.round(outTok / denom),
+        tps:
+          typeof tps === "number" && tps > 0 ? Math.round(tps) : Math.round(outTok / denom),
         outputTokens: outTok,
         seconds: Math.round((seconds ?? 0) * 10) / 10,
         ...(Object.keys(tokens).length > 0 ? { tokens } : {}),
@@ -2252,7 +2267,7 @@ export const useAppStore = create<AppState>((set, get) => {
   // turn for the sender too).
   function settleTurnEnd(sessionId: string): void {
     if (sessionId !== get().activeSessionId) return;
-    set({ isRunning: false });
+    set({ isRunning: false, liveTps: null });
     cacheActiveSnapshot();
     void get().refreshQuotaDock();
     flushPending();
@@ -2577,6 +2592,7 @@ export const useAppStore = create<AppState>((set, get) => {
         ...queueResetPatch(),
         loadingSession: false,
         isRunning: false,
+        liveTps: null,
       });
       reconnectAttempt = 0;
       return;
@@ -2844,13 +2860,28 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         if (sessionId !== get().activeSessionId) return;
         if (running) {
+          // The bridge's live rate of the turn under way (bridge ADR-0037,
+          // 2026-12-11). A running window opens on no reading — the first
+          // lands some seconds in — so the previous turn's never shows there;
+          // a snapshot that carries none keeps the one already shown (an
+          // older bridge never has one, and an open question pauses the
+          // bridge's publication).
+          const liveTps =
+            typeof turn?.tps === "number" && turn.tps > 0
+              ? Math.round(turn.tps)
+              : get().isRunning
+                ? get().liveTps
+                : null;
           if (!loading && get().notice?.startsWith("turn failed")) {
-            set({ isRunning: true, notice: null });
+            set({ isRunning: true, notice: null, liveTps });
           } else {
-            set({ isRunning: true });
+            set({ isRunning: true, liveTps });
           }
           return;
         }
+        // A turn that ended takes its live rate with it; the last turn's
+        // readouts below are the figure it ended with.
+        set({ liveTps: null });
         if (turn?.stopReason === "error") {
           const errMsg = turn.error?.trim();
           const notice =
@@ -2862,7 +2893,7 @@ export const useAppStore = create<AppState>((set, get) => {
         // Turn-end broadcast carries the turn's usage (new bridges): an
         // attach-only client learns cache/tps for turns driven from another
         // client (TUI, editor, phone) — the response path only reaches the
-        // prompt's sender. llmMs rides alongside turnMs on the same
+        // prompt's sender. llmMs and tps ride alongside turnMs on the same
         // bridges (ADR-0037).
         if (turn?.usage != null) {
           applyTurnUsage(
@@ -2870,6 +2901,7 @@ export const useAppStore = create<AppState>((set, get) => {
             turn.usage,
             turn.turnMs != null ? Math.max(turn.turnMs / 1000, 0.1) : undefined,
             turn.llmMs,
+            turn.tps,
           );
         }
         // A turn that ended while this client's own prompt was still being
@@ -3095,6 +3127,7 @@ export const useAppStore = create<AppState>((set, get) => {
     changeDetail: null,
     planEntries: null,
     isRunning: false,
+    liveTps: null,
     permissions: {},
     elicitations: {},
     notice: null,
@@ -3677,6 +3710,7 @@ export const useAppStore = create<AppState>((set, get) => {
         ...queueResetPatch(),
         loadingSession: false,
         isRunning: false,
+        liveTps: null,
       });
       reconnectAttempt = 0;
     },
@@ -3802,6 +3836,7 @@ export const useAppStore = create<AppState>((set, get) => {
           subagentSheet: null,
           loadingSession: false,
           isRunning: false,
+          liveTps: null,
         };
       });
     },
@@ -3909,6 +3944,7 @@ export const useAppStore = create<AppState>((set, get) => {
           loadingEarlier: false,
           loadingSession: true,
           isRunning: false,
+          liveTps: null,
           // Session switch or same-session reload: a boundary chip set by the
           // rewind actions is re-stamped AFTER this load resolves, so clearing
           // here is safe for both callers.
@@ -4015,6 +4051,7 @@ export const useAppStore = create<AppState>((set, get) => {
                         : s.totalMessages,
                     loadingSession: false,
                     isRunning: false,
+                    liveTps: null,
                   }
                 : {},
             );
@@ -4649,7 +4686,7 @@ export const useAppStore = create<AppState>((set, get) => {
           set((state) => ({
             messages: state.messages.filter((m) => m.id !== msg.id),
           }));
-          if (!get().sessionStates[sessionId]?.running) set({ isRunning: false });
+          if (!get().sessionStates[sessionId]?.running) set({ isRunning: false, liveTps: null });
           return;
         }
         const wireId =
@@ -4703,6 +4740,7 @@ export const useAppStore = create<AppState>((set, get) => {
           set((state) => ({
             messages: state.messages.filter((m) => m.id !== msg.id),
             isRunning: false,
+            liveTps: null,
             heldChoice: { sessionId, draft, queueItemIds: heldQueueIds(sessionId) },
           }));
         } else if (
@@ -4715,6 +4753,7 @@ export const useAppStore = create<AppState>((set, get) => {
           set((state) => ({
             messages: state.messages.filter((m) => m.id !== msg.id),
             isRunning: false,
+            liveTps: null,
             heldChoice: { sessionId, draft, queueItemIds: heldQueueIds(sessionId) },
             notice: "notice.heldQueueChanged",
           }));
@@ -4729,6 +4768,7 @@ export const useAppStore = create<AppState>((set, get) => {
           set((state) => ({
             messages: state.messages.filter((m) => m.id !== msg.id),
             isRunning: false,
+            liveTps: null,
           }));
           setQueue(sessionId, [draft, ...(get().pendingPrompts[sessionId] ?? [])]);
         } else {
@@ -4736,6 +4776,7 @@ export const useAppStore = create<AppState>((set, get) => {
           set((state) => ({
             messages: state.messages.filter((m) => m.id !== msg.id),
             isRunning: false,
+            liveTps: null,
           }));
           setQueue(sessionId, [
             draft,
@@ -4811,7 +4852,7 @@ export const useAppStore = create<AppState>((set, get) => {
           // — waiting for the settle-flush dead-ends the queue. The cancel
           // stops the turn; anything still draining is preempted by the
           // prompt itself, so flush the head immediately.
-          set({ isRunning: false });
+          set({ isRunning: false, liveTps: null });
           cacheActiveSnapshot();
           flushPending();
         }
@@ -5158,7 +5199,7 @@ export const useAppStore = create<AppState>((set, get) => {
       } catch (e) {
         // Another session may own the composer lock by now — only undo the
         // optimistic isRunning for the session it was set for.
-        if (get().activeSessionId === sid) set({ isRunning: false });
+        if (get().activeSessionId === sid) set({ isRunning: false, liveTps: null });
         if (!isTransientConnError(e))
           set({ notice: `edit failed: ${(e as Error).message}` });
       }
@@ -5180,7 +5221,7 @@ export const useAppStore = create<AppState>((set, get) => {
         await get().loadSession(sid, { reload: true });
         set({ rewindMark: { kind: "retry", at: get().messages.length } });
       } catch (e) {
-        if (get().activeSessionId === sid) set({ isRunning: false });
+        if (get().activeSessionId === sid) set({ isRunning: false, liveTps: null });
         if (!isTransientConnError(e))
           set({ notice: `retry failed: ${(e as Error).message}` });
       }
@@ -5232,6 +5273,7 @@ export const useAppStore = create<AppState>((set, get) => {
         ...queueResetPatch(),
         loadingSession: false,
         isRunning: false,
+        liveTps: null,
       });
     },
 

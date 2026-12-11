@@ -29,8 +29,11 @@ export interface AcpHandlers {
   // update itself still reaches `onUpdate`). `running` covers `running`,
   // `requires_action` and the bridge's `_zcode_loading`; the idle snapshot
   // carries the turn's usage block + wall time (`turnMs`, plus `llmMs` —
-  // the LLM-only clock, wall time minus the union of tool-execution windows;
-  // the tps denominator) and its stop reason.
+  // the LLM-only clock, wall time minus the union of tool-execution windows)
+  // and its stop reason. `tps` is the bridge's own figure: the rate the turn
+  // ended with on an idle snapshot, its estimate so far on a running one
+  // (bridge ADR-0037, 2026-12-11); absent on an older bridge and until a
+  // running turn has a reading.
   onTurnState?: (
     sessionId: string,
     running: boolean,
@@ -38,6 +41,7 @@ export interface AcpHandlers {
       usage?: unknown;
       turnMs?: number;
       llmMs?: number;
+      tps?: number;
       stopReason?: string;
       error?: string;
       loading?: unknown;
@@ -382,13 +386,24 @@ export class AcpConnection {
         ...(update.usage != null ? { usage: update.usage } : {}),
         ...(num("turnMs") !== undefined ? { turnMs: num("turnMs") } : {}),
         ...(num("llmMs") !== undefined ? { llmMs: num("llmMs") } : {}),
+        ...(num("tps") !== undefined ? { tps: num("tps") } : {}),
         ...(typeof update.stopReason === "string" ? { stopReason: update.stopReason } : {}),
         ...(error ? { error } : {}),
       });
       return;
     }
-    this.handlers.onTurnState?.(sessionId, true,
-      state === "_zcode_loading" && update.loading != null ? { loading: update.loading } : undefined,
+    const loading =
+      state === "_zcode_loading" && update.loading != null ? update.loading : undefined;
+    const tps = num("tps");
+    this.handlers.onTurnState?.(
+      sessionId,
+      true,
+      loading === undefined && tps === undefined
+        ? undefined
+        : {
+            ...(loading !== undefined ? { loading } : {}),
+            ...(tps !== undefined ? { tps } : {}),
+          },
     );
   }
 

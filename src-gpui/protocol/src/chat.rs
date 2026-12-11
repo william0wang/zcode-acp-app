@@ -153,10 +153,11 @@ pub struct ChatMessage {
 }
 
 /// Last completed turn's speed readout (title bar): output tokens, wall
-/// seconds, and tps = output tokens over the LLM-only seconds the bridge
-/// reports (`llmMs`; wall seconds on an older bridge). Seeded by a turn's
-/// prompt response or its turnState broadcast; persisted in the session
-/// snapshot so switches/reconnects keep it.
+/// seconds, and tps — the rate the bridge publishes, rounded here (bridge
+/// ADR-0037's 2026-12-11 amendment); on an older bridge it is output tokens
+/// over the LLM-only seconds the bridge reports (`llmMs`; wall seconds when
+/// that is absent too). Seeded by a turn's idle state snapshot; persisted in
+/// the session snapshot so switches/reconnects keep it.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TurnStats {

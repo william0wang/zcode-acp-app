@@ -129,6 +129,9 @@ function ContextStats({
   const isRunning = useAppStore((s) => s.isRunning);
   const sendPrompt = useAppStore((s) => s.sendPrompt);
   const availableCommands = useAppStore((s) => s.availableCommands);
+  // The rate of the turn under way, once the bridge has one (bridge ADR-0037,
+  // 2026-12-11): it stands in for the last turn's until that turn ends.
+  const liveTps = useAppStore((s) => s.liveTps);
   const pct = Math.min(100, (usage.used / usage.size) * 100);
   const high = pct >= 80;
   const compactOk =
@@ -175,13 +178,21 @@ function ContextStats({
             <span className="tabular-nums">{cacheHit}%</span>
           </div>
         )}
-        {turnStats && (
+        {liveTps != null ? (
           <div className={row}>
             <span className="text-faint">{t("chat.statsSpeed")}</span>
-            <span className="tabular-nums">
-              {turnStats.tps} tok/s · {turnStats.seconds}s
-            </span>
+            {/* A turn still running has no duration yet: the rate alone. */}
+            <span className="tabular-nums">{liveTps} tok/s</span>
           </div>
+        ) : (
+          turnStats && (
+            <div className={row}>
+              <span className="text-faint">{t("chat.statsSpeed")}</span>
+              <span className="tabular-nums">
+                {turnStats.tps} tok/s · {turnStats.seconds}s
+              </span>
+            </div>
+          )
         )}
         {tokenRows.length > 0 && (
           <div className="flex flex-col gap-1 border-t border-hairline pt-1.5">
@@ -382,6 +393,10 @@ export function ChatScreen() {
   const cacheHit = useAppStore((s) => s.cacheHit);
   const turnStats = useAppStore((s) => s.turnStats);
   const quotaDock = useAppStore((s) => s.quotaDock);
+  // While a turn runs the rate segment shows the bridge's live figure for
+  // it (bridge ADR-0037, 2026-12-11), else the rate the last turn ended with.
+  const liveTps = useAppStore((s) => s.liveTps);
+  const shownTps = liveTps ?? turnStats?.tps ?? null;
 
   // Discovery titles are often absent; fall back to the first user message
   // of the replayed history, then to the placeholder.
@@ -427,15 +442,15 @@ export function ChatScreen() {
         </button>
         <div className="min-w-0 flex-1">
           <div className="truncate text-base font-medium">{title}</div>
-          {(workspace || turnStats) && (
+          {(workspace || shownTps != null) && (
             <div className="flex items-baseline text-2xs text-faint">
               {/* Stats live in the title bar, TUI style: the context chip
-                  (`17.5%/1.0M`) and the last turn's rate (`45 tok/s`, the
-                  desktop status bar's segment) are the always-visible
-                  segments; cache and the quota dock line (ADR-0021) fold
-                  into the chip's popover, so nothing is container-gated
-                  away anymore (requirements 1.6). ≥80% turns the chip and
-                  the header bar warning (1.7). */}
+                  (`17.5%/1.0M`) and the turn's rate (`45 tok/s` — live while
+                  a turn runs, else the last turn's; the desktop status bar's
+                  segment) are the always-visible segments; cache and the
+                  quota dock line (ADR-0021) fold into the chip's popover, so
+                  nothing is container-gated away anymore (requirements 1.6).
+                  ≥80% turns the chip and the header bar warning (1.7). */}
               {workspace && (
                 <>
                   <span className="min-w-0 truncate">{workspace}</span>
@@ -452,12 +467,10 @@ export function ChatScreen() {
                   )}
                 </>
               )}
-              {turnStats && (
+              {shownTps != null && (
                 <>
                   {workspace && <span className="shrink-0">{" · "}</span>}
-                  <span className="shrink-0 tabular-nums">
-                    {turnStats.tps} tok/s
-                  </span>
+                  <span className="shrink-0 tabular-nums">{shownTps} tok/s</span>
                 </>
               )}
             </div>

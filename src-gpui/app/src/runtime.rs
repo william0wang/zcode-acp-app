@@ -1282,6 +1282,10 @@ pub struct TabView {
     pub cache_hit: Option<u32>,
     /// Last completed turn's speed readout — the `tok/s` segment.
     pub turn_stats: Option<protocol::chat::TurnStats>,
+    /// The rate of the turn under way, once the bridge has one (SessionCore
+    /// `live_tps`, bridge ADR-0037's 2026-12-11 amendment): it stands in for
+    /// the last turn's in the `tok/s` segment until that turn ends.
+    pub live_tps: Option<f64>,
     /// The session's current plan/todo entries (`plan` session/update) —
     /// the collapsible strip above the chat (ChatScreen PlanPanel).
     pub plan_entries: Option<Vec<protocol::replay::PlanEntry>>,
@@ -12238,6 +12242,7 @@ impl Driver {
             usage: tab.core.usage,
             cache_hit: tab.core.cache_hit,
             turn_stats: tab.core.turn_stats,
+            live_tps: tab.core.live_tps,
             plan_entries: tab.core.plan_entries.clone(),
             fs_capable: tab.fs_capable,
             rewind_capable: tab.rewind_capable,
@@ -12454,7 +12459,8 @@ impl Driver {
                 );
             }
             // Title-bar readouts (E1): usage/cache/tps repaint the status
-            // bar segments and the progress hairline.
+            // bar segments and the progress hairline — the live rate of a
+            // running turn included.
             mix(
                 tab.core
                     .usage
@@ -12468,6 +12474,10 @@ impl Driver {
                     .turn_stats
                     .map(|s| s.tps.to_bits() ^ s.output_tokens.rotate_left(17) ^ s.seconds.to_bits())
                     .unwrap_or(u64::MAX),
+                &mut sig,
+            );
+            mix(
+                tab.core.live_tps.map(f64::to_bits).unwrap_or(u64::MAX),
                 &mut sig,
             );
             // The plan/todo strip (E3): entry count plus each entry's

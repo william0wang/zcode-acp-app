@@ -24,11 +24,12 @@ const USAGE_CACHED = {
   cachedWriteTokens: 1000,
 };
 
-/** What an idle snapshot carries for a finished turn. */
+/** What a state snapshot carries for a turn: `_meta.zcode` and the usage. */
 interface TurnEnd {
   usage?: Record<string, number>;
   turnMs?: number;
   llmMs?: number;
+  tps?: number;
 }
 
 // The fake bridge's default turn: 2s wall, 1s of it model time.
@@ -72,6 +73,7 @@ class FakeWebSocket {
     const zcode = {
       ...(end.turnMs != null ? { turnMs: end.turnMs } : {}),
       ...(end.llmMs != null ? { llmMs: end.llmMs } : {}),
+      ...(end.tps != null ? { tps: end.tps } : {}),
     };
     this.server({
       jsonrpc: "2.0",
@@ -262,4 +264,75 @@ test("llmMs from the bridge is the tps denominator, seconds stays wall", async (
     turnMs: 4000,
   });
   expect(store.getState().turnStats?.tps).toBe(50);
+});
+
+// Bridge ADR-0037 (2026-12-11): the bridge publishes the rate itself — the
+// figure the turn ended with on its idle snapshot, an estimate of it every
+// few seconds while it runs. The app only displays it (rounded, like its own
+// division used to be) and divides for itself only on an older bridge.
+test("the bridge's tps is shown as it comes, and a running snapshot's is the live rate", async () => {
+  const { useAppStore } = await import("../src/store/appStore");
+  const store = useAppStore;
+  const ws = FakeWebSocket.current!;
+  const before = store.getState().turnStats;
+
+  // The first seconds of a turn carry no reading: nothing replaces the last
+  // turn's rate.
+  ws.turnState("sess_1", true);
+  expect(store.getState().isRunning).toBe(true);
+  expect(store.getState().liveTps).toBeNull();
+  expect(store.getState().turnStats).toEqual(before);
+
+  ws.turnState("sess_1", true, { tps: 87.3 });
+  expect(store.getState().liveTps).toBe(87);
+  // The last turn's readouts stay what they were until this turn ends.
+  expect(store.getState().turnStats).toEqual(before);
+  // A running snapshot with no rate of its own keeps the one shown.
+  ws.turnState("sess_1", true);
+  expect(store.getState().liveTps).toBe(87);
+
+  // The idle snapshot's figure wins over the app's own division — here a
+  // different number on purpose: 200 tokens over 1s would read 200.
+  ws.turnState("sess_1", false, {
+    usage: { totalTokens: 1200, inputTokens: 1000, outputTokens: 200 },
+    turnMs: 4000,
+    llmMs: 1000,
+    tps: 150.4,
+  });
+  expect(store.getState().liveTps).toBeNull();
+  expect(store.getState().turnStats).toMatchObject({ tps: 150, seconds: 4 });
+});
+
+test("a turn that ended takes the live rate with it; the next one opens on none", async () => {
+  const { useAppStore } = await import("../src/store/appStore");
+  const store = useAppStore;
+  const ws = FakeWebSocket.current!;
+
+  ws.turnState("sess_1", true, { tps: 61.2 });
+  expect(store.getState().liveTps).toBe(61);
+  // Ended without a figure of its own (a cancelled turn): no usage, no rate.
+  ws.turnState("sess_1", false, {});
+  expect(store.getState().liveTps).toBeNull();
+  expect(store.getState().isRunning).toBe(false);
+
+  ws.turnState("sess_1", true);
+  expect(store.getState().liveTps).toBeNull();
+});
+
+test("leaving a running session takes its live rate along", async () => {
+  const { useAppStore } = await import("../src/store/appStore");
+  const store = useAppStore;
+  const ws = FakeWebSocket.current!;
+
+  ws.turnState("sess_1", true, { tps: 70.4 });
+  expect(store.getState().liveTps).toBe(70);
+  // A reload closes the running window (the switch-away reset) with no idle
+  // snapshot of the turn that was left: its reading must not survive into
+  // the next turn opened on this screen.
+  await store.getState().loadSession("sess_1");
+  expect(store.getState().isRunning).toBe(false);
+  expect(store.getState().liveTps).toBeNull();
+
+  ws.turnState("sess_1", true);
+  expect(store.getState().liveTps).toBeNull();
 });

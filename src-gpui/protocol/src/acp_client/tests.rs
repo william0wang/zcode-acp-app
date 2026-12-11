@@ -474,7 +474,7 @@ async fn state_update_derives_the_running_state_and_the_idle_block() {
                 "state": "idle",
                 "stopReason": "end_turn",
                 "usage": { "inputTokens": 5 },
-                "_meta": { "zcode": { "turnMs": 2400, "llmMs": 1000 } },
+                "_meta": { "zcode": { "turnMs": 2400, "llmMs": 1000, "tps": 41.7 } },
             },
         },
     }));
@@ -530,6 +530,7 @@ async fn state_update_derives_the_running_state_and_the_idle_block() {
     assert_eq!(turn.usage, Some(json!({ "inputTokens": 5 })));
     assert_eq!(turn.turn_ms, Some(2400.0));
     assert_eq!(turn.llm_ms, Some(1000.0));
+    assert_eq!(turn.tps, Some(41.7));
     assert_eq!(turn.stop_reason.as_deref(), Some("end_turn"));
     assert!(turn.loading.is_none());
     assert!(turn.error.is_none(), "a plain end carries no error");
@@ -547,6 +548,51 @@ async fn state_update_derives_the_running_state_and_the_idle_block() {
     assert_eq!(failed.error.as_deref(), Some("provider refused the request"));
     // Every snapshot still reaches on_update (it rides the same frames).
     assert_eq!(handlers.updates.lock().unwrap().len(), 5);
+}
+
+/// The live rate rides a RUNNING snapshot the same way (bridge ADR-0037's
+/// 2026-12-11 amendment): a `requires_action` snapshot is running too, and
+/// carries whatever reading the bridge last published.
+#[tokio::test]
+async fn a_running_snapshot_carries_the_turns_live_rate() {
+    let handlers = Arc::new(CaptureHandlers::default());
+    let (_conn, _factory, clock, ws) = opened(handlers.clone()).await;
+    ws.server(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s",
+            "update": {
+                "sessionUpdate": "state_update",
+                "state": "running",
+                "_meta": { "zcode": { "tps": 87.3 } },
+            },
+        },
+    }));
+    ws.server(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "s",
+            "update": {
+                "sessionUpdate": "state_update",
+                "state": "requires_action",
+                "_meta": { "zcode": { "tps": 87.3, "retry": { "attempt": 1 } } },
+            },
+        },
+    }));
+    clock.advance(0).await;
+    let states = handlers.states_seen.lock().unwrap();
+    assert_eq!(states.len(), 2);
+    assert!(states[0].1 && states[1].1, "both read as running");
+    let live = states[0].2.clone().expect("the live rate rides a block");
+    assert_eq!(live.tps, Some(87.3));
+    assert!(live.loading.is_none() && live.usage.is_none());
+    assert_eq!(
+        states[1].2.as_ref().and_then(|t| t.tps),
+        Some(87.3),
+        "an open question keeps the reading"
+    );
 }
 
 #[tokio::test]
