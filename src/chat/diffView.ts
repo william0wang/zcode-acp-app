@@ -76,6 +76,10 @@ const DIFF_DARK_VARIABLES: ReactDiffViewerStylesVariables = {
 // this object, so an inline literal would rebuild them on every render.
 export const DIFF_STYLES: ReactDiffViewerStylesOverride = {
   variables: { dark: DIFF_DARK_VARIABLES },
+  // The viewer floors the table at 1000px on everything wider than a phone
+  // and expects the page to scroll it sideways. The block clips overflow
+  // instead, so that floor would cut every long line off on tablets.
+  diffContainer: { minWidth: 0 },
   // The viewer halves the line numbers' opacity on top of their colour, which
   // would push the faint/success/danger tokens below legibility.
   gutter: { pre: { opacity: 1 } },
