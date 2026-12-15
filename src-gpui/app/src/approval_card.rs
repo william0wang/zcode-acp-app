@@ -39,7 +39,7 @@ use protocol::approval::{
 };
 use rust_i18n::t;
 
-use crate::i18n::t_count;
+use crate::i18n::{fill, t_count};
 use crate::runtime::{ProtocolRuntime, UiCommand};
 use crate::ui_prefs::ui_text;
 use crate::workbench::Workbench;
@@ -601,13 +601,17 @@ pub fn render_approval_card(
     // The queue line (req 2.16): other sessions' asks waiting behind this
     // card — the multi-session blind spot the inline-only shape had.
     if queue > 0 {
+        let queue_str = queue.to_string();
         column = column.child(
             div()
                 .id("approval-queue")
                 .test_support()
                 .text_size(ui_text(10.))
                 .text_color(theme.muted_foreground)
-                .child(t_count("permission.queueWaiting", queue as u64)),
+                .child(fill(
+                    &t_count("permission.queueWaiting", queue as u64),
+                    &[("count", &queue_str)],
+                )),
         );
     }
 

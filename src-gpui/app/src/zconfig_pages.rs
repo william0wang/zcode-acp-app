@@ -1035,7 +1035,11 @@ fn render_mcp_health_line(
 ) -> gpui::Stateful<gpui::Div> {
     let mut parts = vec![mcp_status_label(&health.status)];
     if health.tool_count > 0 {
-        parts.push(t_count("zconfig.mcpTools", health.tool_count));
+        let tools = health.tool_count.to_string();
+        parts.push(fill(
+            &t_count("zconfig.mcpTools", health.tool_count),
+            &[("count", &tools)],
+        ));
     }
     let mut line = div()
         .id(SharedString::from(format!("mcp-health-{row_id}")))

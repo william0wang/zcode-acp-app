@@ -318,6 +318,36 @@ mod tests {
     }
 
     #[test]
+    fn count_worded_keys_render_whole_through_fill() {
+        use super::{fill, t_count_in};
+        // The queue, approval and MCP tool counts read `{{count}}`: t_count
+        // only picks the form, fill has to supply the number.
+        for key in [
+            "zconfig.mcpTools",
+            "heldQueue.body",
+            "heldQueue.more",
+            "heldQueue.clear",
+            "permission.queueWaiting",
+        ] {
+            for (locale, n) in [("en", 1), ("en", 2), ("zh-CN", 1), ("zh-CN", 2)] {
+                let text = fill(&t_count_in(locale, key, n), &[("count", &n.to_string())]);
+                assert!(
+                    text.contains(&n.to_string()) && !text.contains("{{"),
+                    "{locale} {key} ({n}): {text}"
+                );
+            }
+        }
+        assert_eq!(
+            fill(&t_count_in("en", "heldQueue.clear", 1), &[("count", "1")]),
+            "Clear the queue (1 message) and send"
+        );
+        assert_eq!(
+            fill(&t_count_in("en", "heldQueue.clear", 2), &[("count", "2")]),
+            "Clear the queue (2 messages) and send"
+        );
+    }
+
+    #[test]
     fn system_locales_collapse_onto_the_catalogs() {
         assert_eq!(locale_from_system(Some("zh-Hans-CN")), "zh-CN");
         assert_eq!(locale_from_system(Some("zh_TW")), "zh-CN");

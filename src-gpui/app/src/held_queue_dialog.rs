@@ -13,7 +13,7 @@ use gpui_kit::*;
 use protocol::session::{HeldQueueDisposition, ServerQueueItem};
 use rust_i18n::t;
 
-use crate::i18n::t_count;
+use crate::i18n::{fill, t_count};
 use crate::runtime::{HeldQueueChoiceView, ProtocolRuntime, UiCommand};
 use crate::ui_prefs::ui_text;
 use crate::ui_tokens::warning_text;
@@ -68,6 +68,7 @@ pub(crate) fn render_held_queue_dialog(
     } else {
         matched.len()
     };
+    let count_str = count.to_string();
 
     let rt_backdrop = runtime.clone();
     let rt_close_x = runtime.clone();
@@ -120,7 +121,10 @@ pub(crate) fn render_held_queue_dialog(
             div()
                 .text_size(ui_text(12.))
                 .text_color(theme.muted_foreground)
-                .child(t_count("heldQueue.body", count as u64)),
+                .child(fill(
+                    &t_count("heldQueue.body", count as u64),
+                    &[("count", &count_str)],
+                )),
         );
 
     if !matched.is_empty() {
@@ -142,12 +146,16 @@ pub(crate) fn render_held_queue_dialog(
         }
         if matched.len() > MAX_PREVIEW_ITEMS {
             let overflow = (matched.len() - MAX_PREVIEW_ITEMS) as u64;
+            let overflow_str = overflow.to_string();
             list = list.child(
                 div()
                     .px_2()
                     .text_size(ui_text(10.))
                     .text_color(theme.muted_foreground)
-                    .child(t_count("heldQueue.more", overflow)),
+                    .child(fill(
+                        &t_count("heldQueue.more", overflow),
+                        &[("count", &overflow_str)],
+                    )),
             );
         }
         body = body.child(list);
@@ -178,7 +186,10 @@ pub(crate) fn render_held_queue_dialog(
                 .danger()
                 .small()
                 .w_full()
-                .label(t_count("heldQueue.clear", count as u64))
+                .label(fill(
+                    &t_count("heldQueue.clear", count as u64),
+                    &[("count", &count_str)],
+                ))
                 .on_click(move |_, _, _| {
                     rt_clear.send(UiCommand::AnswerHeldQueueChoice {
                         disposition: Some(HeldQueueDisposition::ClearQueueAndSend),
