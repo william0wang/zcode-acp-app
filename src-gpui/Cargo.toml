@@ -76,7 +76,7 @@ libc = "0.2"
 # releases pin `cc ~1.2.1` against the tree's cc 1.13 (ring), the newer
 # ones pin tree-sitter ~0.25 against the kit's 0.27. Covers the
 # same ground as the TS side's highlight.js registration (FileViewer.tsx).
-gpui-kit = { version = "0.13", features = [
+gpui-kit = { version = "1.0", features = [
   "tree-sitter-astro",
   "tree-sitter-bash",
   "tree-sitter-c",
