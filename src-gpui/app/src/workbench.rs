@@ -5729,6 +5729,7 @@ impl Workbench {
                             let ws = delete_ws.clone();
                             menu.item(
                                 PopupMenuItem::new(t!("historyDialog.deleteProject").into_owned())
+                                    .danger()
                                     .on_click(move |_, _, cx| {
                                         wb.update(cx, |wb, cx| {
                                             wb.open_confirm(
@@ -5915,12 +5916,16 @@ impl Workbench {
                         menu_instance.clone(),
                         menu_session.clone(),
                     );
-                    m = m.item(PopupMenuItem::new(t!("chat.endSession").into_owned()).on_click(move |_, _, _| {
-                        runtime.send(UiCommand::CloseSession {
-                            instance_id: inst.clone(),
-                            session_id: sid.clone(),
-                        });
-                    }));
+                    m = m.item(
+                        PopupMenuItem::new(t!("chat.endSession").into_owned())
+                            .danger()
+                            .on_click(move |_, _, _| {
+                                runtime.send(UiCommand::CloseSession {
+                                    instance_id: inst.clone(),
+                                    session_id: sid.clone(),
+                                });
+                            }),
+                    );
                     m
                 }),
             );
@@ -6255,6 +6260,7 @@ impl Workbench {
                                         PopupMenuItem::new(
                                             t!("historyDialog.deleteProject").into_owned(),
                                         )
+                                        .danger()
                                         .on_click(
                                             move |_, _, cx| {
                                                 wb.update(cx, |wb, cx| {
@@ -6572,7 +6578,9 @@ impl Workbench {
                             menu_title.clone(),
                         );
                         m = m.item(
-                            PopupMenuItem::new(t!("chat.deleteSession").into_owned()).on_click(
+                            PopupMenuItem::new(t!("chat.deleteSession").into_owned())
+                                .danger()
+                                .on_click(
                                 move |_, _, cx| {
                                     wb_del.update(cx, |wb, cx| {
                                         wb.open_confirm(
