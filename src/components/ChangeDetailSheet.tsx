@@ -9,37 +9,15 @@ import { useTranslation } from "react-i18next";
 import { useAppStore, type ChangeFile } from "../store/appStore";
 import { Sheet } from "../ui";
 import { haptic } from "../lib/haptic";
+import { DiffBlock } from "../chat/DiffBlock";
+import { hunksToDiffs } from "../chat/diffView";
 import { CollapseFooter } from "./CollapseFooter";
 import { Spinner } from "./Spinner";
-
-// One file's recorded hunks: lines colored by their diff prefix.
-function PatchLines({ file }: { file: ChangeFile }) {
-  const { t } = useTranslation();
-  const lines = file.patches.flatMap((h) => h.lines);
-  if (lines.length === 0) return <p className="text-faint">{t("changes.noPatches")}</p>;
-  return (
-    <pre className="mt-1 max-h-64 overflow-auto rounded-lg bg-black/30 px-2.5 py-1.5 font-mono text-xs leading-5">
-      {lines.map((line, i) => (
-        <div
-          key={i}
-          className={
-            line.startsWith("+")
-              ? "text-success"
-              : line.startsWith("-")
-                ? "text-danger"
-                : "text-dim"
-          }
-        >
-          {line}
-        </div>
-      ))}
-    </pre>
-  );
-}
 
 function FileRow({ file }: { file: ChangeFile }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
+  const diffs = open ? hunksToDiffs(file.path, file.patches) : [];
   return (
     <div className="overflow-hidden rounded-xl bg-raised ring-1 ring-inset ring-hairline">
       <button
@@ -67,7 +45,22 @@ function FileRow({ file }: { file: ChangeFile }) {
               {t("changes.writes", { n: file.writeCount })}
               {file.toolNames.length > 0 ? ` · ${file.toolNames.join(", ")}` : ""}
             </p>
-            <PatchLines file={file} />
+            {/* The recorded hunks as the same diff blocks the tool cards show,
+                without the file header this row already carries. The
+                full-file entry is dropped: the file browser opens underneath
+                the sheet. */}
+            {diffs.length === 0 ? (
+              <p className="mt-1 text-faint">{t("changes.noPatches")}</p>
+            ) : (
+              diffs.map((diff, i) => (
+                <DiffBlock
+                  key={i}
+                  diff={diff}
+                  showHeader={false}
+                  fullFileEntry={false}
+                />
+              ))
+            )}
           </div>
           <CollapseFooter onCollapse={() => setOpen(false)} />
         </>

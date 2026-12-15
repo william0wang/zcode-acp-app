@@ -6,6 +6,7 @@ import type {
   ReactDiffViewerStylesOverride,
   ReactDiffViewerStylesVariables,
 } from "react-diff-viewer-continued";
+import type { AcpDiffContent } from "../lib/types";
 
 // Per-side character cap (desktop `diff_view.rs` keeps the same number):
 // jsdiff on unbounded text can freeze the WebView for seconds.
@@ -47,6 +48,41 @@ export function capDiffText(
     lines += 1;
   }
   return { text, truncated: false };
+}
+
+/**
+ * Recorded hunks (their `lines` keep the " " / "-" / "+" prefix) as the
+ * blocks the tool cards render. This is the split the bridge makes for them
+ * (`buildDiffContent`): one block per hunk, context on both sides, and no old
+ * side for a plain addition.
+ */
+export function hunksToDiffs(
+  path: string,
+  hunks: { lines: string[] }[],
+): AcpDiffContent[] {
+  return hunks.flatMap((hunk) => {
+    const oldLines: string[] = [];
+    const newLines: string[] = [];
+    for (const line of hunk.lines) {
+      if (line.startsWith("-")) oldLines.push(line.slice(1));
+      else if (line.startsWith("+")) newLines.push(line.slice(1));
+      else {
+        // A context line starts with a space, or with nothing at all.
+        const context = line.startsWith(" ") ? line.slice(1) : line;
+        oldLines.push(context);
+        newLines.push(context);
+      }
+    }
+    if (oldLines.length === 0 && newLines.length === 0) return [];
+    return [
+      {
+        type: "diff",
+        path,
+        oldText: oldLines.length > 0 ? oldLines.join("\n") : null,
+        newText: newLines.join("\n"),
+      },
+    ];
+  });
 }
 
 // The viewer ships a blue-grey palette of its own (#2e303c, pure white text);

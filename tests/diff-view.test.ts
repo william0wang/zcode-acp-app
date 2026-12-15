@@ -9,6 +9,7 @@ import {
   capDiffText,
   countDiffLines,
   diffLanguageOf,
+  hunksToDiffs,
 } from "../src/chat/diffView";
 
 test("a side under both caps passes through untouched", () => {
@@ -104,4 +105,40 @@ test("a diff side's row count ignores a trailing newline", () => {
   expect(countDiffLines("a\nb\n")).toBe(2);
   // Blank lines between code are rows of their own.
   expect(countDiffLines("a\n\nb\n")).toBe(3);
+});
+
+test("recorded hunks become one diff block each", () => {
+  expect(
+    hunksToDiffs("src/app.ts", [
+      {
+        lines: [" import a", "-const old = 1;", "+const fresh = 2;", " export a"],
+      },
+      { lines: ["+export const added = 1;"] },
+    ]),
+  ).toEqual([
+    {
+      type: "diff",
+      path: "src/app.ts",
+      oldText: "import a\nconst old = 1;\nexport a",
+      newText: "import a\nconst fresh = 2;\nexport a",
+    },
+    // A hunk of pure additions has no old side at all.
+    {
+      type: "diff",
+      path: "src/app.ts",
+      oldText: null,
+      newText: "export const added = 1;",
+    },
+  ]);
+});
+
+test("hunks without lines are dropped and an unprefixed line is context", () => {
+  expect(hunksToDiffs("a.txt", [{ lines: ["bare context"] }, { lines: [] }])).toEqual([
+    {
+      type: "diff",
+      path: "a.txt",
+      oldText: "bare context",
+      newText: "bare context",
+    },
+  ]);
 });
