@@ -58,13 +58,15 @@ use protocol::hub::{EngineProbe, EngineProbeStatus};
 use protocol::image::{
     decode_attachment_bytes, prepare_image, sniff_mime, PrepareError, MAX_IMAGES,
 };
+use protocol::rewind::ChangeFile;
 use protocol::session::RewindKind;
 use rust_i18n::t;
 
 use crate::approval_card::{
     render_approval_card, render_notice_banner, render_toast_strip, ApprovalCard,
 };
-use crate::diff_view::{blocks_of, parse_block, split_row_count, DiffBlock};
+use crate::change_detail_dialog::HunkDiffs;
+use crate::diff_view::{blocks_of, hunk_blocks_of, parse_block, split_row_count, DiffBlock};
 use crate::file_browser::{
     absolute_dir, is_loopback_hub, render_file_viewer, render_files_header, render_files_panel,
     FilesPanelCtx, SessionFileDrag,
@@ -465,6 +467,13 @@ pub struct Workbench {
     change_detail_turn: Option<protocol::chat::TurnRef>,
     change_detail_auto_expanded: bool,
     expanded_change_files: std::collections::HashSet<String>,
+    /// The open change-detail dialog's recorded hunks, per file: one rendered
+    /// block per hunk with its retained diff component state (mode, folds and
+    /// selection live in the component). Built at the snapshot sync point,
+    /// never per frame; `change_diff_src` is what they were built from, so
+    /// an unchanged dialog keeps its states.
+    change_diffs: Vec<HunkDiffs>,
+    change_diff_src: Vec<ChangeFile>,
     /// The composer's "/" completion menu (batch K, ChatView.tsx `Composer`):
     /// view-local highlight + Escape memory. The token and matches derive
     /// from the LIVE composer text at paint time; these fields only carry
@@ -765,6 +774,33 @@ fn new_diff_state(block: &DiffBlock, cx: &mut Context<Workbench>) -> Entity<Diff
     state
 }
 
+/// Brings the change-detail dialog's hunk diffs in line with its files: one
+/// block and one retained component state per recorded hunk, rebuilt only
+/// when the files differ from what the states were built from.
+fn sync_change_diffs(
+    diffs: &mut Vec<HunkDiffs>,
+    src: &mut Vec<ChangeFile>,
+    files: &[ChangeFile],
+    cx: &mut Context<Workbench>,
+) {
+    if src.as_slice() == files {
+        return;
+    }
+    *diffs = files
+        .iter()
+        .map(|file| {
+            hunk_blocks_of(file)
+                .into_iter()
+                .map(|block| {
+                    let state = new_diff_state(&block, cx);
+                    (block, state)
+                })
+                .collect()
+        })
+        .collect();
+    *src = files.to_vec();
+}
+
 fn new_part_view(part: &ChatPart, role: ChatRole, cx: &mut Context<Workbench>) -> PartView {
     match part {
         ChatPart::Text { text } => match role {
@@ -944,32 +980,42 @@ fn render_diff_block(
     // `Diff` is a virtualized list: give it the height of the rows it shows
     // (unified rows = supplied lines; split rows pair each changed run), capped
     // so the list keeps virtualizing inside the card's own scroll window.
-    // Row metrics mirror the component's `render_diff`: row height =
-    // mono size × 1.6, hunk separator = 0.25rem, both off the theme rem.
-    let row_height = f32::from(theme.mono_font_size) * 1.6;
-    let hunk_sep = f32::from(theme.font_size) * 0.25;
     let rows = if split {
         split_row_count(&block.lines)
     } else {
         block.lines.len()
     };
+    card = card.child(sized_diff(state, rows, TOOL_DIFF_MAX_HEIGHT, theme));
+    card
+}
+
+/// The kit `Diff` for one retained state, sized to the rows it shows: the
+/// component is a virtualized list and needs a bounded height, so past
+/// `max_height` it scrolls itself instead of painting every row. Row metrics
+/// mirror the component's `render_diff`: row height = mono size × 1.6, hunk
+/// separator = 0.25rem, both off the theme rem.
+pub(crate) fn sized_diff(
+    state: &Entity<DiffState>,
+    rows: usize,
+    max_height: f32,
+    theme: &component::Theme,
+) -> Diff {
+    let row_height = f32::from(theme.mono_font_size) * 1.6;
+    let hunk_sep = f32::from(theme.font_size) * 0.25;
     let height = if rows == 0 {
         // Notice row for a block with no textual rows (empty/metadata-only).
         48.0
     } else {
-        (row_height * rows as f32 + hunk_sep).min(TOOL_DIFF_MAX_HEIGHT)
+        (row_height * rows as f32 + hunk_sep).min(max_height)
     };
-    card = card.child(
-        Diff::new(state)
-            .w_full()
-            .h(px(height))
-            .header_visible(false)
-            .line_number(true)
-            .syntax_highlight(true)
-            .hunk_separator(DiffHunkSeparator::Simple)
-            .border_0(),
-    );
-    card
+    Diff::new(state)
+        .w_full()
+        .h(px(height))
+        .header_visible(false)
+        .line_number(true)
+        .syntax_highlight(true)
+        .hunk_separator(DiffHunkSeparator::Simple)
+        .border_0()
 }
 
 /// TUI parity (martty stats dock, ChatScreen.tsx `fmtTokens`): `128000` ->
@@ -1948,6 +1994,8 @@ impl Workbench {
             change_detail_turn: None,
             change_detail_auto_expanded: false,
             expanded_change_files: std::collections::HashSet::new(),
+            change_diffs: Vec::new(),
+            change_diff_src: Vec::new(),
             slash_highlight: 0,
             slash_token: None,
             slash_dismissed: None,
@@ -3209,6 +3257,21 @@ impl Workbench {
                 }
             }
         }
+        // The dialog's hunks become diff component states once per content
+        // change (the fields are passed separately: `files` borrows the tab).
+        let change_files: &[ChangeFile] =
+            match self.tab.as_ref().and_then(|t| t.change_detail.as_ref()) {
+                Some(detail) if detail.status == crate::runtime::ChangeDetailStatus::Ready => {
+                    &detail.files
+                }
+                _ => &[],
+            };
+        sync_change_diffs(
+            &mut self.change_diffs,
+            &mut self.change_diff_src,
+            change_files,
+            cx,
+        );
         let session_id = self.tab.as_ref().and_then(|t| t.session_id.clone());
         let session_changed = self.rows_session != session_id;
         if session_changed {
@@ -10284,6 +10347,7 @@ impl Render for Workbench {
                     this.child(crate::change_detail_dialog::render_change_detail_dialog(
                         &detail,
                         &self.expanded_change_files,
+                        &self.change_diffs,
                         &runtime,
                         &cx.entity().downgrade(),
                         cx.theme(),
@@ -14614,6 +14678,7 @@ mod ui_tests {
     #[gpui_kit::test]
     fn turn_changes_chip_opens_and_renders_change_detail_dialog(cx: &mut TestAppContext) {
         use crate::runtime::{ChangeDetailStatus, ChangeDetailView, RewindPreviewState};
+        use gpui_kit::component::ActiveTheme as _;
         use protocol::chat::{ChatMessage, ChatPart, TurnFileChanges, TurnRef};
         use protocol::rewind::{
             ChangeFile, ChangePatchHunk, ChangeSummary, RewindPreview, RewindSafeAction,
@@ -14686,6 +14751,8 @@ mod ui_tests {
                     tool_names: vec!["Edit".to_string()],
                     patches: vec![ChangePatchHunk {
                         lines: vec!["-old".to_string(), "+new".to_string()],
+                        old_start: 0,
+                        new_start: 0,
                     }],
                 }],
                 preview: RewindPreviewState::Ready(RewindPreview {
@@ -14715,12 +14782,124 @@ mod ui_tests {
             assert!(window.find("change-detail-dialog").visible());
             assert!(window.find("change-file-toggle-0").visible());
             assert!(window.find("change-detail-preview").visible());
+            // The single file auto-expanded: its recorded hunk renders as a
+            // diff block (line numbers, syntax highlight, selection).
+            assert!(
+                window.find("change-hunk-0-0").visible(),
+                "the recorded hunk renders as a diff block"
+            );
+            // The block is sized to its two rows (-old / +new) plus the
+            // card's own 1px borders: the virtualized list gets a real height.
+            let theme = cx.theme();
+            let row_height = f32::from(theme.mono_font_size) * 1.6;
+            let hunk_sep = f32::from(theme.font_size) * 0.25;
+            let expected = row_height * 2. + hunk_sep + 2.;
+            let card = window.find("change-hunk-0-0").bounds();
+            assert!(
+                (f32::from(card.size.height) - expected).abs() < 1.,
+                "hunk card height {:?}, expected {expected}",
+                card.size.height
+            );
+            assert!(
+                card.size.width > px(300.),
+                "hunk card width {:?}",
+                card.size.width
+            );
             window.click("change-detail-apply-btn", cx);
             window.draw(cx).clear(cx);
             assert!(rt
                 .recorded_commands()
                 .iter()
                 .any(|cmd| matches!(cmd, UiCommand::ApplyFileRewind)));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn change_detail_hunk_states_last_until_the_dialogs_files_change(cx: &mut TestAppContext) {
+        use crate::runtime::{ChangeDetailStatus, ChangeDetailView, RewindPreviewState};
+        use protocol::chat::TurnRef;
+        use protocol::rewind::{ChangeFile, ChangePatchHunk, ChangeSummary};
+
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let hunk = |lines: &[&str]| ChangePatchHunk {
+            lines: lines.iter().map(|l| l.to_string()).collect(),
+            old_start: 0,
+            new_start: 0,
+        };
+        let mut snap = connected_snapshot();
+        let mut view = active_view(TabPhase::Connected);
+        view.change_detail = Some(ChangeDetailView {
+            session_id: "sess_1".to_string(),
+            turn_ref: TurnRef {
+                row_id: 5,
+                entity_id: "m_user".to_string(),
+            },
+            status: ChangeDetailStatus::Ready,
+            summary: Some(ChangeSummary {
+                files: 1,
+                additions: 2,
+                deletions: 2,
+                state: None,
+            }),
+            files: vec![ChangeFile {
+                path: "src/lib.rs".to_string(),
+                additions: 2,
+                deletions: 2,
+                write_count: 2,
+                tool_names: vec!["Edit".to_string()],
+                patches: vec![hunk(&["-old", "+new"]), hunk(&["-a", "+b"])],
+            }],
+            preview: RewindPreviewState::Idle,
+            applying: false,
+        });
+        snap.active = Some(view);
+        let (handle, wb, _rt) = open(cx, snap.clone(), 960.);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            let ids = |wb: &Entity<Workbench>, cx: &App| {
+                wb.read(cx).change_diffs[0]
+                    .iter()
+                    .map(|(_, state)| state.entity_id())
+                    .collect::<Vec<_>>()
+            };
+            // One retained diff component state per recorded hunk.
+            assert_eq!(ids(&wb, cx).len(), 2);
+
+            // A sync over unchanged files keeps them: mode, folds and
+            // selection survive repaints and unrelated snapshot updates.
+            let before = ids(&wb, cx);
+            wb.update(cx, |wb, cx| wb.apply_snapshot_inner(cx));
+            assert_eq!(ids(&wb, cx), before);
+
+            // A changed hunk list rebuilds the file's states.
+            wb.update(cx, |wb, cx| {
+                wb.tab
+                    .as_mut()
+                    .unwrap()
+                    .change_detail
+                    .as_mut()
+                    .unwrap()
+                    .files[0]
+                    .patches
+                    .push(hunk(&["-c", "+d"]));
+                wb.apply_snapshot_inner(cx);
+            });
+            let after = ids(&wb, cx);
+            assert_eq!(after.len(), 3);
+            assert_ne!(after[0], before[0]);
+
+            // Closing the dialog releases them.
+            wb.update(cx, |wb, cx| {
+                wb.tab.as_mut().unwrap().change_detail = None;
+                wb.apply_snapshot_inner(cx);
+            });
+            assert!(wb.read(cx).change_diffs.is_empty());
         })
         .unwrap();
     }

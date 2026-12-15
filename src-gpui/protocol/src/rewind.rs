@@ -8,10 +8,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// One recorded patch hunk inside a changed file (`items[].patches[]`).
+/// `lines` are the `+` / `-` / space-prefixed hunk body. The start lines are
+/// the `structuredPatch` ones: where the hunk sits in the old / new file
+/// (1-based; 0 for a side it does not touch, or when the wire omits them).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangePatchHunk {
     pub lines: Vec<String>,
+    pub old_start: u32,
+    pub new_start: u32,
 }
 
 /// One changed file in a `_zcode/rewind/file_changes` answer.
@@ -139,6 +144,8 @@ pub fn parse_change_detail(raw: &Value) -> ParsedChangeDetail {
             let patches = wire_rows(item.get("patches"))
                 .map(|hunk| ChangePatchHunk {
                     lines: wire_strings(hunk.get("lines")),
+                    old_start: wire_u64(hunk.get("oldStart")).min(u32::MAX as u64) as u32,
+                    new_start: wire_u64(hunk.get("newStart")).min(u32::MAX as u64) as u32,
                 })
                 .collect();
             Some(ChangeFile {
@@ -237,7 +244,10 @@ mod tests {
                     "deletions": 2,
                     "writeCount": 2,
                     "toolNames": ["Edit", "Write"],
-                    "patches": [{ "lines": ["@@ -1,2 +1,3 @@", "-old", "+new"] }]
+                    "patches": [
+                        { "lines": ["@@ -1,2 +1,3 @@", "-old", "+new"], "oldStart": 1, "newStart": 1 },
+                        { "lines": [" ctx", "+added"] }
+                    ]
                 },
                 {
                     "path": "",
@@ -267,6 +277,12 @@ mod tests {
             parsed.files[0].patches[0].lines,
             vec!["@@ -1,2 +1,3 @@", "-old", "+new"]
         );
+        // The hunk's place in the file rides along; a wire value that is
+        // missing (or not a number) reads as 0.
+        assert_eq!(parsed.files[0].patches[0].old_start, 1);
+        assert_eq!(parsed.files[0].patches[0].new_start, 1);
+        assert_eq!(parsed.files[0].patches[1].old_start, 0);
+        assert_eq!(parsed.files[0].patches[1].new_start, 0);
         assert_eq!(parsed.files[1].path, "README.md");
         assert_eq!(parsed.files[1].write_count, 0);
         assert!(parsed.files[1].patches.is_empty());

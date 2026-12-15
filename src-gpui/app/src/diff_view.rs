@@ -9,6 +9,7 @@
 
 use gpui_kit::component::diff::{DiffFile, DiffParseOptions};
 use protocol::acp::AcpDiffContent;
+use protocol::rewind::ChangeFile;
 
 /// Per-side character cap (TS ChatView's `MAX_DIFF_CHARS`): jsdiff on
 /// whole-file texts can wedge a WebView for seconds — the same bound keeps
@@ -191,6 +192,48 @@ pub fn blocks_of(diffs: &[AcpDiffContent]) -> Vec<DiffBlock> {
         .collect()
 }
 
+/// Recorded patch hunks of one changed file (rewind `patches[]`) → one block
+/// per hunk, rows numbered as in the file (TS ChangeDetailSheet's
+/// `hunksToDiffs`). Hunks from separate writes of a file may overlap, so they
+/// stay separate blocks: one multi-hunk patch would trip the diff
+/// component's unordered-hunks check.
+pub fn hunk_blocks_of(file: &ChangeFile) -> Vec<DiffBlock> {
+    file.patches
+        .iter()
+        .filter_map(|hunk| {
+            // The accumulator holds the last number handed out.
+            let mut num = Numbering {
+                old_no: hunk.old_start.saturating_sub(1),
+                new_no: hunk.new_start.saturating_sub(1),
+            };
+            let mut lines = Vec::new();
+            for line in &hunk.lines {
+                // A `@@` header or `\ No newline` marker carries no row.
+                if line.starts_with("@@") || line.starts_with('\\') {
+                    continue;
+                }
+                let (kind, text) = match line.as_bytes().first() {
+                    Some(b'+') => (DiffLineKind::Add, &line[1..]),
+                    Some(b'-') => (DiffLineKind::Del, &line[1..]),
+                    // Context loses its leading space when it has one: a
+                    // stripped empty context line is still a row.
+                    _ => (
+                        DiffLineKind::Context,
+                        line.strip_prefix(' ').unwrap_or(line),
+                    ),
+                };
+                lines.push(num.stamp(kind, text));
+            }
+            (!lines.is_empty()).then(|| DiffBlock {
+                path: file.path.clone(),
+                lines,
+                truncated: false,
+                created: false,
+            })
+        })
+        .collect()
+}
+
 /// Number of display rows a block occupies in split mode: one per context
 /// line, and one per paired del/add row inside a changed run.
 pub fn split_row_count(lines: &[DiffLine]) -> usize {
@@ -256,8 +299,10 @@ pub fn patch_of(block: &DiffBlock) -> String {
     }
     let old_count = block.lines.iter().filter(|l| l.old_no.is_some()).count();
     let new_count = block.lines.iter().filter(|l| l.new_no.is_some()).count();
-    let old_start = if old_count == 0 { 0 } else { 1 };
-    let new_start = if new_count == 0 { 0 } else { 1 };
+    // A zero-count side starts at 0; otherwise the hunk starts where its
+    // first row sits in that file.
+    let old_start = block.lines.iter().find_map(|l| l.old_no).unwrap_or(0);
+    let new_start = block.lines.iter().find_map(|l| l.new_no).unwrap_or(0);
     out.push_str(&format!(
         "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
     ));
@@ -290,6 +335,7 @@ pub fn parse_block(block: &DiffBlock) -> Vec<DiffFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use protocol::rewind::ChangePatchHunk;
 
     fn kinds(rows: &[DiffLine]) -> Vec<DiffLineKind> {
         rows.iter().map(|l| l.kind).collect()
@@ -472,5 +518,98 @@ mod tests {
         let files = parse_block(&block);
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path().as_ref(), "odd \"name\"\tfile.txt");
+    }
+
+    fn hunk(lines: &[&str], old_start: u32, new_start: u32) -> ChangePatchHunk {
+        ChangePatchHunk {
+            lines: lines.iter().map(|l| l.to_string()).collect(),
+            old_start,
+            new_start,
+        }
+    }
+
+    // Recorded hunks keep their place in the file: the rows carry the wire's
+    // line numbers, so the gutter shows where the change sits.
+    #[test]
+    fn hunk_blocks_of_numbers_rows_from_the_wire() {
+        let file = ChangeFile {
+            path: "src/lib.rs".to_string(),
+            additions: 1,
+            deletions: 1,
+            write_count: 1,
+            tool_names: Vec::new(),
+            patches: vec![hunk(
+                &[
+                    "@@ -9,2 +9,3 @@",
+                    " let a = 1;",
+                    "-old",
+                    "+new",
+                    "\\ No newline at end of file",
+                    "",
+                ],
+                9,
+                9,
+            )],
+        };
+        let blocks = hunk_blocks_of(&file);
+        assert_eq!(blocks.len(), 1);
+        let rows = &blocks[0].lines;
+        // The `@@` header and the newline marker are not rows; a stripped
+        // empty context line is.
+        assert_eq!(
+            kinds(rows),
+            vec![
+                DiffLineKind::Context,
+                DiffLineKind::Del,
+                DiffLineKind::Add,
+                DiffLineKind::Context
+            ]
+        );
+        // Context(9/9), Del(10/-), Add(-/10), Context(11/11).
+        assert_eq!(rows[0].old_no, Some(9));
+        assert_eq!(rows[0].new_no, Some(9));
+        assert_eq!(rows[1].old_no, Some(10));
+        assert_eq!(rows[1].new_no, None);
+        assert_eq!(rows[2].old_no, None);
+        assert_eq!(rows[2].new_no, Some(10));
+        assert_eq!(rows[3].old_no, Some(11));
+        assert_eq!(rows[3].new_no, Some(11));
+        assert_eq!(
+            patch_of(&blocks[0]),
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -9,3 +9,3 @@\n let a = 1;\n-old\n+new\n \n"
+        );
+        let files = parse_block(&blocks[0]);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].additions(), 1);
+        assert_eq!(files[0].deletions(), 1);
+    }
+
+    #[test]
+    fn hunk_blocks_of_falls_back_to_one_and_drops_empty_hunks() {
+        let file = ChangeFile {
+            path: "src/lib.rs".to_string(),
+            additions: 2,
+            deletions: 1,
+            write_count: 1,
+            tool_names: Vec::new(),
+            patches: vec![
+                hunk(&[], 3, 3),
+                hunk(&["@@ -1,1 +1,1 @@"], 1, 1),
+                hunk(&["-old", "+new"], 0, 0),
+                // A pure insertion: its old side has no rows, so it starts at 0.
+                hunk(&["+a", "+b"], 4, 5),
+            ],
+        };
+        let blocks = hunk_blocks_of(&file);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(
+            patch_of(&blocks[0]),
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n"
+        );
+        assert_eq!(
+            patch_of(&blocks[1]),
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -0,0 +5,2 @@\n+a\n+b\n"
+        );
+        assert_eq!(parse_block(&blocks[1])[0].additions(), 2);
     }
 }

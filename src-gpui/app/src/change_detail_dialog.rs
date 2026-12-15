@@ -7,21 +7,32 @@ use gpui::prelude::FluentBuilder as _;
 use gpui_kit::assets::IconName as KitIconName;
 use gpui_kit::component;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::diff::DiffState;
 use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _};
 use gpui_kit::*;
 use protocol::chat::{TurnFileChanges, TurnRef};
 use protocol::rewind::{ChangeFile, RewindPreview, RewindSafeAction};
 use rust_i18n::t;
 
+use crate::diff_view::DiffBlock;
 use crate::i18n::{fill, t_count};
 use crate::runtime::{
     ChangeDetailStatus, ChangeDetailView, ProtocolRuntime, RewindPreviewState, UiCommand,
 };
 use crate::ui_prefs::ui_text;
 use crate::ui_tokens::{
-    danger_text, diff_colors, faint, hover_bg, info_text, success_text, warning_text, wash,
+    danger_text, faint, hover_bg, info_text, success_text, warning_text, wash,
 };
-use crate::workbench::{render_collapse_footer, Workbench};
+use crate::workbench::{render_collapse_footer, sized_diff, Workbench};
+
+/// One recorded hunk ready to render: its rows and the retained diff
+/// component state (the Workbench builds and keeps these, see its
+/// `change_diffs`).
+pub(crate) type HunkDiffs = Vec<(DiffBlock, Entity<DiffState>)>;
+
+/// Cap on one recorded hunk's height: past this the `Diff` list scrolls
+/// itself (the bound the plain patch block it replaces had).
+const HUNK_MAX_HEIGHT: f32 = 260.;
 
 /// Returns true when a turn's file-change summary represents non-empty changes
 /// worth showing a clickable chip for.
@@ -117,13 +128,16 @@ fn reason_label(code: &str) -> String {
     }
 }
 
-fn render_patch_lines(index: usize, file: &ChangeFile, theme: &component::Theme) -> AnyElement {
-    let lines: Vec<&str> = file
-        .patches
-        .iter()
-        .flat_map(|h| h.lines.iter().map(String::as_str))
-        .collect();
-    if lines.is_empty() {
+/// The recorded hunks of one changed file, one gpui-component `Diff` each
+/// (line numbers as in the file, syntax highlight, selection and copy come
+/// from the component; TS ChangeDetailSheet's `DiffBlock` per hunk,
+/// header-less). No recorded lines reads as the empty notice.
+fn render_hunk_diffs(
+    index: usize,
+    hunks: &[(DiffBlock, Entity<DiffState>)],
+    theme: &component::Theme,
+) -> AnyElement {
+    if hunks.is_empty() {
         return div()
             .pt_1()
             .text_size(ui_text(12.))
@@ -131,47 +145,28 @@ fn render_patch_lines(index: usize, file: &ChangeFile, theme: &component::Theme)
             .child(t!("changes.noPatches").into_owned())
             .into_any_element();
     }
-    let palette = diff_colors();
-    let mut block = div()
-        .id(SharedString::from(format!("change-patch-{index}")))
-        .mt_1p5()
-        .max_h(px(260.))
-        .overflow_y_scroll()
-        .rounded_md()
-        .border_1()
-        .border_color(theme.border.opacity(0.6))
-        .bg(theme.background.opacity(0.7))
-        .py_1()
-        .font_family(theme.mono_font_family.clone())
-        .text_size(ui_text(12.));
-    for line in lines {
-        let (fg, bg) = if line.starts_with('+') && !line.starts_with("+++") {
-            (palette.add_text, Some(palette.add_bg))
-        } else if line.starts_with('-') && !line.starts_with("---") {
-            (palette.del_text, Some(palette.del_bg))
-        } else if line.starts_with("@@") {
-            (info_text(), None)
-        } else {
-            (theme.muted_foreground, None)
-        };
-        let row = div()
-            .px_2p5()
-            .text_color(fg)
-            .when_some(bg, |this, fill_color| this.bg(fill_color))
-            .child(if line.is_empty() {
-                " ".to_owned()
-            } else {
-                line.to_owned()
-            });
-        block = block.child(row);
+    let mut body = div().pt_1().flex().flex_col().gap_1p5();
+    for (hunk, (block, state)) in hunks.iter().enumerate() {
+        body = body.child(
+            div()
+                .id(SharedString::from(format!("change-hunk-{index}-{hunk}")))
+                .test_support()
+                .min_w_0()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border.opacity(0.6))
+                .overflow_hidden()
+                .child(sized_diff(state, block.lines.len(), HUNK_MAX_HEIGHT, theme)),
+        );
     }
-    block.into_any_element()
+    body.into_any_element()
 }
 
 fn render_file_row(
     index: usize,
     file: &ChangeFile,
     expanded: bool,
+    hunks: &[(DiffBlock, Entity<DiffState>)],
     wb: &WeakEntity<Workbench>,
     theme: &component::Theme,
 ) -> AnyElement {
@@ -267,7 +262,7 @@ fn render_file_row(
                             .text_color(faint(theme))
                             .child(meta),
                     )
-                    .child(render_patch_lines(index, file, theme)),
+                    .child(render_hunk_diffs(index, hunks, theme)),
             )
             .child(render_collapse_footer(
                 SharedString::from(format!("change-file-collapse-{index}")),
@@ -414,10 +409,12 @@ fn render_preview_section(preview: &RewindPreview, theme: &component::Theme) -> 
 }
 
 /// Desktop modal dialog for per-turn file-change details and safe file restore
-/// (`_zcode/rewind/file_changes|preview|apply`).
+/// (`_zcode/rewind/file_changes|preview|apply`). `diffs` holds, per file of
+/// `detail.files`, the recorded hunks with their retained component states.
 pub(crate) fn render_change_detail_dialog(
     detail: &ChangeDetailView,
     expanded_files: &HashSet<String>,
+    diffs: &[HunkDiffs],
     runtime: &ProtocolRuntime,
     wb: &WeakEntity<Workbench>,
     theme: &component::Theme,
@@ -535,7 +532,8 @@ pub(crate) fn render_change_detail_dialog(
         ChangeDetailStatus::Ready => {
             for (index, file) in detail.files.iter().enumerate() {
                 let expanded = expanded_files.contains(&file.path);
-                body = body.child(render_file_row(index, file, expanded, wb, theme));
+                let hunks = diffs.get(index).map(Vec::as_slice).unwrap_or(&[]);
+                body = body.child(render_file_row(index, file, expanded, hunks, wb, theme));
             }
             match &detail.preview {
                 RewindPreviewState::Idle => {}
