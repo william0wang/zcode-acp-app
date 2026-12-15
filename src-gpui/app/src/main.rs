@@ -148,6 +148,7 @@ fn chat_text_view_style(theme: &Theme) -> TextViewStyle {
         .with_foreground(theme.foreground)
         .with_muted_foreground(theme.muted_foreground)
         .with_link(theme.link)
+        .with_link_hover(theme.link_hover)
         .with_selection(theme.selection)
         .with_code_background(theme.muted)
         .with_border(theme.border)
@@ -158,6 +159,7 @@ fn chat_text_view_style(theme: &Theme) -> TextViewStyle {
                 .bg(theme.table_head)
                 .text_color(theme.table_head_foreground),
         )
+        .with_table_row_hover(theme.table_hover)
         .with_inline_code(HighlightStyle {
             background_color: Some(theme.border),
             ..Default::default()
