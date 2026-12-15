@@ -8,7 +8,8 @@ import { useAppStore } from "../store/appStore";
 import type { AcpDiffContent } from "../lib/types";
 import {
   DIFF_HIGHLIGHT_THEME,
-  DIFF_STYLES,
+  DIFF_STYLES_SPLIT,
+  DIFF_STYLES_UNIFIED,
   MAX_HIGHLIGHT_LINES,
   capDiffText,
   countDiffLines,
@@ -70,7 +71,7 @@ export function DiffBlock({ diff }: { diff: AcpDiffContent }) {
         // The viewer's own summary bar carries a fold button that does
         // nothing while every line is shown, and repeats the path header.
         hideSummary
-        styles={DIFF_STYLES}
+        styles={split ? DIFF_STYLES_SPLIT : DIFF_STYLES_UNIFIED}
         // Grammar chunks load on demand, one per language in view.
         highlightLanguage={highlight ? language : undefined}
         highlightTheme={DIFF_HIGHLIGHT_THEME}

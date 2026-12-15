@@ -72,22 +72,58 @@ const DIFF_DARK_VARIABLES: ReactDiffViewerStylesVariables = {
   removedGutterColor: "var(--color-danger)",
 };
 
-// Module constant: the viewer memoizes its compiled styles on the identity of
-// this object, so an inline literal would rebuild them on every render.
-export const DIFF_STYLES: ReactDiffViewerStylesOverride = {
+// Column widths. The viewer's defaults (50px per line-number column, 28px for
+// the +/- marker) spend 128px of a ~312px phone card on chrome. Hunks are
+// numbered from 1 and capped at MAX_DIFF_LINES rows, so a gutter never shows
+// more than three digits.
+const DIFF_GUTTER_WIDTH = 32;
+const DIFF_MARKER_WIDTH = 22;
+
+// The viewer's fixed table layout takes its column widths from <col>, so they
+// are pinned per mode. Unified columns: numbers, numbers, marker, code. Split:
+// numbers, marker, code, numbers, marker, code.
+const DIFF_COLUMNS_UNIFIED = {
+  "colgroup col:nth-child(-n + 2)": { width: DIFF_GUTTER_WIDTH },
+  "colgroup col:nth-child(3)": { width: DIFF_MARKER_WIDTH },
+};
+const DIFF_COLUMNS_SPLIT = {
+  "colgroup col:nth-child(3n + 1)": { width: DIFF_GUTTER_WIDTH },
+  "colgroup col:nth-child(3n + 2)": { width: DIFF_MARKER_WIDTH },
+};
+
+const DIFF_BASE_STYLES: ReactDiffViewerStylesOverride = {
   variables: { dark: DIFF_DARK_VARIABLES },
-  // The viewer floors the table at 1000px on everything wider than a phone
-  // and expects the page to scroll it sideways. The block clips overflow
-  // instead, so that floor would cut every long line off on tablets.
-  diffContainer: { minWidth: 0 },
   // The viewer halves the line numbers' opacity on top of their colour, which
   // would push the faint/success/danger tokens below legibility.
-  gutter: { pre: { opacity: 1 } },
+  gutter: {
+    width: DIFF_GUTTER_WIDTH,
+    minWidth: DIFF_GUTTER_WIDTH,
+    padding: "0 4px",
+    pre: { opacity: 1 },
+  },
+  marker: { width: DIFF_MARKER_WIDTH, paddingLeft: 6, paddingRight: 6 },
   contentText: {
     fontSize: "11px",
     lineHeight: "1.5",
     fontFamily: "var(--font-mono, ui-monospace, monospace)",
   },
+};
+
+// The viewer floors the table at 1000px on everything wider than a phone and
+// expects the page to scroll it sideways. The block clips overflow instead, so
+// that floor would cut every long line off on tablets.
+const DIFF_TABLE = { minWidth: 0 };
+
+// Module constants: the viewer memoizes its compiled styles on the identity of
+// this object, so an inline literal would rebuild them on every render.
+export const DIFF_STYLES_UNIFIED: ReactDiffViewerStylesOverride = {
+  ...DIFF_BASE_STYLES,
+  diffContainer: { ...DIFF_TABLE, ...DIFF_COLUMNS_UNIFIED },
+};
+
+export const DIFF_STYLES_SPLIT: ReactDiffViewerStylesOverride = {
+  ...DIFF_BASE_STYLES,
+  diffContainer: { ...DIFF_TABLE, ...DIFF_COLUMNS_SPLIT },
 };
 
 // File extension → viewer language. Limited to the grammars the viewer can
