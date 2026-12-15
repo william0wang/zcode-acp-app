@@ -650,7 +650,7 @@ pub(crate) fn render_background_detail_dialog(
                         .secondary()
                         .small()
                         .icon(KitIconName::ExternalLink)
-                        .label(t!("settings.workflowRunDetail").into_owned())
+                        .label(t!("zconfig.workflowRunDetail").into_owned())
                         .on_click(move |_, _, cx| {
                             let _ = wb_open.update(cx, |this, cx| {
                                 this.open_workflow_run_from_background(
