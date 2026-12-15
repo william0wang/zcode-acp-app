@@ -201,7 +201,8 @@
     "statsOutput": "Output",
     "statsThought": "Thought",
     "statsCacheRead": "Cache read",
-    "statsCacheWrite": "Cache write"
+    "statsCacheWrite": "Cache write",
+    "panelGit": "Git"
   },
   "heldQueue": {
     "title": "Queue paused",
@@ -965,5 +966,12 @@
     "label": "Engine",
     "refresh": "Re-check engines",
     "statusWarning": "Needs attention"
+  },
+  "git": {
+    "refresh": "Refresh diff",
+    "loading": "Reading the working tree…",
+    "noChanges": "No uncommitted changes.",
+    "notRepo": "This workspace is not a git repository.",
+    "readFailed": "Could not read the diff"
   }
 }

@@ -40,6 +40,7 @@ use gpui::{
 };
 use gpui_kit::component;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
+use gpui_kit::component::diff::{Diff, DiffMode, DiffState};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
@@ -68,6 +69,7 @@ use crate::file_browser::{
     absolute_dir, is_loopback_hub, render_file_viewer, render_files_header, render_files_panel,
     FilesPanelCtx, SessionFileDrag,
 };
+use crate::git_diff::GitDiffError;
 use crate::i18n::{fill, fmt_relative, now_ms, parse_iso_ms, t_count};
 use crate::models_page::ModelsForm;
 use crate::quota_page::SpendStage;
@@ -302,6 +304,19 @@ pub struct Workbench {
     /// switch under an open panel re-reads the new session's root instead of
     /// leaving the previous session's browse on screen.
     files_panel_session: Option<String>,
+    /// The Git page's retained diff component state. `DiffState` owns fold,
+    /// selection, scroll and mode; the app only installs parsed files.
+    git_diff: Entity<DiffState>,
+    _git_diff_sub: Subscription,
+    /// The workspace path the current git patch was read for (`None` = no
+    /// workspace, or not read yet). A workspace switch under the open page
+    /// triggers a re-read.
+    git_diff_workspace: Option<String>,
+    git_diff_loading: bool,
+    git_diff_error: Option<GitDiffError>,
+    /// Bumped per read so a stale background result cannot overwrite a
+    /// newer workspace's patch.
+    git_diff_seq: u64,
     /// The sessions panel's search field — the ⌘K target (TS SessionList's
     /// "Search sessions": title or workspace base name, substring).
     session_search: Entity<InputState>,
@@ -1511,6 +1526,10 @@ fn render_compaction_row(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionPanelPage {
     Files,
+    /// The active workspace's uncommitted changes, rendered by
+    /// gpui-component's `Diff` (unified / split, syntax highlighting,
+    /// collapse and selection come with that component).
+    Git,
     /// The session's background work (ACP V2): shells, subagents, workflow
     /// runs — the target of the status bar's "in background" count.
     Background,
@@ -1520,6 +1539,7 @@ impl SessionPanelPage {
     fn label(self) -> String {
         match self {
             Self::Files => t!("chat.panelFiles").into_owned(),
+            Self::Git => t!("chat.panelGit").into_owned(),
             Self::Background => t!("chat.panelBackground").into_owned(),
         }
     }
@@ -1835,6 +1855,8 @@ impl Workbench {
         let dock_sizes = cx.new(|_| ResizableState::default());
         let session_dock_sizes = cx.new(|_| ResizableState::default());
         let terminal_sizes = cx.new(|_| ResizableState::default());
+        let git_diff = cx.new(|cx| DiffState::new(std::iter::empty(), cx));
+        let git_diff_sub = cx.observe(&git_diff, |_, _, cx| cx.notify());
         // The composer is the primary surface — start focused.
         let focus = composer.read(cx).focus_handle(cx).clone();
         window.focus(&focus, cx);
@@ -1869,6 +1891,12 @@ impl Workbench {
             background_detail: None,
             background_detail_expanded: std::collections::HashSet::new(),
             files_panel_session: None,
+            git_diff,
+            _git_diff_sub: git_diff_sub,
+            git_diff_workspace: None,
+            git_diff_loading: false,
+            git_diff_error: None,
+            git_diff_seq: 0,
             tab_terminals: std::collections::HashMap::new(),
             remote_panes: std::collections::HashMap::new(),
             tab_terminal_open: std::collections::HashSet::new(),
@@ -2254,8 +2282,74 @@ impl Workbench {
         self.session_panel_open = !self.session_panel_open;
         if self.session_panel_open {
             self.seed_files_panel();
+            if self.session_panel_page == SessionPanelPage::Git {
+                self.refresh_git_diff(cx);
+            }
         }
         cx.notify();
+    }
+
+    /// The workspace the Git page reads: the active tab's workspace, or the
+    /// files listing's root when the tab has none.
+    fn git_workspace(&self) -> Option<String> {
+        self.active_workspace()
+            .or_else(|| self.snap.files.listing.as_ref().map(|l| l.root.clone()))
+    }
+
+    /// Reads the workspace's uncommitted changes off the main thread and
+    /// installs the parsed files into the retained `DiffState` (fold,
+    /// selection, scroll and mode survive the refresh).
+    pub(crate) fn refresh_git_diff(&mut self, cx: &mut Context<Self>) {
+        self.git_diff_seq = self.git_diff_seq.wrapping_add(1);
+        let seq = self.git_diff_seq;
+        let Some(dir) = self.git_workspace() else {
+            self.git_diff_workspace = None;
+            self.git_diff_loading = false;
+            self.git_diff_error = None;
+            self.git_diff
+                .update(cx, |state, cx| state.set_files(Vec::new(), cx));
+            cx.notify();
+            return;
+        };
+        self.git_diff_workspace = Some(dir.clone());
+        self.git_diff_loading = true;
+        self.git_diff_error = None;
+        cx.notify();
+        let load = cx.background_executor().spawn(async move {
+            crate::git_diff::read_worktree_patch(&dir)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = load.await;
+            if let Some(entity) = this.upgrade() {
+                let _ = cx.update_entity(&entity, |this, cx| {
+                    if this.git_diff_seq != seq {
+                        return;
+                    }
+                    this.git_diff_loading = false;
+                    match result {
+                        Ok(patch) => match crate::git_diff::parse_patch(&patch) {
+                            Ok(files) => {
+                                this.git_diff_error = None;
+                                this.git_diff
+                                    .update(cx, |state, cx| state.set_files(files, cx));
+                            }
+                            Err(e) => this.git_diff_error = Some(e),
+                        },
+                        Err(e) => this.git_diff_error = Some(e),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Refreshes the Git page when the workspace it displays is not the one
+    /// last read (a session switch under the open page).
+    fn ensure_git_diff(&mut self, cx: &mut Context<Self>) {
+        if self.git_workspace() != self.git_diff_workspace {
+            self.refresh_git_diff(cx);
+        }
     }
 
     /// Opens the right panel on its background page (the status bar's
@@ -2937,6 +3031,9 @@ impl Workbench {
                     if panel_session != self.files_panel_session {
                         self.session_panel_open = panel_session.is_some();
                         self.seed_files_panel();
+                    }
+                    if self.session_panel_page == SessionPanelPage::Git {
+                        self.ensure_git_diff(cx);
                     }
                 }
                 // Same for the App Update page's install confirm.
@@ -4076,8 +4173,8 @@ impl Workbench {
                     .child(resizable_panel().child(self.render_chat_column(cx)))
                     .child(
                         resizable_panel()
-                            .size(px(280.))
-                            .size_range(px(220.)..px(480.))
+                            .size(px(320.))
+                            .size_range(px(280.)..px(480.))
                             // Same pressure rule as the dock split's panel.
                             .flex_grow_0()
                             .flex_shrink_1()
@@ -5068,6 +5165,7 @@ impl Workbench {
                 "session-panel-page-{}",
                 match page {
                     SessionPanelPage::Files => "files",
+                    SessionPanelPage::Git => "git",
                     SessionPanelPage::Background => "background",
                 }
             )))
@@ -5079,6 +5177,9 @@ impl Workbench {
                 wb.update(cx, |this, cx| {
                     if this.session_panel_page != page {
                         this.session_panel_page = page;
+                        if page == SessionPanelPage::Git {
+                            this.refresh_git_diff(cx);
+                        }
                         cx.notify();
                     }
                 });
@@ -5107,7 +5208,22 @@ impl Workbench {
                     .border_b_1()
                     .border_color(theme.border)
                     .child(page_button(SessionPanelPage::Files))
+                    .child(page_button(SessionPanelPage::Git))
                     .child(page_button(SessionPanelPage::Background))
+                    .when(self.session_panel_page == SessionPanelPage::Git, |this| {
+                        this.child(
+                            div()
+                                .id("session-panel-git-header")
+                                .test_support()
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                .justify_end()
+                                .items_center()
+                                .gap_1()
+                                .child(self.render_git_header_controls(cx)),
+                        )
+                    })
                     .when(self.session_panel_page == SessionPanelPage::Files, |this| {
                         this.child(
                             div()
@@ -5119,9 +5235,11 @@ impl Workbench {
                                 .child(render_files_header(&self.snap.files, &files_ctx)),
                         )
                     })
-                    .when(self.session_panel_page != SessionPanelPage::Files, |this| {
-                        this.child(div().flex_1())
-                    })
+                    .when(
+                        self.session_panel_page != SessionPanelPage::Files
+                            && self.session_panel_page != SessionPanelPage::Git,
+                        |this| this.child(div().flex_1()),
+                    )
                     .child(
                         Button::new("session-panel-close")
                             .ghost()
@@ -5166,8 +5284,119 @@ impl Workbench {
                         |this| this.child(render_files_panel(&self.snap.files, &files_ctx, cx)),
                     )
                     .into_any_element(),
+                SessionPanelPage::Git => self.render_git_page(cx),
                 SessionPanelPage::Background => self.render_background_page(cx),
             })
+            .into_any_element()
+    }
+
+    /// The Git page's strip controls: split/unified mode and refresh.
+    fn render_git_header_controls(&self, cx: &Context<Self>) -> AnyElement {
+        let split = self.git_diff.read(cx).mode() == DiffMode::Split;
+        let wb_refresh = cx.entity();
+        let wb_split = cx.entity();
+        let diff_for_split = self.git_diff.clone();
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .min_w_0()
+            .child(
+                Button::new("git-refresh")
+                    .ghost()
+                    .xsmall()
+                    .icon(KitIconName::RefreshCw)
+                    .tooltip(t!("git.refresh"))
+                    .on_click(move |_, _, cx| {
+                        wb_refresh.update(cx, |this, cx| this.refresh_git_diff(cx));
+                    }),
+            )
+            .child(
+                Button::new("git-split-toggle")
+                    .ghost()
+                    .xsmall()
+                    .icon(KitIconName::Columns2)
+                    .tooltip(t!("chat.splitView"))
+                    .when(split, |b| b.selected(true))
+                    .on_click(move |_, _, cx| {
+                        let next = if split { DiffMode::Unified } else { DiffMode::Split };
+                        diff_for_split.update(cx, |state, cx| state.set_mode(next, cx));
+                        wb_split.update(cx, |_, cx| cx.notify());
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// The Git page: the active workspace's uncommitted diff rendered by
+    /// gpui-component's `Diff` (virtualized list, syntax highlight, folds,
+    /// line selection and copy come from the component).
+    fn render_git_page(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let body = if let Some(err) = &self.git_diff_error {
+            let message = match err {
+                GitDiffError::NotRepo => t!("git.notRepo").into_owned(),
+                GitDiffError::Failed(msg) | GitDiffError::Parse(msg) => {
+                    format!("{}: {msg}", t!("git.readFailed"))
+                }
+            };
+            div()
+                .id("git-error")
+                .test_support()
+                .p_3()
+                .text_size(ui_text(12.))
+                .text_color(theme.danger)
+                .child(message)
+                .into_any_element()
+        } else if self.git_workspace().is_none() {
+            div()
+                .id("git-no-workspace")
+                .test_support()
+                .p_3()
+                .text_size(ui_text(12.))
+                .text_color(theme.muted_foreground)
+                .child(t!("chat.noSession").into_owned())
+                .into_any_element()
+        } else if self.git_diff_loading && self.git_diff.read(cx).files().is_empty() {
+            div()
+                .id("git-loading")
+                .test_support()
+                .p_3()
+                .text_size(ui_text(12.))
+                .text_color(theme.muted_foreground)
+                .child(t!("git.loading").into_owned())
+                .into_any_element()
+        } else if self.git_diff.read(cx).files().is_empty() {
+            div()
+                .id("git-clean")
+                .test_support()
+                .p_3()
+                .text_size(ui_text(12.))
+                .text_color(theme.muted_foreground)
+                .child(t!("git.noChanges").into_owned())
+                .into_any_element()
+        } else {
+            div()
+                .id("git-diff")
+                .test_support()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .child(
+                    Diff::new(&self.git_diff)
+                        .size_full()
+                        .line_number(true)
+                        .syntax_highlight(true),
+                )
+                .into_any_element()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(body)
             .into_any_element()
     }
 
@@ -14934,10 +15163,10 @@ mod ui_tests {
             // put.
             wb.update(cx, |wb, cx| wb.set_font_scale(FontScale::Large, cx));
             let sizes = wb.read(cx).session_dock_sizes.clone();
-            sizes.update(cx, |state, cx| state.resize_panel(1, px(220.), window, cx));
+            sizes.update(cx, |state, cx| state.resize_panel(1, px(280.), window, cx));
             let (panel, strip, close) = measure(window, cx);
             assert!(
-                panel.size.width <= px(224.),
+                panel.size.width <= px(284.),
                 "panel did not narrow to its minimum: {panel:?}"
             );
             assert_strip_fits("minimum width", panel, strip, close, window);
@@ -15142,4 +15371,113 @@ mod ui_tests {
         })
         .unwrap();
     }
+
+    /// The Git page shows the active workspace's uncommitted changes through
+    /// the kit `Diff` component: reading the work tree, rendering the files,
+    /// and flipping the component's unified / split mode.
+    #[gpui_kit::test]
+    fn git_page_shows_worktree_diff_and_toggles_split_mode(cx: &mut TestAppContext) {
+        use crate::ui_prefs::FontScale;
+        use gpui_kit::component::diff::DiffMode;
+        use std::process::Command;
+
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+            crate::apply_quiet_dark(cx);
+            cx.set_reduce_motion(true);
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "zcode-acp-git-page-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?} failed"
+            );
+        };
+        run(&["init", "-q"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "fresh\n").unwrap();
+
+        let mut snap = connected_snapshot();
+        let mut view = active_view(TabPhase::Connected);
+        view.fs_capable = true;
+        snap.active = Some(view);
+        snap.tabs[0].workspace = Some(dir.to_string_lossy().into_owned());
+        let (handle, wb, _rt) = open(cx, snap, 1100.);
+        let id = |name: &str| gpui_kit::SharedString::from(name.to_string());
+
+        let pump = |cx: &mut TestAppContext| {
+            for _ in 0..20 {
+                cx.run_until_parked();
+                cx.update_window(handle.into(), |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                })
+                .unwrap();
+                let loaded = cx.update(|cx| {
+                    !wb.read(cx).git_diff_loading
+                        && !wb.read(cx).git_diff.read(cx).files().is_empty()
+                });
+                if loaded {
+                    break;
+                }
+            }
+        };
+
+        wb.update(cx, |wb, cx| {
+            wb.session_panel_open = true;
+            wb.set_font_scale(FontScale::Medium, cx);
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.click(id("session-panel-page-git"), cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        pump(cx);
+        cx.update(|cx| {
+            let wb_ref = wb.read(cx);
+            assert_eq!(wb_ref.git_diff.read(cx).files().len(), 2);
+            assert_eq!(wb_ref.git_diff.read(cx).mode(), DiffMode::Unified);
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(window.try_find("git-diff").is_some());
+            window.click(id("git-split-toggle"), cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            assert_eq!(wb.read(cx).git_diff.read(cx).mode(), DiffMode::Split);
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let texts: Vec<String> = gpui_kit::base::test_support::texts(window)
+                .iter()
+                .map(|t| t.text().to_owned())
+                .collect();
+            assert!(
+                texts.iter().any(|t| t.contains("+1")),
+                "diff statistics missing: {texts:?}"
+            );
+        })
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

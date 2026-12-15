@@ -201,7 +201,8 @@
     "statsOutput": "输出",
     "statsThought": "思考",
     "statsCacheRead": "缓存读取",
-    "statsCacheWrite": "缓存写入"
+    "statsCacheWrite": "缓存写入",
+    "panelGit": "Git"
   },
   "heldQueue": {
     "title": "队列已暂停",
@@ -965,5 +966,12 @@
     "label": "引擎",
     "refresh": "重新检测引擎",
     "statusWarning": "需要处理"
+  },
+  "git": {
+    "refresh": "刷新差异",
+    "loading": "正在读取工作区…",
+    "noChanges": "工作区没有未提交的改动。",
+    "notRepo": "当前工作目录不是 git 仓库。",
+    "readFailed": "读取差异失败"
   }
 }
