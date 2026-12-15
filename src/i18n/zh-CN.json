@@ -103,7 +103,7 @@
     "activityRunning": "运行中",
     "activityFinished": "已完成",
     "activityBackgroundCount": "后台 {{count}}",
-    "diffTruncated": "差异较大——仅显示前 2 万字符",
+    "diffTruncated": "差异较大——仅显示开头部分",
     "copyCode": "复制代码",
     "quote": "引用",
     "editMessage": "编辑重发",

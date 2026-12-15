@@ -103,7 +103,7 @@
     "activityRunning": "Running",
     "activityFinished": "Done",
     "activityBackgroundCount": "{{count}} in background",
-    "diffTruncated": "Large diff — showing the first 20k characters",
+    "diffTruncated": "Large diff — only the beginning is shown",
     "copyCode": "Copy code",
     "quote": "Quote",
     "editMessage": "Edit & resend",

@@ -1,22 +1,21 @@
 // One file's diff inside a tool card: the path header with its
 // unified/split toggle, the truncation seam, and the diff viewer.
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import ReactDiffViewer from "react-diff-viewer-continued";
 import { Columns2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useAppStore } from "../store/appStore";
 import type { AcpDiffContent } from "../lib/types";
-
-// jsdiff (inside ReactDiffViewer) on whole-file old/new texts can freeze the
-// WebView for seconds or kill it on memory — cap what we hand it and say so.
-const MAX_DIFF_CHARS = 20000;
+import { capDiffText } from "./diffView";
 
 export function DiffBlock({ diff }: { diff: AcpDiffContent }) {
   const { t } = useTranslation();
   const [split, setSplit] = useState(false);
-  const truncOld = (diff.oldText ?? "").length > MAX_DIFF_CHARS;
-  const truncNew = diff.newText.length > MAX_DIFF_CHARS;
-  const truncated = truncOld || truncNew;
+  // Memoized: capping walks the text, and the block re-renders on every
+  // store write while its card is open.
+  const oldSide = useMemo(() => capDiffText(diff.oldText ?? ""), [diff.oldText]);
+  const newSide = useMemo(() => capDiffText(diff.newText), [diff.newText]);
+  const truncated = oldSide.truncated || newSide.truncated;
   return (
     <div className="mt-2 overflow-hidden rounded-lg ring-1 ring-hairline">
       <div className="flex items-center gap-1 border-b border-hairline bg-hover pl-2 pr-1">
@@ -51,14 +50,8 @@ export function DiffBlock({ diff }: { diff: AcpDiffContent }) {
         </div>
       )}
       <ReactDiffViewer
-        oldValue={
-          truncOld
-            ? diff.oldText!.slice(0, MAX_DIFF_CHARS)
-            : (diff.oldText ?? "")
-        }
-        newValue={
-          truncNew ? diff.newText.slice(0, MAX_DIFF_CHARS) : diff.newText
-        }
+        oldValue={oldSide.text}
+        newValue={newSide.text}
         splitView={split}
         useDarkTheme
         showDiffOnly={false}
