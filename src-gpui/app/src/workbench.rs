@@ -6134,7 +6134,7 @@ impl Workbench {
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
-            .on_scroll_wheel(|_, _, cx| {
+            .on_scroll(|_, _, cx| {
                 cx.stop_propagation();
             })
             .occlude()
@@ -10460,7 +10460,7 @@ impl Workbench {
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
-            .on_scroll_wheel(|_, _, cx| {
+            .on_scroll(|_, _, cx| {
                 cx.stop_propagation();
             })
             .occlude()
@@ -10553,7 +10553,7 @@ impl Workbench {
             });
         let backdrop = div()
             .id("lightbox-backdrop")
-            .on_scroll_wheel(|_, _, cx| {
+            .on_scroll(|_, _, cx| {
                 cx.stop_propagation();
             })
             // A modal: nothing behind it answers a scroll through it. The
@@ -11220,7 +11220,7 @@ impl Workbench {
             // hitbox ends the hit test at the overlay, so the surfaces behind
             // report should_handle_scroll() == false; the card's own deeper
             // scrollers are collected first and keep scrolling.
-            .on_scroll_wheel(|_, _, cx| {
+            .on_scroll(|_, _, cx| {
                 cx.stop_propagation();
             })
             .occlude()
@@ -13174,7 +13174,7 @@ mod ui_tests {
             for _ in 0..8 {
                 window.render_frame(cx);
                 window.dispatch_event(
-                    gpui::ScrollWheelEvent {
+                    gpui::ScrollEvent {
                         position: overlap,
                         delta: gpui::ScrollDelta::Pixels(gpui::point(
                             gpui::px(0.),
