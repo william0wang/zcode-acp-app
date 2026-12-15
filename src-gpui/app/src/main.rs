@@ -87,6 +87,7 @@ fn apply_quiet_dark(cx: &mut App) {
         theme.colors.popover = surface;
         theme.colors.secondary = rgb(0x1e1e22).into(); // --color-raised
         theme.colors.border = hairline;
+        theme.colors.window_border = hairline;
         theme.colors.title_bar_border = hairline;
         theme.colors.status_bar_border = hairline;
         theme.colors.sidebar_border = hairline;
