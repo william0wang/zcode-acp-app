@@ -3,7 +3,13 @@
 // cap so one block cannot turn into thousands of table rows.
 import { expect, test } from "vitest";
 
-import { MAX_DIFF_CHARS, MAX_DIFF_LINES, capDiffText } from "../src/chat/diffView";
+import {
+  MAX_DIFF_CHARS,
+  MAX_DIFF_LINES,
+  capDiffText,
+  countDiffLines,
+  diffLanguageOf,
+} from "../src/chat/diffView";
 
 test("a side under both caps passes through untouched", () => {
   expect(capDiffText("a\nb\n", 10, 3)).toEqual({
@@ -58,4 +64,44 @@ test("the caps bound what one side can hand the viewer", () => {
   expect(capDiffText("y".repeat(MAX_DIFF_CHARS + 5)).text).toHaveLength(
     MAX_DIFF_CHARS,
   );
+});
+
+test("a file's language comes from its extension", () => {
+  expect(diffLanguageOf("src/chat/DiffBlock.tsx")).toBe("typescript");
+  expect(diffLanguageOf("package.json")).toBe("json");
+  expect(diffLanguageOf("styles.min.css")).toBe("css");
+  // Absolute, home-relative, and Windows paths all resolve by basename.
+  expect(diffLanguageOf("/opt/app/main.py")).toBe("python");
+  expect(diffLanguageOf("~/notes/README.md")).toBe("markdown");
+  expect(diffLanguageOf("C:\\work\\App.cs")).toBe("csharp");
+  // Case never decides it.
+  expect(diffLanguageOf("src/App.TS")).toBe("typescript");
+});
+
+test("files with no usable name hint stay unhighlighted", () => {
+  expect(diffLanguageOf("Cargo.toml")).toBeUndefined();
+  expect(diffLanguageOf("Dockerfile")).toBeUndefined();
+  // A leading dot names a dotfile, not an extension.
+  expect(diffLanguageOf(".gitignore")).toBeUndefined();
+  expect(diffLanguageOf("src/.env")).toBeUndefined();
+  // An extension that collides with an object prototype key is still unknown.
+  expect(diffLanguageOf("x.constructor")).toBeUndefined();
+});
+
+test("makefiles are recognised without an extension", () => {
+  expect(diffLanguageOf("Makefile")).toBe("makefile");
+  expect(diffLanguageOf("build/GNUmakefile")).toBe("makefile");
+  expect(diffLanguageOf("scripts/build.mk")).toBe("makefile");
+  // Other extension-less files are not.
+  expect(diffLanguageOf("LICENSE")).toBeUndefined();
+});
+
+test("a diff side's row count ignores a trailing newline", () => {
+  expect(countDiffLines("")).toBe(0);
+  expect(countDiffLines("a")).toBe(1);
+  expect(countDiffLines("a\nb")).toBe(2);
+  // The newline closes "b"; it does not open an empty third row.
+  expect(countDiffLines("a\nb\n")).toBe(2);
+  // Blank lines between code are rows of their own.
+  expect(countDiffLines("a\n\nb\n")).toBe(3);
 });

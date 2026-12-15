@@ -6,7 +6,14 @@ import { Columns2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useAppStore } from "../store/appStore";
 import type { AcpDiffContent } from "../lib/types";
-import { DIFF_STYLES, capDiffText } from "./diffView";
+import {
+  DIFF_HIGHLIGHT_THEME,
+  DIFF_STYLES,
+  MAX_HIGHLIGHT_LINES,
+  capDiffText,
+  countDiffLines,
+  diffLanguageOf,
+} from "./diffView";
 
 export function DiffBlock({ diff }: { diff: AcpDiffContent }) {
   const { t } = useTranslation();
@@ -16,6 +23,11 @@ export function DiffBlock({ diff }: { diff: AcpDiffContent }) {
   const oldSide = useMemo(() => capDiffText(diff.oldText ?? ""), [diff.oldText]);
   const newSide = useMemo(() => capDiffText(diff.newText), [diff.newText]);
   const truncated = oldSide.truncated || newSide.truncated;
+  const language = diffLanguageOf(diff.path);
+  const highlight =
+    language !== undefined &&
+    Math.max(countDiffLines(oldSide.text), countDiffLines(newSide.text)) <=
+      MAX_HIGHLIGHT_LINES;
   return (
     <div className="mt-2 overflow-hidden rounded-lg ring-1 ring-hairline">
       <div className="flex items-center gap-1 border-b border-hairline bg-hover pl-2 pr-1">
@@ -59,6 +71,9 @@ export function DiffBlock({ diff }: { diff: AcpDiffContent }) {
         // nothing while every line is shown, and repeats the path header.
         hideSummary
         styles={DIFF_STYLES}
+        // Grammar chunks load on demand, one per language in view.
+        highlightLanguage={highlight ? language : undefined}
+        highlightTheme={DIFF_HIGHLIGHT_THEME}
       />
     </div>
   );
