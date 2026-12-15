@@ -804,7 +804,11 @@ const UserMessage = memo(function UserMessage({
           className="mt-1 flex items-center gap-1.5 self-end rounded-full border border-hairline bg-surface px-2.5 py-1 text-2xs text-dim active:bg-active"
         >
           <FileDiff className="size-3 text-info" />
-          {t("chat.changedFiles", { n: turnSummary.files ?? 0 })}
+          {/* `count` picks the plural form; the shared wording reads `{{n}}`. */}
+          {t("chat.changedFiles", {
+            count: turnSummary.files ?? 0,
+            n: turnSummary.files ?? 0,
+          })}
           {Boolean(turnSummary.additions) && (
             <span className="font-medium text-success">+{turnSummary.additions}</span>
           )}

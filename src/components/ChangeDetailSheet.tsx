@@ -14,6 +14,10 @@ import { hunksToDiffs } from "../chat/diffView";
 import { CollapseFooter } from "./CollapseFooter";
 import { Spinner } from "./Spinner";
 
+// The `changes.*` count keys read `{{n}}` in the shared catalogs (desktop
+// fills `n` itself), while i18next picks the `_one`/`_other` form by `count`
+// — so each of those calls passes the same number as both.
+
 function FileRow({ file }: { file: ChangeFile }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
@@ -42,7 +46,7 @@ function FileRow({ file }: { file: ChangeFile }) {
         <>
           <div className="px-3 pb-2">
             <p className="text-2xs text-faint">
-              {t("changes.writes", { n: file.writeCount })}
+              {t("changes.writes", { count: file.writeCount, n: file.writeCount })}
               {file.toolNames.length > 0 ? ` · ${file.toolNames.join(", ")}` : ""}
             </p>
             {/* The recorded hunks as the same diff blocks the tool cards show,
@@ -80,6 +84,9 @@ export function ChangeDetailSheet() {
 
   const { summary, files, preview } = detail;
   const canApply = preview?.canApply === true && preview.safeFiles.length > 0;
+  const safeCount = preview?.safeFiles.length ?? 0;
+  const unsafeCount = preview?.unsafeFiles.length ?? 0;
+  const ignoredCount = preview?.ignoredFiles.length ?? 0;
   const reason = (code: string) =>
     t(`changes.reason.${code}`, { defaultValue: t("changes.reasonUnknown") });
   const section = "text-2xs uppercase tracking-wide text-faint";
@@ -114,6 +121,7 @@ export function ChangeDetailSheet() {
             <p className="mt-1 flex items-center gap-2 text-xs text-dim">
               <span>
                 {t("changes.summary", {
+                  count: summary.files,
                   n: summary.files,
                   additions: summary.additions,
                   deletions: summary.deletions,
@@ -148,7 +156,7 @@ export function ChangeDetailSheet() {
         {preview && (
           <div className="mt-4 flex flex-col gap-2 border-t border-hairline pt-3">
             <p className={section}>
-              {t("changes.safe", { n: preview.safeFiles.length })}
+              {t("changes.safe", { count: safeCount, n: safeCount })}
             </p>
             {preview.safeFiles.map((f) => (
               <div key={f.path} className="flex min-w-0 items-center gap-2 text-xs">
@@ -163,7 +171,7 @@ export function ChangeDetailSheet() {
             {preview.unsafeFiles.length > 0 && (
               <>
                 <p className={`${section} mt-1 text-warning`}>
-                  {t("changes.unsafe", { n: preview.unsafeFiles.length })}
+                  {t("changes.unsafe", { count: unsafeCount, n: unsafeCount })}
                 </p>
                 {preview.unsafeFiles.map((f) => (
                   <div key={f.path} className="flex min-w-0 flex-col text-xs">
@@ -181,7 +189,10 @@ export function ChangeDetailSheet() {
             {preview.ignoredFiles.length > 0 && (
               <>
                 <p className={`${section} mt-1`}>
-                  {t("changes.ignored", { n: preview.ignoredFiles.length })}
+                  {t("changes.ignored", {
+                    count: ignoredCount,
+                    n: ignoredCount,
+                  })}
                 </p>
                 {preview.ignoredFiles.map((f) => (
                   <div key={f.path} className="truncate font-mono text-xs text-faint" dir="auto">
@@ -226,7 +237,7 @@ export function ChangeDetailSheet() {
             {canApply
               ? detail.applying
                 ? t("changes.applying")
-                : t("changes.apply", { n: preview.safeFiles.length })
+                : t("changes.apply", { count: safeCount, n: safeCount })
               : t("changes.nothingToRestore")}
           </button>
         )}
