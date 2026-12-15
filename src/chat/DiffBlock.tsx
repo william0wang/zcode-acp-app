@@ -55,6 +55,9 @@ export function DiffBlock({ diff }: { diff: AcpDiffContent }) {
         splitView={split}
         useDarkTheme
         showDiffOnly={false}
+        // The viewer's own summary bar carries a fold button that does
+        // nothing while every line is shown, and repeats the path header.
+        hideSummary
         styles={{
           contentText: {
             fontSize: "11px",
