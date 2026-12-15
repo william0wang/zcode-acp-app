@@ -6,7 +6,7 @@ import { Columns2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useAppStore } from "../store/appStore";
 import type { AcpDiffContent } from "../lib/types";
-import { capDiffText } from "./diffView";
+import { DIFF_STYLES, capDiffText } from "./diffView";
 
 export function DiffBlock({ diff }: { diff: AcpDiffContent }) {
   const { t } = useTranslation();
@@ -58,13 +58,7 @@ export function DiffBlock({ diff }: { diff: AcpDiffContent }) {
         // The viewer's own summary bar carries a fold button that does
         // nothing while every line is shown, and repeats the path header.
         hideSummary
-        styles={{
-          contentText: {
-            fontSize: "11px",
-            lineHeight: "1.5",
-            fontFamily: "var(--font-mono, ui-monospace, monospace)",
-          },
-        }}
+        styles={DIFF_STYLES}
       />
     </div>
   );
