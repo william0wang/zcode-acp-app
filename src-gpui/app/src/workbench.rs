@@ -905,6 +905,7 @@ fn render_diff_block(
                     .icon(KitIconName::SquareSplitHorizontal)
                     .tooltip(t!("chat.splitView"))
                     .when(split, |b| b.selected(true))
+                    .toggled(split)
                     .on_click(move |_, _, cx| {
                         if let Some(wb) = wb_toggle.upgrade() {
                             wb.update(cx, |wb, cx| wb.toggle_diff_split(key.clone(), cx));
@@ -5173,6 +5174,7 @@ impl Workbench {
             .xsmall()
             .label(page.label())
             .when(active, |b| b.selected(true))
+            .aria_selected(active)
             .on_click(move |_, _, cx| {
                 wb.update(cx, |this, cx| {
                     if this.session_panel_page != page {
@@ -5318,6 +5320,7 @@ impl Workbench {
                     .icon(KitIconName::Columns2)
                     .tooltip(t!("chat.splitView"))
                     .when(split, |b| b.selected(true))
+                    .toggled(split)
                     .on_click(move |_, _, cx| {
                         let next = if split { DiffMode::Unified } else { DiffMode::Split };
                         diff_for_split.update(cx, |state, cx| state.set_mode(next, cx));
@@ -6753,6 +6756,7 @@ impl Workbench {
             .xsmall()
             .icon(KitIconName::PanelRight)
             .selected(self.session_panel_open)
+            .toggled(self.session_panel_open)
             .tooltip(t!("files.title").into_owned())
             .on_click(move |_, _, cx| {
                 wb_toggle.update(cx, |this, cx| this.toggle_session_panel(cx));

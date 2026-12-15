@@ -3340,6 +3340,7 @@ impl Workbench {
                 .xsmall()
                 .label(t!("zconfig.agentColorNone").into_owned())
                 .selected(form.color.is_none())
+                .aria_selected(form.color.is_none())
                 .on_click(move |_, _, cx| {
                     wb_none.update(cx, |this, cx| {
                         this.settings_form_confirm_discard = false;
@@ -3548,6 +3549,7 @@ impl Workbench {
                         .xsmall()
                         .label(t!("zconfig.agentToolsAll").into_owned())
                         .selected(form.all_tools)
+                        .aria_selected(form.all_tools)
                         .on_click(move |_, _, cx| {
                             wb_all.update(cx, |this, cx| {
                                 this.settings_form_confirm_discard = false;
