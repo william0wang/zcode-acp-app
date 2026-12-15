@@ -142,3 +142,12 @@ test("hunks without lines are dropped and an unprefixed line is context", () => 
     },
   ]);
 });
+
+test("a hunk header or newline marker is not a row", () => {
+  expect(
+    hunksToDiffs("a.txt", [
+      { lines: ["@@ -1,2 +1,3 @@", "-old", "+new", "\\ No newline at end of file"] },
+      { lines: ["@@ -9,1 +9,1 @@"] },
+    ]),
+  ).toEqual([{ type: "diff", path: "a.txt", oldText: "old", newText: "new" }]);
+});

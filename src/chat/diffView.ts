@@ -64,6 +64,8 @@ export function hunksToDiffs(
     const oldLines: string[] = [];
     const newLines: string[] = [];
     for (const line of hunk.lines) {
+      // A `@@` header or a "\ No newline at end of file" marker is not a row.
+      if (line.startsWith("@@") || line.startsWith("\\")) continue;
       if (line.startsWith("-")) oldLines.push(line.slice(1));
       else if (line.startsWith("+")) newLines.push(line.slice(1));
       else {
