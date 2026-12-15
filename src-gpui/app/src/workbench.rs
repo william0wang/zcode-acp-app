@@ -40,7 +40,7 @@ use gpui::{
 };
 use gpui_kit::component;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
-use gpui_kit::component::diff::{Diff, DiffMode, DiffState};
+use gpui_kit::component::diff::{Diff, DiffHunkSeparator, DiffMode, DiffState};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
@@ -64,7 +64,7 @@ use rust_i18n::t;
 use crate::approval_card::{
     render_approval_card, render_notice_banner, render_toast_strip, ApprovalCard,
 };
-use crate::diff_view::{blocks_of, DiffBlock, DiffLine, DiffLineKind};
+use crate::diff_view::{blocks_of, parse_block, split_row_count, DiffBlock};
 use crate::file_browser::{
     absolute_dir, is_loopback_hub, render_file_viewer, render_files_header, render_files_panel,
     FilesPanelCtx, SessionFileDrag,
@@ -240,9 +240,6 @@ pub struct Workbench {
     /// The last terminal-bell notice (req 2.9) — throttle only; the notice
     /// itself clears with the composer's other notices.
     bell_last_at: Option<u64>,
-    /// Diff blocks switched to split view (req 2.1), keyed by
-    /// (row id, part index, block index).
-    diff_split: std::collections::HashSet<(String, usize, usize)>,
     /// The left dock (view-local layout, never wire state): the sessions
     /// panel's open/collapsed flag and the splitter's persisted sizes.
     dock_open: bool,
@@ -628,6 +625,9 @@ enum PartView {
         /// recomputing `diffs`.
         diff_src: Vec<protocol::acp::AcpDiffContent>,
         diffs: Vec<DiffBlock>,
+        /// One retained diff component state per block: mode (unified/split),
+        /// folds, selection and scroll survive content refreshes and repaints.
+        diff_states: Vec<Entity<DiffState>>,
     },
     /// A context compaction row (V2 `compaction_update`): a divider naming
     /// the outcome, a spinner while it runs. A replayed compaction carries
@@ -754,6 +754,17 @@ fn new_markdown_part(text: &str, thought: bool, cx: &mut Context<Workbench>) -> 
     }
 }
 
+/// One retained diff component state for a tool-card block. The block's rows
+/// are rendered by gpui-component's `Diff`; the state owns mode, folds,
+/// selection and scroll. `context_lines(None)` keeps the whole supplied file
+/// visible (the block already carries the full old/new contents).
+fn new_diff_state(block: &DiffBlock, cx: &mut Context<Workbench>) -> Entity<DiffState> {
+    let files = parse_block(block);
+    let state = cx.new(|cx| DiffState::new(files, cx).with_context_lines(None));
+    cx.observe(&state, |_, _, cx| cx.notify()).detach();
+    state
+}
+
 fn new_part_view(part: &ChatPart, role: ChatRole, cx: &mut Context<Workbench>) -> PartView {
     match part {
         ChatPart::Text { text } => match role {
@@ -768,19 +779,27 @@ fn new_part_view(part: &ChatPart, role: ChatRole, cx: &mut Context<Workbench>) -
             Some(src) => PartView::Image { src },
             None => PartView::ImageStub,
         },
-        ChatPart::ToolCall(tc) => PartView::ToolCall {
-            label: tc.tool_name.clone().into(),
-            status: tc.status.clone(),
-            detail_head: tool_detail_head(&tc.detail),
-            detail: tc.detail.clone(),
-            fold_kind: tc.fold_kind.clone(),
-            kind: tc.kind.clone(),
-            raw_input: tc.raw_input.clone().unwrap_or_default(),
-            partial_input: tc.partial_input.clone().unwrap_or_default(),
-            expanded: false,
-            diff_src: tc.diffs.clone().unwrap_or_default(),
-            diffs: blocks_of(tc.diffs.as_deref().unwrap_or(&[])),
-        },
+        ChatPart::ToolCall(tc) => {
+            let diffs = blocks_of(tc.diffs.as_deref().unwrap_or(&[]));
+            let diff_states = diffs
+                .iter()
+                .map(|block| new_diff_state(block, cx))
+                .collect();
+            PartView::ToolCall {
+                label: tc.tool_name.clone().into(),
+                status: tc.status.clone(),
+                detail_head: tool_detail_head(&tc.detail),
+                detail: tc.detail.clone(),
+                fold_kind: tc.fold_kind.clone(),
+                kind: tc.kind.clone(),
+                raw_input: tc.raw_input.clone().unwrap_or_default(),
+                partial_input: tc.partial_input.clone().unwrap_or_default(),
+                expanded: false,
+                diff_src: tc.diffs.clone().unwrap_or_default(),
+                diffs,
+                diff_states,
+            }
+        }
         ChatPart::Compaction(c) => PartView::Compaction {
             status: c.status.clone(),
             summary: c.summary.clone(),
@@ -835,27 +854,18 @@ fn tool_short_name(label: &str) -> String {
     tool_display_name(name)
 }
 
-/// One ACP diff block's unified view — the TS `DiffBlock`
-/// One diff line-number gutter cell (req 2.1): right-aligned mono, muted,
-/// fixed width so the text column stays aligned across the block.
-fn diff_no_cell(no: Option<u32>, theme: &component::Theme) -> Div {
-    div()
-        .flex_none()
-        .w(px(28.))
-        .text_right()
-        .text_size(ui_text(10.))
-        .text_color(theme.muted_foreground.opacity(0.7))
-        .child(no.map(|n| n.to_string()).unwrap_or_default())
-}
+/// Cap on one card diff block's height: past this the `Diff` list scrolls
+/// itself, so it keeps virtualizing rows instead of painting its whole file.
+const TOOL_DIFF_MAX_HEIGHT: f32 = 240.;
 
-/// (ChatView.tsx:166): path header, the capped-sides notice, then the +/-
-/// rows with 1-based source line numbers (req 2.1) and a unified↔split
-/// toggle. Line coloring is the functional core; colors are the
-/// quiet-dark palette's emerald/red families (the theme's accent pair for
-/// running/failed states). Syntax highlight stays out — the kit's
-/// tree-sitter pipeline lives inside TextView, not hand-laid rows.
+/// One ACP diff block rendered by gpui-component's `Diff`: path header with
+/// the split toggle, the capped-sides notice, then the component's rows
+/// (line numbers, syntax highlight, selection and copy come from the
+/// component). The card sizes the component to its row count because `Diff`
+/// is a virtualized list and needs a bounded height.
 fn render_diff_block(
     block: &DiffBlock,
+    state: &Entity<DiffState>,
     row_id: &str,
     part_index: usize,
     block_index: usize,
@@ -873,8 +883,8 @@ fn render_diff_block(
         .overflow_hidden();
     // Header: the path with the split toggle at its right end.
     {
-        let key = (row_id.to_string(), part_index, block_index);
         let wb_toggle = wb.clone();
+        let state_toggle = state.clone();
         card = card.child(
             div()
                 .id(SharedString::from(format!(
@@ -907,8 +917,10 @@ fn render_diff_block(
                     .when(split, |b| b.selected(true))
                     .toggled(split)
                     .on_click(move |_, _, cx| {
+                        let next = if split { DiffMode::Unified } else { DiffMode::Split };
+                        state_toggle.update(cx, |state, cx| state.set_mode(next, cx));
                         if let Some(wb) = wb_toggle.upgrade() {
-                            wb.update(cx, |wb, cx| wb.toggle_diff_split(key.clone(), cx));
+                            wb.update(cx, |_, cx| cx.notify());
                         }
                     }),
                 )
@@ -929,74 +941,35 @@ fn render_diff_block(
                 .test_support(),
         );
     }
-    let diff = diff_colors();
-    let mut lines = div();
-    let unified_row = |l: &DiffLine| -> Div {
-        let (glyph, text_color, bg): (&str, Hsla, Option<Hsla>) = match l.kind {
-            DiffLineKind::Add => ("+", diff.add_text, Some(diff.add_bg)),
-            DiffLineKind::Del => ("-", diff.del_text, Some(diff.del_bg)),
-            DiffLineKind::Context => (" ", theme.muted_foreground, None),
-        };
-        let mut row = div().min_w_0().flex().gap_1().text_color(text_color);
-        if let Some(bg) = bg {
-            row = row.bg(bg);
-        }
-        row.child(diff_no_cell(l.old_no, theme))
-            .child(diff_no_cell(l.new_no, theme))
-            .child(div().flex_none().child(glyph))
-            .child(div().min_w_0().child(l.text.clone()))
-    };
-    if split {
-        // Side-by-side (req 2.1): old left, new right, per hunk pair.
-        for (old, new) in crate::diff_view::split_pairs(&block.lines) {
-            // `right` picks the gutter's side: added lines have no old_no,
-            // deleted no new_no — the new column must number by new_no or
-            // every + row renders an empty gutter cell.
-            let cell = |l: Option<DiffLine>, right: bool| {
-                let mut cell = div().flex_1().min_w_0().flex().gap_1();
-                match l {
-                    Some(l) => {
-                        let (glyph, text_color, bg): (&str, Hsla, Option<Hsla>) = match l.kind {
-                            DiffLineKind::Add => ("+", diff.add_text, Some(diff.add_bg)),
-                            DiffLineKind::Del => ("-", diff.del_text, Some(diff.del_bg)),
-                            DiffLineKind::Context => (" ", theme.muted_foreground, None),
-                        };
-                        let no = if right { l.new_no } else { l.old_no };
-                        let mut row = div().min_w_0().flex().gap_1().text_color(text_color);
-                        if let Some(bg) = bg {
-                            row = row.bg(bg);
-                        }
-                        cell = cell.child(row.child(diff_no_cell(no, theme)).child(
-                            div().flex_none().child(glyph).child(l.text.clone()),
-                        ));
-                    }
-                    // Keep the empty side's height so the pairing reads.
-                    None => cell = cell.child(div().min_w_0().child("\u{a0}")),
-                }
-                cell
-            };
-            lines = lines
-                .child(
-                    div()
-                        .flex()
-                        .min_w_0()
-                        .child(cell(old, false))
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(1.))
-                                .bg(theme.border)
-                                .child("\u{a0}"),
-                        )
-                        .child(cell(new, true)),
-                );
-        }
+    // `Diff` is a virtualized list: give it the height of the rows it shows
+    // (unified rows = supplied lines; split rows pair each changed run), capped
+    // so the list keeps virtualizing inside the card's own scroll window.
+    // Row metrics mirror the component's `render_diff`: row height =
+    // mono size × 1.6, hunk separator = 0.25rem, both off the theme rem.
+    let row_height = f32::from(theme.mono_font_size) * 1.6;
+    let hunk_sep = f32::from(theme.font_size) * 0.25;
+    let rows = if split {
+        split_row_count(&block.lines)
     } else {
-        for l in &block.lines {
-            lines = lines.child(unified_row(l));
-        }
-    }
-    card.child(lines)
+        block.lines.len()
+    };
+    let height = if rows == 0 {
+        // Notice row for a block with no textual rows (empty/metadata-only).
+        48.0
+    } else {
+        (row_height * rows as f32 + hunk_sep).min(TOOL_DIFF_MAX_HEIGHT)
+    };
+    card = card.child(
+        Diff::new(state)
+            .w_full()
+            .h(px(height))
+            .header_visible(false)
+            .line_number(true)
+            .syntax_highlight(true)
+            .hunk_separator(DiffHunkSeparator::Simple)
+            .border_0(),
+    );
+    card
 }
 
 /// TUI parity (martty stats dock, ChatScreen.tsx `fmtTokens`): `128000` ->
@@ -1625,6 +1598,7 @@ fn sync_part_view(view: &mut PartView, part: &ChatPart, cx: &mut Context<Workben
                 partial_input,
                 diff_src,
                 diffs,
+                diff_states,
                 ..
             },
             ChatPart::ToolCall(tc),
@@ -1650,9 +1624,24 @@ fn sync_part_view(view: &mut PartView, part: &ChatPart, cx: &mut Context<Workben
             *raw_input = tc.raw_input.clone().unwrap_or_default();
             *partial_input = tc.partial_input.clone().unwrap_or_default();
             // The LCS only re-runs when the source blocks changed (plain
-            // Vec compare — no diffing to decide whether to diff).
+            // Vec compare — no diffing to decide whether to diff). The
+            // retained component states follow the new block list: existing
+            // blocks refresh in place (mode survives), new ones get a state.
             *diff_src = new_diffs.to_vec();
-            *diffs = blocks_of(new_diffs);
+            let next = blocks_of(new_diffs);
+            for (ix, block) in next.iter().enumerate() {
+                match (diffs.get(ix), diff_states.get(ix)) {
+                    // Same block content: keep its mode, folds and selection.
+                    (Some(old), Some(_)) if old == block => {}
+                    (_, Some(state)) => {
+                        let files = parse_block(block);
+                        state.update(cx, |state, cx| state.set_files(files, cx));
+                    }
+                    (_, None) => diff_states.push(new_diff_state(block, cx)),
+                }
+            }
+            diff_states.truncate(next.len());
+            *diffs = next;
             true
         }
         (PartView::Compaction { status, summary, error, .. }, ChatPart::Compaction(c)) => {
@@ -1945,7 +1934,6 @@ impl Workbench {
             copied_code: None,
             about_open: false,
             bell_last_at: None,
-            diff_split: std::collections::HashSet::new(),
             plan_open: false,
             thought_full: std::collections::HashSet::new(),
             tool_run_open: std::collections::HashMap::new(),
@@ -3845,18 +3833,6 @@ impl Workbench {
             }
         })
         .detach();
-    }
-
-    /// Toggle one diff block's unified↔split view (req 2.1).
-    fn toggle_diff_split(
-        &mut self,
-        key: (String, usize, usize),
-        cx: &mut Context<Self>,
-    ) {
-        if !self.diff_split.remove(&key) {
-            self.diff_split.insert(key);
-        }
-        cx.notify();
     }
 
     /// A terminal pane rang its bell (req 2.9): no sound — the OS owns that
@@ -7279,7 +7255,6 @@ impl Workbench {
         let chat_font = self.font_scale.chat_px();
         let thought_full = self.thought_full.clone();
         let tool_run_open = self.tool_run_open.clone();
-        let diff_split = self.diff_split.clone();
         // Message-action context (requirements 0.1): latest-role targets and
         // the rewind gates. The loop leaves the LAST user/assistant row in
         // each slot — the wire's latest-only contract.
@@ -7334,7 +7309,6 @@ impl Workbench {
                                 chat_font,
                                 &thought_full,
                                 &tool_run_open,
-                                &diff_split,
                                 cx,
                             )
                         }
@@ -8902,7 +8876,6 @@ fn render_row(
     chat_font: (f32, f32),
     thought_full: &std::collections::HashSet<(String, usize)>,
     tool_run_open: &std::collections::HashMap<(String, usize), bool>,
-    diff_split: &std::collections::HashSet<(String, usize, usize)>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -8920,7 +8893,6 @@ fn render_row(
             chat_font,
             thought_full,
             tool_run_open,
-            diff_split,
             cx,
             theme,
         )
@@ -9218,7 +9190,6 @@ fn render_assistant_row(
     chat_font: (f32, f32),
     thought_full: &std::collections::HashSet<(String, usize)>,
     tool_run_open: &std::collections::HashMap<(String, usize), bool>,
-    diff_split: &std::collections::HashSet<(String, usize, usize)>,
     cx: &App,
     theme: &component::Theme,
 ) -> AnyElement {
@@ -9251,9 +9222,9 @@ fn render_assistant_row(
                     .get(&(row.id.clone(), start))
                     .copied()
                     .unwrap_or(false);
-                render_tool_run(&row.id, start, run, open, wb, diff_split, theme)
+                render_tool_run(&row.id, start, run, open, wb, theme, cx)
             } else {
-                render_tool_card(&row.id, start, &run[0], wb, diff_split, theme)
+                render_tool_card(&row.id, start, &run[0], wb, theme, cx)
             });
             continue;
         }
@@ -9545,8 +9516,8 @@ fn render_tool_card(
     part_index: usize,
     view: &PartView,
     wb: &WeakEntity<Workbench>,
-    diff_split: &std::collections::HashSet<(String, usize, usize)>,
     theme: &component::Theme,
+    cx: &App,
 ) -> AnyElement {
     let PartView::ToolCall {
         label,
@@ -9560,6 +9531,7 @@ fn render_tool_card(
         expanded,
         diff_src: _,
         diffs,
+        diff_states,
     } = view
     else {
         return div().into_any_element();
@@ -9717,10 +9689,12 @@ fn render_tool_card(
             );
         }
         for (bi, block) in diffs.iter().enumerate() {
-            let split =
-                diff_split.contains(&(row_id.to_string(), part_index, bi));
+            let Some(state) = diff_states.get(bi) else {
+                continue;
+            };
+            let split = state.read(cx).mode() == DiffMode::Split;
             body = body.child(render_diff_block(
-                block, row_id, part_index, bi, split, wb, theme,
+                block, state, row_id, part_index, bi, split, wb, theme,
             ));
         }
         // A live call with no output yet: the input is all there is to show —
@@ -9866,8 +9840,8 @@ fn render_tool_run(
     run: &[PartView],
     open: bool,
     wb: &WeakEntity<Workbench>,
-    diff_split: &std::collections::HashSet<(String, usize, usize)>,
     theme: &component::Theme,
+    cx: &App,
 ) -> AnyElement {
     let (names, running, failed) = tool_run_summary(run);
     // Same palette as the single card's glyph: accent while live, danger on
@@ -9976,7 +9950,14 @@ fn render_tool_run(
             .border_t_1()
             .border_color(theme.border);
         for (i, view) in run.iter().enumerate() {
-            body = body.child(render_tool_card(row_id, start_index + i, view, wb, diff_split, theme));
+            body = body.child(render_tool_card(
+                row_id,
+                start_index + i,
+                view,
+                wb,
+                theme,
+                cx,
+            ));
         }
         card = card.child(body);
         // Bottom seam (the TS footer button): a long run's body pushes the
@@ -11566,6 +11547,7 @@ mod display_unit_tests {
             expanded: false,
             diff_src: Vec::new(),
             diffs: Vec::new(),
+            diff_states: Vec::new(),
         };
         let run = vec![
             part("Bash: npm test", "completed"),

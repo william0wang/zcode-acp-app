@@ -1,10 +1,13 @@
-//! Unified line-diff rows for tool-card diff blocks — the desktop half of
-//! TS ChatView's `DiffBlock` (ReactDiffViewer). ACP edit results carry
-//! whole-file old/new text pairs (`AcpDiffContent`), not unified-diff
-//! strings, so the rows are computed here with a plain LCS. Blocks are
-//! built at the snapshot sync point (once per content change), never per
-//! frame; `unified` is pure and unit-pinned.
+//! Line-diff rows for tool-card diff blocks — the desktop half of TS
+//! ChatView's `DiffBlock`. ACP edit results carry whole-file old/new text
+//! pairs (`AcpDiffContent`), not unified-diff strings, so the rows are
+//! computed here with a plain LCS, then turned into a standard unified patch
+//! for gpui-component's `Diff` (syntax highlight, line numbers, split mode,
+//! folding and selection come from that component). Blocks are built at the
+//! snapshot sync point (once per content change), never per frame;
+//! `unified` is pure and unit-pinned.
 
+use gpui_kit::component::diff::{DiffFile, DiffParseOptions};
 use protocol::acp::AcpDiffContent;
 
 /// Per-side character cap (TS ChatView's `MAX_DIFF_CHARS`): jsdiff on
@@ -40,6 +43,9 @@ pub struct DiffBlock {
     pub path: String,
     pub lines: Vec<DiffLine>,
     pub truncated: bool,
+    /// The ACP block had no `oldText` (a newly created file): the patch
+    /// header marks the original side `/dev/null`.
+    pub created: bool,
 }
 
 fn line(kind: DiffLineKind, text: &str) -> DiffLine {
@@ -169,43 +175,6 @@ pub fn unified(old: &str, new: &str) -> (Vec<DiffLine>, bool) {
     (lines, old_capped || new_capped)
 }
 
-/// Side-by-side pairing (req 2.1's split toggle): each Del/Add RUN until
-/// the next Context pairs old-left / new-right, the shorter side padded
-/// with None; Context rows fill both sides. Pure — the renderer just walks
-/// the pairs.
-pub fn split_pairs(lines: &[DiffLine]) -> Vec<(Option<DiffLine>, Option<DiffLine>)> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < lines.len() {
-        if lines[i].kind == DiffLineKind::Context {
-            out.push((Some(lines[i].clone()), Some(lines[i].clone())));
-            i += 1;
-            continue;
-        }
-        let run = &lines[i..];
-        let end = run
-            .iter()
-            .position(|l| l.kind == DiffLineKind::Context)
-            .unwrap_or(run.len());
-        let dels: Vec<&DiffLine> = run[..end]
-            .iter()
-            .filter(|l| l.kind == DiffLineKind::Del)
-            .collect();
-        let adds: Vec<&DiffLine> = run[..end]
-            .iter()
-            .filter(|l| l.kind == DiffLineKind::Add)
-            .collect();
-        for k in 0..dels.len().max(adds.len()) {
-            out.push((
-                dels.get(k).map(|l| (*l).clone()),
-                adds.get(k).map(|l| (*l).clone()),
-            ));
-        }
-        i += end;
-    }
-    out
-}
-
 /// Diff blocks → rendered blocks (TS ToolCard's `diffs.map(DiffBlock)`).
 pub fn blocks_of(diffs: &[AcpDiffContent]) -> Vec<DiffBlock> {
     diffs
@@ -216,9 +185,106 @@ pub fn blocks_of(diffs: &[AcpDiffContent]) -> Vec<DiffBlock> {
                 path: d.path.clone(),
                 lines,
                 truncated,
+                created: d.old_text.is_none(),
             }
         })
         .collect()
+}
+
+/// Number of display rows a block occupies in split mode: one per context
+/// line, and one per paired del/add row inside a changed run.
+pub fn split_row_count(lines: &[DiffLine]) -> usize {
+    let mut out = 0;
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].kind == DiffLineKind::Context {
+            out += 1;
+            i += 1;
+            continue;
+        }
+        let end = lines[i..]
+            .iter()
+            .position(|l| l.kind == DiffLineKind::Context)
+            .unwrap_or(lines.len() - i);
+        let run = &lines[i..i + end];
+        let dels = run.iter().filter(|l| l.kind == DiffLineKind::Del).count();
+        let adds = run.iter().filter(|l| l.kind == DiffLineKind::Add).count();
+        out += dels.max(adds);
+        i += end;
+    }
+    out
+}
+
+/// Formats one path for a `---`/`+++` patch header, Git-style quoted when
+/// it carries whitespace/control/quote characters the parser would split on.
+fn patch_path(prefix: &str, path: &str) -> String {
+    let raw = format!("{prefix}{path}");
+    let needs_quote = raw
+        .chars()
+        .any(|c| c == '"' || c == '\\' || c == '\t' || c == '\n' || c == '\r' || (c as u32) < 0x20);
+    if !needs_quote {
+        return raw;
+    }
+    let mut out = String::from("\"");
+    for c in raw.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\{:03o}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Builds a unified patch for one block (one hunk covering every supplied
+/// row) for [`DiffFile::parse_with`].
+pub fn patch_of(block: &DiffBlock) -> String {
+    let old_path = if block.created {
+        "/dev/null".to_string()
+    } else {
+        patch_path("a/", &block.path)
+    };
+    let new_path = patch_path("b/", &block.path);
+    let mut out = format!("--- {old_path}\n+++ {new_path}\n");
+    if block.lines.is_empty() {
+        return out;
+    }
+    let old_count = block.lines.iter().filter(|l| l.old_no.is_some()).count();
+    let new_count = block.lines.iter().filter(|l| l.new_no.is_some()).count();
+    let old_start = if old_count == 0 { 0 } else { 1 };
+    let new_start = if new_count == 0 { 0 } else { 1 };
+    out.push_str(&format!(
+        "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
+    ));
+    for l in &block.lines {
+        let tag = match l.kind {
+            DiffLineKind::Context => ' ',
+            DiffLineKind::Add => '+',
+            DiffLineKind::Del => '-',
+        };
+        out.push(tag);
+        out.push_str(&l.text);
+        out.push('\n');
+    }
+    out
+}
+
+/// Parses one block into the diff component's per-file documents. Returns an
+/// empty list when the generated patch cannot be parsed (should not happen
+/// for a block built by [`blocks_of`]).
+pub fn parse_block(block: &DiffBlock) -> Vec<DiffFile> {
+    // `truncated_hunks`: a block cut at the 20k character cap still shows
+    // every row that arrived.
+    DiffFile::parse_with(
+        &patch_of(block),
+        DiffParseOptions::new().truncated_hunks(true),
+    )
+    .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -343,28 +409,68 @@ mod tests {
         assert_eq!(rows[4].new_no, Some(4));
     }
 
-    // Req 2.1: the split pairing runs dels left / adds right, padded.
+    // Req 2.1: split mode pairs each changed run old-left / new-right, so a
+    // run occupies max(dels, adds) rows; context lines occupy one each.
     #[test]
-    fn split_pairs_align_runs_side_by_side() {
+    fn split_row_count_counts_paired_changed_rows() {
         let (rows, _) = unified("a\nb\nc\nd", "a\nx\ny\nd");
-        let pairs = split_pairs(&rows);
-        // Context(a,a), (Del b, Add x), (Del c, Add y), Context(d,d) — the
-        // DP may interleave Del/Add rows, but the pairing groups the RUN by
-        // kind, so both dels meet both adds.
-        assert_eq!(pairs.len(), 4);
-        assert_eq!(pairs[0].0.as_ref().unwrap().text, "a");
-        assert_eq!(pairs[0].1.as_ref().unwrap().text, "a");
-        assert_eq!(pairs[1].0.as_ref().unwrap().text, "b");
-        assert_eq!(pairs[1].1.as_ref().unwrap().text, "x");
-        assert_eq!(pairs[2].0.as_ref().unwrap().text, "c");
-        assert_eq!(pairs[2].1.as_ref().unwrap().text, "y");
-        assert_eq!(pairs[3].0.as_ref().unwrap().text, "d");
-        // A longer add run pads the old side with None.
+        // Context a, two changed pairs (b/x, c/y), Context d.
+        assert_eq!(split_row_count(&rows), 4);
         let (rows, _) = unified("a", "a\np\nq\nr");
-        let pairs = split_pairs(&rows);
-        // Context(a,a), (None,p), (None,q), (None,r).
-        assert_eq!(pairs.len(), 4);
-        assert!(pairs[1].0.is_none());
-        assert_eq!(pairs[3].1.as_ref().unwrap().text, "r");
+        // Context a, three adds paired against missing old lines.
+        assert_eq!(split_row_count(&rows), 4);
+    }
+
+    #[test]
+    fn patch_of_round_trips_through_the_diff_parser() {
+        let block = DiffBlock {
+            path: "src/a.rs".to_string(),
+            lines: unified("a\nb\nc", "a\nx\nc").0,
+            truncated: false,
+            created: false,
+        };
+        let files = parse_block(&block);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path().as_ref(), "src/a.rs");
+        assert_eq!(files[0].additions(), 1);
+        assert_eq!(files[0].deletions(), 1);
+    }
+
+    #[test]
+    fn created_and_empty_blocks_parse_as_expected() {
+        let created = DiffBlock {
+            path: "new.txt".to_string(),
+            lines: unified("", "fresh\n").0,
+            truncated: false,
+            created: true,
+        };
+        let files = parse_block(&created);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path().as_ref(), "new.txt");
+        assert_eq!(files[0].original_path(), None);
+        assert_eq!(files[0].additions(), 1);
+
+        let empty = DiffBlock {
+            path: "empty.txt".to_string(),
+            lines: Vec::new(),
+            truncated: false,
+            created: false,
+        };
+        let files = parse_block(&empty);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path().as_ref(), "empty.txt");
+    }
+
+    #[test]
+    fn patch_quotes_awkward_paths() {
+        let block = DiffBlock {
+            path: "odd \"name\"\tfile.txt".to_string(),
+            lines: unified("a", "b").0,
+            truncated: false,
+            created: false,
+        };
+        let files = parse_block(&block);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path().as_ref(), "odd \"name\"\tfile.txt");
     }
 }
