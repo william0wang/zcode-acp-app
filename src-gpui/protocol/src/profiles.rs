@@ -68,21 +68,29 @@ impl ServerBook {
 }
 
 /// The app's config directory — the one directory every desktop-side
-/// persisted file lives in (`$XDG_CONFIG_HOME/zcode-acp-remote` or
-/// `~/.config/zcode-acp-remote`): the server book here, plus the app
-/// layer's pending-queue and UI-preference files beside it.
+/// persisted file lives in (`$XDG_CONFIG_HOME/zcode-acp-remote`,
+/// `~/.config/zcode-acp-remote`, or `%APPDATA%\zcode-acp-remote` on
+/// Windows): the server book here, plus the app layer's pending-queue and
+/// UI-preference files beside it.
 pub fn config_dir() -> PathBuf {
     let base = std::env::var("XDG_CONFIG_HOME")
         .ok()
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
-            std::env::var("HOME")
+            std::env::var("APPDATA")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            let home_key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+            std::env::var(home_key)
                 .ok()
                 .filter(|v| !v.is_empty())
                 .map(|home| PathBuf::from(home).join(".config"))
         })
-        .expect("neither XDG_CONFIG_HOME nor HOME is set");
+        .expect("neither XDG_CONFIG_HOME, APPDATA nor HOME/USERPROFILE is set");
     base.join("zcode-acp-remote")
 }
 

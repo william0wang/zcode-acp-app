@@ -376,6 +376,15 @@ pub fn default_install_dirs(env: &BootstrapEnv) -> Vec<PathBuf> {
 /// background runtime, never the UI thread. Failure is silent — the
 /// inherited environment remains the fallback.
 pub fn login_shell_path(env: &BootstrapEnv, timeout: Duration) -> Option<String> {
+    // Windows GUI processes inherit the full user environment; there is no
+    // login-shell rc file to probe (and `/bin/zsh` does not exist).
+    #[cfg(windows)]
+    {
+        let _ = (env, timeout);
+        return None;
+    }
+    #[cfg(not(windows))]
+    {
     let shell = env
         .shell
         .as_deref()
@@ -407,6 +416,7 @@ pub fn login_shell_path(env: &BootstrapEnv, timeout: Duration) -> Option<String>
     let output = wait_with_timeout(child, timeout)?;
     let path = String::from_utf8_lossy(&output).trim().to_owned();
     (!path.is_empty()).then_some(path)
+    }
 }
 
 /// Run a probe child to completion, bounded by `timeout`, and return its
@@ -461,9 +471,17 @@ pub fn install_dirs_with_login_shell(env: &BootstrapEnv, timeout: Duration) -> V
 }
 
 /// Find the dispatcher bin inside an explicit dir list; first hit wins.
+/// On Windows npm installs a `.cmd` shim (`zcode-acp.cmd`), so that suffix
+/// is probed beside the bare name.
 pub fn find_server_install_in(dirs: &[PathBuf]) -> Option<ServerInstall> {
     dirs.iter()
-        .map(|dir| dir.join(HUB_BIN_NAME))
+        .flat_map(|dir| {
+            let mut names = vec![dir.join(HUB_BIN_NAME)];
+            if cfg!(windows) {
+                names.push(dir.join(format!("{HUB_BIN_NAME}.cmd")));
+            }
+            names
+        })
         .find(|bin| bin.is_file())
         .map(|bin| ServerInstall { bin })
 }

@@ -485,7 +485,8 @@ fn apply_busy_shim(cmd: &mut CommandBuilder, shell: &str) {
             // unset — the common case; keep empty-var noise out of the env).
             let orig = std::env::var("ZDOTDIR").unwrap_or_default();
             let orig = if orig.is_empty() {
-                std::env::var("HOME").unwrap_or_default()
+                let home_key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+                std::env::var(home_key).unwrap_or_default()
             } else {
                 orig
             };
@@ -517,7 +518,16 @@ pub(crate) fn spawn_dock(
     cx: &mut Context<Workbench>,
 ) -> Result<(TerminalDock, RemotePaneTap), String> {
     let theme = cx.theme().clone();
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string())
+            } else {
+                "/bin/sh".to_string()
+            }
+        });
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: 24,

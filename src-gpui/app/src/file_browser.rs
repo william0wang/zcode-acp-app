@@ -164,11 +164,17 @@ pub fn is_loopback_hub(hub_url: &str) -> bool {
 }
 
 /// F2: reveal one of the hub machine's directories in the platform file
-/// manager (`open` on macOS, `xdg-open` elsewhere) — the desktop equivalent
-/// of the TS `openLocalPath(abs, false)` invoke. Spawned detached; a
-/// non-zero exit is not waited for.
+/// manager (`open` on macOS, `explorer` on Windows, `xdg-open` elsewhere) —
+/// the desktop equivalent of the TS `openLocalPath(abs, false)` invoke.
+/// Spawned detached; a non-zero exit is not waited for.
 pub fn open_in_file_manager(abs: &str) -> Result<(), String> {
-    let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(target_os = "windows") {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
     std::process::Command::new(program)
         .arg(abs)
         .spawn()
@@ -178,17 +184,36 @@ pub fn open_in_file_manager(abs: &str) -> Result<(), String> {
 
 /// Open one local FILE with the OS default application (the mobile
 /// viewer-header affordance, `open_local_path` reveal=false), or reveal it
-/// in the file manager (`open -R` on macOS). argv only, never a shell.
+/// in the file manager (`open -R` on macOS, `explorer /select,` on Windows).
+/// argv only, never a shell.
 pub fn open_local_path(abs: &str, reveal: bool) -> Result<(), String> {
-    let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
-    let mut cmd = std::process::Command::new(program);
-    if reveal && cfg!(target_os = "macos") {
-        cmd.arg("-R");
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = if reveal {
+            let mut cmd = std::process::Command::new("explorer");
+            cmd.arg(format!("/select,{abs}"));
+            cmd
+        } else {
+            let mut cmd = std::process::Command::new("cmd");
+            cmd.args(["/C", "start", "", abs]);
+            cmd
+        };
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("open path: {e}"))
     }
-    cmd.arg(abs)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("{program}: {e}"))
+    #[cfg(not(target_os = "windows"))]
+    {
+        let program = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        let mut cmd = std::process::Command::new(program);
+        if reveal && cfg!(target_os = "macos") {
+            cmd.arg("-R");
+        }
+        cmd.arg(abs)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("{program}: {e}"))
+    }
 }
 
 /// The absolute machine path of one browsed directory — the listing's root
@@ -243,11 +268,18 @@ fn zed_bundle_present(dirs: impl IntoIterator<Item = std::path::PathBuf>) -> boo
 /// Open one local path — a FILE or a DIRECTORY — in Zed. `open -a Zed`
 /// asks LaunchServices to hand the path to Zed, which opens a directory as a
 /// workspace and a file as the buffer, so the two affordances share one
-/// call. argv only, never a shell.
+/// call. On other platforms the `zed` CLI is invoked directly. argv only,
+/// never a shell.
 pub fn open_in_zed(abs: &str) -> Result<(), String> {
-    std::process::Command::new("open")
-        .args(["-a", "Zed"])
-        .arg(abs)
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut cmd = std::process::Command::new("open");
+        cmd.args(["-a", "Zed"]);
+        cmd
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut cmd = std::process::Command::new("zed");
+    cmd.arg(abs)
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("Zed: {e}"))
