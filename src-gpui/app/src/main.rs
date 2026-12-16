@@ -16,6 +16,9 @@
 
 // `#[gpui_kit::test]` (gpui::test) nests deeply enough to need this.
 #![recursion_limit = "256"]
+// Release builds on Windows are a GUI app: no console window pops up when the
+// bridge launcher or Explorer starts ZCode-acp.exe (same as src-tauri).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod approval_card;
 mod background_detail_dialog;
