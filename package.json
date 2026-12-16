@@ -25,6 +25,8 @@
     "build:android": "bash scripts/build-android.sh",
     "build:android:debug": "bash scripts/build-android.sh --debug",
     "build:macos": "bash scripts/build-macos-gpui.sh",
+    "build:linux": "bash scripts/build-linux-gpui.sh",
+    "build:windows": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows-gpui.ps1",
     "deploy:web": "bash scripts/deploy-web.sh",
     "release": "bash scripts/release.sh"
   },
