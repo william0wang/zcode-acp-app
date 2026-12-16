@@ -980,6 +980,7 @@
     "sourceUnstaged": "Unstaged",
     "sourceCommits": "Commits",
     "wrap": "Wrap long lines",
+    "ignoreWhitespace": "Ignore whitespace changes",
     "expand": "Expand to full window",
     "prevChange": "Previous change",
     "nextChange": "Next change",

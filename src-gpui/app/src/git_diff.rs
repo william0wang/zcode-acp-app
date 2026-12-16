@@ -84,26 +84,36 @@ pub fn parse_patch(patch: &str) -> Result<Vec<DiffFile>, GitDiffError> {
 }
 
 /// Reads the patch for `source` in the workspace. Returns `Ok("")` for a
-/// clean work tree or an empty commit diff.
-pub fn read_patch(dir: &str, source: &GitDiffSource) -> Result<String, GitDiffError> {
+/// clean work tree or an empty commit diff. `ignore_whitespace` passes
+/// `-w` to git, dropping changes that only differ in whitespace.
+pub fn read_patch(
+    dir: &str,
+    source: &GitDiffSource,
+    ignore_whitespace: bool,
+) -> Result<String, GitDiffError> {
     let toplevel = repo_toplevel(dir)?;
+    let whitespace = if ignore_whitespace { Some("-w") } else { None };
     let patch = match source {
-        GitDiffSource::Worktree => read_worktree_patch(dir, &toplevel)?,
-        GitDiffSource::Staged => git_diff(dir, &["--cached", "--"])?,
-        GitDiffSource::Unstaged => git_diff(dir, &[])?,
-        GitDiffSource::Commit(hash) => git_output(
-            dir,
-            &[
+        GitDiffSource::Worktree => read_worktree_patch(dir, &toplevel, ignore_whitespace)?,
+        GitDiffSource::Staged => git_diff(dir, &["--cached", "--"], ignore_whitespace)?,
+        GitDiffSource::Unstaged => git_diff(dir, &[], ignore_whitespace)?,
+        GitDiffSource::Commit(hash) => {
+            let mut args = vec![
                 "show",
                 "--no-color",
                 "--no-ext-diff",
                 "--first-parent",
                 "--format=",
-                &format!("--unified={DIFF_CONTEXT_LINES}"),
-                hash.as_str(),
-                "--",
-            ],
-        )?,
+            ];
+            if let Some(flag) = whitespace {
+                args.push(flag);
+            }
+            let unified = format!("--unified={DIFF_CONTEXT_LINES}");
+            args.push(&unified);
+            args.push(hash.as_str());
+            args.push("--");
+            git_output(dir, &args)?
+        }
     };
     Ok(cap_patch(patch))
 }
@@ -154,17 +164,21 @@ fn repo_toplevel(dir: &str) -> Result<String, GitDiffError> {
 }
 
 /// Uncommitted changes (tracked + untracked) as one unified patch.
-fn read_worktree_patch(dir: &str, toplevel: &str) -> Result<String, GitDiffError> {
+fn read_worktree_patch(
+    dir: &str,
+    toplevel: &str,
+    ignore_whitespace: bool,
+) -> Result<String, GitDiffError> {
     let mut patch = String::new();
 
     // Tracked changes: staged + unstaged against HEAD. An unborn HEAD (a
     // fresh repo with no commit) fails the HEAD diff; fall back to the index
     // and work tree diffs.
-    let tracked = match git_diff(dir, &["HEAD", "--"]) {
+    let tracked = match git_diff(dir, &["HEAD", "--"], ignore_whitespace) {
         Ok(text) => text,
         Err(GitDiffError::Failed(_)) if !has_head(dir) => {
-            let mut text = git_diff(dir, &["--cached", "--"])?;
-            text.push_str(&git_diff(dir, &[])?);
+            let mut text = git_diff(dir, &["--cached", "--"], ignore_whitespace)?;
+            text.push_str(&git_diff(dir, &[], ignore_whitespace)?);
             text
         }
         Err(e) => return Err(e),
@@ -186,7 +200,7 @@ fn read_worktree_patch(dir: &str, toplevel: &str) -> Result<String, GitDiffError
         if too_big {
             continue;
         }
-        if let Some(text) = no_index_diff(toplevel, rel) {
+        if let Some(text) = no_index_diff(toplevel, rel, ignore_whitespace) {
             if patch.len() + text.len() > MAX_PATCH_BYTES {
                 break;
             }
@@ -221,7 +235,7 @@ fn has_head(dir: &str) -> bool {
     git_status(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_some()
 }
 
-fn git_diff(dir: &str, tail: &[&str]) -> Result<String, GitDiffError> {
+fn git_diff(dir: &str, tail: &[&str], ignore_whitespace: bool) -> Result<String, GitDiffError> {
     let unified = format!("--unified={DIFF_CONTEXT_LINES}");
     let mut args = vec![
         "-c",
@@ -231,29 +245,33 @@ fn git_diff(dir: &str, tail: &[&str]) -> Result<String, GitDiffError> {
         "diff",
         "--no-color",
         "--no-ext-diff",
-        unified.as_str(),
     ];
+    if ignore_whitespace {
+        args.push("-w");
+    }
+    args.push(unified.as_str());
     args.extend_from_slice(tail);
     git_output(dir, &args)
 }
 
-fn no_index_diff(toplevel: &str, rel: &str) -> Option<String> {
+fn no_index_diff(toplevel: &str, rel: &str, ignore_whitespace: bool) -> Option<String> {
+    let mut args = vec![
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "diff.ignore-space-change=",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+    ];
+    if ignore_whitespace {
+        args.push("-w");
+    }
+    args.extend_from_slice(&["--no-index", "--", "/dev/null", rel]);
     let status = Command::new("git")
         .arg("-C")
         .arg(toplevel)
-        .args([
-            "-c",
-            "core.pager=cat",
-            "-c",
-            "diff.ignore-space-change=",
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-index",
-            "--",
-            "/dev/null",
-            rel,
-        ])
+        .args(args)
         .output()
         .ok()?;
     // 1 = files differ (the normal case); 0 would mean identical/empty.
@@ -344,7 +362,7 @@ mod tests {
     }
 
     fn patch(dir: &PathBuf, source: GitDiffSource) -> String {
-        read_patch(dir.to_str().unwrap(), &source).unwrap()
+        read_patch(dir.to_str().unwrap(), &source, false).unwrap()
     }
 
     #[test]
@@ -354,7 +372,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(
-            read_patch(dir.to_str().unwrap(), &GitDiffSource::Worktree),
+            read_patch(dir.to_str().unwrap(), &GitDiffSource::Worktree, false),
             Err(GitDiffError::NotRepo)
         );
         assert_eq!(
@@ -493,6 +511,28 @@ mod tests {
         // them so the component can fold them.
         assert!(patch.contains(" line 1"), "{patch}");
         assert!(patch.contains(" line 60"), "{patch}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ignore_whitespace_hides_whitespace_only_changes() {
+        let dir = temp_repo();
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        git(&dir, &["add", "a.txt"]);
+        commit(&dir, "init");
+        // Only whitespace differs on the first line; the added line is real.
+        std::fs::write(dir.join("a.txt"), "one  \ntwo\nthree\n").unwrap();
+
+        let plain = patch(&dir, GitDiffSource::Worktree);
+        assert!(plain.contains("-one\n+one  "), "{plain}");
+        let ignored = read_patch(dir.to_str().unwrap(), &GitDiffSource::Worktree, true).unwrap();
+        assert!(!ignored.contains("+one  "), "{ignored}");
+        assert!(ignored.contains("+three"), "{ignored}");
+
+        // A whitespace-only edit leaves nothing to show.
+        std::fs::write(dir.join("a.txt"), "one   \ntwo\n").unwrap();
+        let ignored = read_patch(dir.to_str().unwrap(), &GitDiffSource::Worktree, true).unwrap();
+        assert_eq!(ignored, "");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

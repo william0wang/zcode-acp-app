@@ -324,6 +324,8 @@ pub struct Workbench {
     /// Soft-wrap long diff lines. On by default: the right panel is narrow
     /// and horizontal scrolling hides most of a line.
     git_wrap: bool,
+    /// Ignore whitespace-only changes in the Git page (`git diff -w`).
+    git_ignore_whitespace: bool,
     /// The Git page expanded over the whole workbench (view-local; the same
     /// retained `DiffState` is reused so folds, scroll and mode carry over).
     git_expanded: bool,
@@ -1947,6 +1949,7 @@ impl Workbench {
             git_source: GitDiffSource::Worktree,
             git_commits: Vec::new(),
             git_wrap: true,
+            git_ignore_whitespace: false,
             git_expanded: false,
             tab_terminals: std::collections::HashMap::new(),
             remote_panes: std::collections::HashMap::new(),
@@ -2365,6 +2368,13 @@ impl Workbench {
         cx.notify();
     }
 
+    /// Toggles whitespace-insensitive reading (`git diff -w`) and re-reads
+    /// the current slice.
+    pub(crate) fn toggle_git_ignore_whitespace(&mut self, cx: &mut Context<Self>) {
+        self.git_ignore_whitespace = !self.git_ignore_whitespace;
+        self.refresh_git_diff(cx);
+    }
+
     /// Expands the Git page over the whole workbench or collapses it back
     /// into the right panel.
     pub(crate) fn toggle_git_expanded(&mut self, cx: &mut Context<Self>) {
@@ -2389,12 +2399,13 @@ impl Workbench {
             return;
         };
         let source = self.git_source.clone();
+        let ignore_whitespace = self.git_ignore_whitespace;
         self.git_diff_workspace = Some(dir.clone());
         self.git_diff_loading = true;
         self.git_diff_error = None;
         cx.notify();
         let load = cx.background_executor().spawn(async move {
-            let patch = crate::git_diff::read_patch(&dir, &source);
+            let patch = crate::git_diff::read_patch(&dir, &source, ignore_whitespace);
             let commits = crate::git_diff::list_commits(&dir, crate::git_diff::MAX_COMMITS);
             (patch, commits)
         });
@@ -5393,6 +5404,7 @@ impl Workbench {
         let wb_split = cx.entity();
         let diff_for_split = self.git_diff.clone();
         let wb_wrap = cx.entity();
+        let wb_ignore_ws = cx.entity();
         let wb_expand = cx.entity();
         let wb_source = cx.entity();
         let diff_next = self.git_diff.clone();
@@ -5479,6 +5491,19 @@ impl Workbench {
                     .toggled(self.git_wrap)
                     .on_click(move |_, _, cx| {
                         wb_wrap.update(cx, |this, cx| this.toggle_git_wrap(cx));
+                    }),
+            )
+            .child(
+                Button::new("git-ignore-whitespace")
+                    .ghost()
+                    .xsmall()
+                    .icon(KitIconName::Space)
+                    .tooltip(t!("git.ignoreWhitespace"))
+                    .when(self.git_ignore_whitespace, |b| b.selected(true))
+                    .toggled(self.git_ignore_whitespace)
+                    .on_click(move |_, _, cx| {
+                        wb_ignore_ws
+                            .update(cx, |this, cx| this.toggle_git_ignore_whitespace(cx));
                     }),
             )
             .child(
@@ -16458,4 +16483,118 @@ mod ui_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The Git page's ignore-whitespace toggle re-reads the diff with `git
+    /// diff -w`: a whitespace-only edit disappears while the real change
+    /// remains, and toggling back restores it.
+    #[gpui_kit::test]
+    fn git_page_ignore_whitespace_toggle_reloads_the_slice(cx: &mut TestAppContext) {
+        use crate::ui_prefs::FontScale;
+        use std::process::Command;
+
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+            crate::apply_quiet_dark(cx);
+            cx.set_reduce_motion(true);
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "zcode-acp-git-ignore-ws-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?} failed"
+            );
+        };
+        run(&["init", "-q"]);
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+        // Whitespace-only edit on `one` plus a real new line.
+        std::fs::write(dir.join("a.txt"), "one  \ntwo\nthree\n").unwrap();
+
+        let mut snap = connected_snapshot();
+        let mut view = active_view(TabPhase::Connected);
+        view.fs_capable = true;
+        snap.active = Some(view);
+        snap.tabs[0].workspace = Some(dir.to_string_lossy().into_owned());
+        let (handle, wb, _rt) = open(cx, snap, 1200.);
+        let id = |name: &str| gpui_kit::SharedString::from(name.to_string());
+
+        let pump = |cx: &mut TestAppContext| {
+            for _ in 0..20 {
+                cx.run_until_parked();
+                cx.update_window(handle.into(), |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                })
+                .unwrap();
+                if cx.update(|cx| !wb.read(cx).git_diff_loading) {
+                    break;
+                }
+            }
+        };
+
+        wb.update(cx, |wb, cx| {
+            wb.session_panel_open = true;
+            wb.set_font_scale(FontScale::Medium, cx);
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.click(id("session-panel-page-git"), cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        pump(cx);
+
+        // Default: the whitespace edit is a visible change (2 lines changed).
+        cx.update(|cx| {
+            let wb_ref = wb.read(cx);
+            assert!(!wb_ref.git_ignore_whitespace);
+            assert_eq!(wb_ref.git_diff.read(cx).files().len(), 1);
+        });
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click(id("git-ignore-whitespace"), cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        pump(cx);
+        cx.update(|cx| {
+            let wb_ref = wb.read(cx);
+            assert!(wb_ref.git_ignore_whitespace);
+            // The file still shows (it has a real addition) but the
+            // whitespace-only edit is gone: one addition, no deletion.
+            let files = wb_ref.git_diff.read(cx).files();
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].additions(), 1);
+            assert_eq!(files[0].deletions(), 0);
+        });
+
+        // Toggling back restores the whitespace edit.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click(id("git-ignore-whitespace"), cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        pump(cx);
+        cx.update(|cx| {
+            let wb_ref = wb.read(cx);
+            assert!(!wb_ref.git_ignore_whitespace);
+            let files = wb_ref.git_diff.read(cx).files();
+            assert_eq!(files[0].additions(), 2);
+            assert_eq!(files[0].deletions(), 1);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

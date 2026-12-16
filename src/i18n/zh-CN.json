@@ -980,6 +980,7 @@
     "sourceUnstaged": "未暂存",
     "sourceCommits": "提交记录",
     "wrap": "自动换行",
+    "ignoreWhitespace": "忽略空白改动",
     "expand": "全窗口展开",
     "prevChange": "上一个变更",
     "nextChange": "下一个变更",
