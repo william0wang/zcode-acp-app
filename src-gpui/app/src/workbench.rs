@@ -2339,6 +2339,10 @@ impl Workbench {
         if self.session_panel_open {
             self.seed_files_panel();
             if self.session_panel_page == SessionPanelPage::Git {
+                // Reopening the Git page starts back on the default
+                // (worktree) slice instead of the commit/slice picked last
+                // time, which may not exist in the current repo.
+                self.git_source = GitDiffSource::Worktree;
                 self.refresh_git_diff(cx);
             }
         } else {
@@ -2440,9 +2444,12 @@ impl Workbench {
     }
 
     /// Refreshes the Git page when the workspace it displays is not the one
-    /// last read (a session switch under the open page).
+    /// last read (a session switch under the open page). A selected commit
+    /// belongs to the previous repo, so the new workspace starts on the
+    /// default slice.
     fn ensure_git_diff(&mut self, cx: &mut Context<Self>) {
         if self.git_workspace() != self.git_diff_workspace {
+            self.git_source = GitDiffSource::Worktree;
             self.refresh_git_diff(cx);
         }
     }
@@ -5287,6 +5294,9 @@ impl Workbench {
                     if this.session_panel_page != page {
                         this.session_panel_page = page;
                         if page == SessionPanelPage::Git {
+                            // Entering the Git page starts on the default
+                            // worktree slice.
+                            this.git_source = GitDiffSource::Worktree;
                             this.refresh_git_diff(cx);
                         } else {
                             this.git_expanded = false;
@@ -16600,5 +16610,153 @@ mod ui_tests {
             assert_eq!(files[0].deletions(), 0);
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Closing and reopening the Git page, leaving and re-entering it, or
+    /// switching to another project starts on the default worktree slice —
+    /// a previously selected commit belongs to the old repo and would fail
+    /// with "bad revision" in the new one.
+    #[gpui_kit::test]
+    fn git_page_resets_the_source_to_worktree_on_reopen_and_project_switch(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::git_diff::GitDiffSource;
+        use crate::runtime::RuntimeEvent;
+        use crate::ui_prefs::FontScale;
+        use std::process::Command;
+
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+            crate::apply_quiet_dark(cx);
+            cx.set_reduce_motion(true);
+        });
+
+        let mk_repo = |tag: &str| {
+            let dir = std::env::temp_dir().join(format!(
+                "zcode-acp-git-reset-{tag}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let run = |args: &[&str]| {
+                assert!(
+                    Command::new("git")
+                        .arg("-C")
+                        .arg(&dir)
+                        .args(args)
+                        .status()
+                        .unwrap()
+                        .success(),
+                    "git {args:?} failed"
+                );
+            };
+            run(&["init", "-q"]);
+            std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+            run(&["add", "a.txt"]);
+            run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "first"]);
+            std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+            run(&["add", "a.txt"]);
+            run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "second"]);
+            // An uncommitted edit so the worktree slice is non-empty.
+            std::fs::write(dir.join("a.txt"), "one\ntwo\nworktree\n").unwrap();
+            dir
+        };
+        let dir_a = mk_repo("a");
+        let dir_b = mk_repo("b");
+
+        let mut snap = connected_snapshot();
+        let mut view = active_view(TabPhase::Connected);
+        view.fs_capable = true;
+        snap.active = Some(view);
+        snap.tabs[0].workspace = Some(dir_a.to_string_lossy().into_owned());
+        let (handle, wb, _rt) = open(cx, snap.clone(), 1200.);
+        let id = |name: &str| gpui_kit::SharedString::from(name.to_string());
+
+        let pump = |cx: &mut TestAppContext| {
+            for _ in 0..20 {
+                cx.run_until_parked();
+                cx.update_window(handle.into(), |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                })
+                .unwrap();
+                if cx.update(|cx| !wb.read(cx).git_diff_loading) {
+                    break;
+                }
+            }
+        };
+
+        wb.update(cx, |wb, cx| {
+            wb.session_panel_open = true;
+            wb.set_font_scale(FontScale::Medium, cx);
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.click(id("session-panel-page-git"), cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        pump(cx);
+
+        let pick_commit = |cx: &mut TestAppContext| {
+            wb.update(cx, |wb, cx| {
+                let hash = wb.git_commits[0].hash.clone();
+                wb.select_git_source(GitDiffSource::Commit(hash), cx);
+            });
+            pump(cx);
+            cx.update(|cx| {
+                assert!(matches!(
+                    wb.read(cx).git_source,
+                    GitDiffSource::Commit(_)
+                ));
+            });
+        };
+
+        // Close and reopen the panel: the source is back on worktree.
+        pick_commit(cx);
+        wb.update(cx, |wb, cx| wb.toggle_session_panel(cx));
+        wb.update(cx, |wb, cx| wb.toggle_session_panel(cx));
+        pump(cx);
+        cx.update(|cx| {
+            assert_eq!(wb.read(cx).git_source, GitDiffSource::Worktree);
+            assert!(wb.read(cx).git_diff_error.is_none());
+        });
+
+        // Leave the Git page and come back: worktree again.
+        pick_commit(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click(id("session-panel-page-files"), cx);
+            window.draw(cx).clear(cx);
+            window.click(id("session-panel-page-git"), cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        pump(cx);
+        cx.update(|cx| {
+            assert_eq!(wb.read(cx).git_source, GitDiffSource::Worktree);
+        });
+
+        // Switch the project under the open Git page: worktree again and no
+        // "bad revision" error from the old repo's selected commit.
+        pick_commit(cx);
+        let mut switched = snap.clone();
+        switched.tabs[0].workspace = Some(dir_b.to_string_lossy().into_owned());
+        wb.update(cx, |wb, cx| {
+            wb.on_runtime_event(RuntimeEvent::Snapshot(switched), cx);
+        });
+        pump(cx);
+        cx.update(|cx| {
+            let wb_ref = wb.read(cx);
+            assert_eq!(wb_ref.git_source, GitDiffSource::Worktree);
+            assert!(
+                wb_ref.git_diff_error.is_none(),
+                "project switch must not carry the old commit: {:?}",
+                wb_ref.git_diff_error
+            );
+            assert_eq!(wb_ref.git_diff.read(cx).files().len(), 1);
+        });
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 }
