@@ -15,7 +15,7 @@
 
 | 形态 | 技术栈 | 运行环境 |
 | --- | --- | --- |
-| **桌面工作台**（`src-gpui/`） | 原生 Rust，gpui-kit | macOS（未签名 `.app`） |
+| **桌面工作台**（`src-gpui/`） | 原生 Rust，gpui-kit | macOS（未签名 `.app`）、Linux、Windows |
 | **Android**（`src/` + `src-tauri/`） | Tauri 2 + React + TypeScript | Android APK |
 | **Web**（同一份 `src/`） | 纯 SPA，不使用 Tauri API | 任意浏览器 |
 
@@ -108,15 +108,25 @@ Release 构建使用 `.signing/` 目录下的密钥签名（已 gitignore；请�
 ## 桌面工作台
 
 ```bash
-./scripts/build-macos-gpui.sh   # 或：pnpm build:macos -> dist/ZCode-acp.app
+./scripts/build-macos-gpui.sh          # 或：pnpm build:macos -> dist/ZCode-acp.app
+./scripts/build-linux-gpui.sh          # 或：pnpm build:linux -> dist/ZCode-acp
+./scripts/build-windows-gpui.ps1       # 或：pnpm build:windows -> dist\ZCode-acp.exe
 ```
 
 原生 gpui 工作台是唯一的桌面客户端——旧的 Tauri WebView 外壳构建已移除
-（Tauri 树只构建 Android 应用）。默认未签名（无 Developer ID / 公证）：在构建机
-上直接可用；拷到其他机器需绕过 Gatekeeper（右键 → 打开）。可选：在
+（Tauri 树只构建 Android 应用）。macOS 默认未签名（无 Developer ID / 公证）：
+在构建机上直接可用；拷到其他机器需绕过 Gatekeeper（右键 → 打开）。可选：在
 `.signing/macos.properties`（已 gitignore，与 Android 密钥同目录）里写一行
 `identity=<代码签名身份>`，会用你自己钥匙串里的证书签名，macOS 的目录授权
 （下载等）在重新构建后得以保留。
+
+把产物安装到 bridge CLI（`zcode-acp` 裸调用）查找的位置——macOS：
+`/Applications/ZCode-acp.app` 或 `~/Applications/ZCode-acp.app`；Linux：
+`~/.local/bin/ZCode-acp`、`/usr/local/bin/ZCode-acp` 或
+`/opt/ZCode-acp/ZCode-acp`；Windows：`%LOCALAPPDATA%\Programs\ZCode ACP\ZCode-acp.exe`
+或 `%ProgramFiles%\ZCode ACP\ZCode-acp.exe`；也可以用 `ZCODE_ACP_APP_PATH` 指定。
+Linux 构建需要 `pkg-config`、`libxkbcommon`、`fontconfig` 开发包（缺失时脚本会打印
+发行版包名）；Windows 构建使用 MSVC Rust 工具链。
 
 ## 独立 Web 部署
 

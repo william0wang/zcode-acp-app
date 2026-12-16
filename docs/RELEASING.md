@@ -9,14 +9,18 @@ deploy; anyone who wants the web build hosts it themselves (see the README).
 ## Desktop workbench
 
 No release pipeline. `scripts/build-macos-gpui.sh` builds
-`dist/ZCode-acp.app` from the version in `src-gpui/Cargo.toml`
-(`[workspace.package].version`), which follows the repo's main version — bump
-it in the same commit as the other carriers when cutting a release so the two
-lines never report different numbers. There is no tag and no upload. Signing
-is opt-in and local — a gitignored `.signing/macos.properties` naming a
-code-signing identity in the maintainer's keychain, so macOS permission grants
-survive rebuilds (see the README) — and either way the bundle runs on the
-build machine and needs a one-time right-click → Open elsewhere.
+`dist/ZCode-acp.app`, `scripts/build-linux-gpui.sh` builds `dist/ZCode-acp`
+and `scripts/build-windows-gpui.ps1` builds `dist\ZCode-acp.exe`, all from the
+version in `src-gpui/Cargo.toml` (`[workspace.package].version`), which
+follows the repo's main version — bump it in the same commit as the other
+carriers when cutting a release so the two lines never report different
+numbers. There is no tag and no upload. Signing is opt-in and local — a
+gitignored `.signing/macos.properties` naming a code-signing identity in the
+maintainer's keychain, so macOS permission grants survive rebuilds (see the
+README) — and either way the bundle runs on the build machine and needs a
+one-time right-click → Open elsewhere. Linux and Windows artifacts are plain
+executables; install them into the paths the bridge CLI probes (listed in
+`src-gpui/README.md`).
 
 ## Android
 

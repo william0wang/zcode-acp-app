@@ -23,9 +23,17 @@ pair `rust-i18n` + `sys-locale` (both already in the tree via gpui-kit's own
 dependencies): the app compiles the shared mobile/web catalogs
 (`src/i18n/*.json`, requirements §2 — same JSON, no fork) in at build time
 and picks `en` / `zh-CN` from the system locale.
-Bundle the macOS app with `scripts/build-macos-gpui.sh` (unsigned unless a
-local signing identity is configured in `.signing/`, into
-`dist/ZCode-acp.app` — the desktop product line's bundle name, no desktop
-suffix).
+Build the desktop app with `scripts/build-macos-gpui.sh`,
+`scripts/build-linux-gpui.sh` or `scripts/build-windows-gpui.ps1` (also
+`pnpm build:macos` / `build:linux` / `build:windows`). The macOS script makes
+`dist/ZCode-acp.app` (unsigned unless a local signing identity is configured
+in `.signing/`); the Linux and Windows scripts make the plain executables
+`dist/ZCode-acp` and `dist\ZCode-acp.exe` — the desktop product line's
+artifact names, no desktop suffix. Install them into the locations the bridge
+CLI (`zcode-acp-server` `src/desktop-app.ts`) probes:
+`/Applications/ZCode-acp.app` or `~/Applications/ZCode-acp.app`,
+`~/.local/bin/ZCode-acp`, `/usr/local/bin/ZCode-acp` or `/opt/ZCode-acp/ZCode-acp`,
+`%LOCALAPPDATA%\Programs\ZCode ACP\ZCode-acp.exe` or
+`%ProgramFiles%\ZCode ACP\ZCode-acp.exe`.
 Authoritative requirements: `.zcode/docs/desktop-client-requirements.md`
 (scope) and `.zcode/docs/desktop-parity-requirements.md` (feature parity).

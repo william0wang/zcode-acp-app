@@ -17,7 +17,7 @@ directory (`~/.config/zcode-acp-remote`).
 
 | Surface | Stack | Where it runs |
 | --- | --- | --- |
-| **Desktop workbench** (`src-gpui/`) | Native Rust, gpui-kit | macOS (unsigned `.app`) |
+| **Desktop workbench** (`src-gpui/`) | Native Rust, gpui-kit | macOS (unsigned `.app`), Linux, Windows |
 | **Android** (`src/` + `src-tauri/`) | Tauri 2 + React + TypeScript | Android APK |
 | **Web** (same `src/`) | Plain SPA, no Tauri APIs | Any browser |
 
@@ -126,16 +126,28 @@ after changing the design.
 ## Desktop workbench
 
 ```bash
-./scripts/build-macos-gpui.sh   # or: pnpm build:macos -> dist/ZCode-acp.app
+./scripts/build-macos-gpui.sh          # or: pnpm build:macos -> dist/ZCode-acp.app
+./scripts/build-linux-gpui.sh          # or: pnpm build:linux -> dist/ZCode-acp
+./scripts/build-windows-gpui.ps1       # or: pnpm build:windows -> dist\ZCode-acp.exe
 ```
 
 The native gpui workbench is the one desktop client — the old Tauri WebView
-shell build is retired (the Tauri tree builds the Android app). Unsigned by
-default (no Developer ID, no notarization): it runs as built on your machine;
-on another machine Gatekeeper needs a one-time right-click → Open. Optionally,
-an `identity=<code-signing identity>` line in `.signing/macos.properties`
-(gitignored, next to the Android key) signs the bundle with a certificate from
-your own keychain, so macOS permission grants (Downloads, …) survive rebuilds.
+shell build is retired (the Tauri tree builds the Android app). On macOS it is
+unsigned by default (no Developer ID, no notarization): it runs as built on
+your machine; on another machine Gatekeeper needs a one-time right-click →
+Open. Optionally, an `identity=<code-signing identity>` line in
+`.signing/macos.properties` (gitignored, next to the Android key) signs the
+bundle with a certificate from your own keychain, so macOS permission grants
+(Downloads, …) survive rebuilds.
+
+Install the artifact where the bridge CLI (`zcode-acp` bare invocation) looks
+for it — macOS: `/Applications/ZCode-acp.app` or `~/Applications/ZCode-acp.app`;
+Linux: `~/.local/bin/ZCode-acp`, `/usr/local/bin/ZCode-acp` or
+`/opt/ZCode-acp/ZCode-acp`; Windows: `%LOCALAPPDATA%\Programs\ZCode ACP\ZCode-acp.exe`
+or `%ProgramFiles%\ZCode ACP\ZCode-acp.exe`; or set `ZCODE_ACP_APP_PATH`.
+Linux builds need `pkg-config`, `libxkbcommon` and `fontconfig` development
+packages (the script prints the distro package names if they are missing);
+Windows builds use the MSVC Rust toolchain.
 
 ## Standalone web deployment
 
