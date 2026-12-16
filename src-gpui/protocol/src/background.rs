@@ -119,7 +119,10 @@ pub enum BackgroundItem {
 /// The background view of one session.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BackgroundState {
-    /// In registration order; finished items linger until dismissed.
+    /// In activation order (oldest first): a new task is appended, and a
+    /// finished subagent that resumes moves to the end because it is newly
+    /// active work. Finished items linger until dismissed. Views iterate
+    /// this backwards to show the newest first.
     pub tasks: Vec<BackgroundTask>,
     /// The latest snapshot's list: what is still live. `None` until the
     /// bridge reported one.
@@ -352,7 +355,8 @@ pub fn apply_background_update(
                 let BackgroundTask::Terminal(prev) = &tasks[i] else {
                     return None;
                 };
-                next.tasks[i] = BackgroundTask::Terminal(TerminalTask {
+                let restarted = prev.status != TaskStatus::Running;
+                let task = BackgroundTask::Terminal(TerminalTask {
                     title: title.unwrap_or_else(|| prev.title.clone()),
                     output: output.unwrap_or_else(|| prev.output.clone()),
                     status: TaskStatus::Running,
@@ -360,6 +364,13 @@ pub fn apply_background_update(
                     task_id: task_id.or(prev.task_id.clone()),
                     ..prev.clone()
                 });
+                if restarted {
+                    // Back in flight: newly active work, so newest.
+                    next.tasks.remove(i);
+                    next.tasks.push(task);
+                } else {
+                    next.tasks[i] = task;
+                }
             }
             None => next.tasks.push(BackgroundTask::Terminal(TerminalTask {
                 terminal_id: terminal_id.to_owned(),
@@ -410,14 +421,30 @@ pub fn apply_background_update(
         let prev = at.map(|i| &tasks[i]);
         let st = obj_of(rest.get("state"));
         let stop_reason = str_of(st.and_then(|s| s.get("stopReason")));
+        let meta = rest.get("_meta").and_then(|m| m.get("zcode"));
+        // The bridge's announcement of a registration or a resume replay
+        // carries capabilities; a mirror update carries only the state. A
+        // subagent that SendMessage resumed is announced again with
+        // `_meta.zcode.resumed: true` — newly active work, not a late mirror
+        // flip of the finished run.
+        let capabilities = rest.get("capabilities").filter(|c| !c.is_null());
+        let announced = capabilities.is_some()
+            || meta
+                .and_then(|m| m.get("resumed"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let revived = matches!(
+            prev,
+            Some(BackgroundTask::Subagent(p)) if p.stop_reason.is_some()
+        ) && stop_reason.is_none()
+            && announced;
         // Finished is final: the mirror stops a moment after the task's end
         // and a late phase flip must not read as the subagent working again.
         if let Some(BackgroundTask::Subagent(prev)) = prev {
-            if prev.stop_reason.is_some() && stop_reason.is_none() {
+            if prev.stop_reason.is_some() && stop_reason.is_none() && !revived {
                 return None;
             }
         }
-        let meta = rest.get("_meta").and_then(|m| m.get("zcode"));
         let title = str_of(rest.get("title"))
             .or_else(|| prev.map(|p| p.title().to_owned()))
             .unwrap_or_default();
@@ -435,7 +462,6 @@ pub fn apply_background_update(
         // The end's update carries no capabilities field: a finished subagent
         // is not cancellable. Otherwise only a registration speaks about it; a
         // mirror update (the state alone) keeps what the card had.
-        let capabilities = rest.get("capabilities").filter(|c| !c.is_null());
         let cancellable = if stop_reason.is_some() {
             false
         } else if capabilities.is_some() {
@@ -459,6 +485,12 @@ pub fn apply_background_update(
         });
         let mut next = state.clone();
         match at {
+            Some(i) if revived => {
+                // Newly active work: move to the newest end of the
+                // activation-order list so reverse iteration shows it first.
+                next.tasks.remove(i);
+                next.tasks.push(task);
+            }
             Some(i) => next.tasks[i] = task,
             None => next.tasks.push(task),
         }
@@ -506,13 +538,21 @@ pub fn apply_background_update(
         if next_status == prev.status && cancellable == prev.cancellable {
             return None;
         }
+        let restarted = prev.status != TaskStatus::Running && next_status == TaskStatus::Running;
         let mut next = state.clone();
-        next.tasks[i] = BackgroundTask::Workflow(WorkflowTask {
+        let task = BackgroundTask::Workflow(WorkflowTask {
             status: next_status,
             cancellable,
             task_id: str_of(meta.and_then(|m| m.get("taskId"))).or(prev.task_id.clone()),
             ..prev.clone()
         });
+        if restarted {
+            // Back in flight: newly active work, so newest.
+            next.tasks.remove(i);
+            next.tasks.push(task);
+        } else {
+            next.tasks[i] = task;
+        }
         return Some(next);
     }
 
@@ -785,6 +825,90 @@ mod tests {
             (Some("error"), Some("boom"), false)
         );
         assert!(apply_background_update(&s, &update(json!({ "sessionUpdate": "subagent_update", "sessionId": "child_1", "state": { "state": "running" } }))).is_none());
+    }
+
+    #[test]
+    fn a_resumed_subagent_announcement_revives_it_as_the_newest_live_task() {
+        let empty = BackgroundState::default();
+        let mut s = apply(
+            &empty,
+            json!({ "sessionUpdate": "terminal_update", "terminalId": "t1", "output": { "data": "" } }),
+        );
+        s = apply(
+            &s,
+            json!({
+                "sessionUpdate": "subagent_update",
+                "sessionId": "child_1",
+                "title": "research the parser",
+                "capabilities": { "cancel": {} },
+                "state": { "state": "running" },
+                "_meta": { "zcode": { "taskId": "agent_1" } },
+            }),
+        );
+        s = apply(
+            &s,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call_wf",
+                "status": "in_progress",
+                "capabilities": { "cancel": {} },
+                "_meta": { "zcode": { "taskId": "run_42" } },
+            }),
+        );
+        s = apply(
+            &s,
+            json!({
+                "sessionUpdate": "subagent_update",
+                "sessionId": "child_1",
+                "capabilities": null,
+                "state": { "state": "idle", "stopReason": "end_turn" },
+            }),
+        );
+        assert!(!subagent(&s, "child_1").stop_reason.is_none());
+        let done_keys: Vec<String> = s.tasks.iter().map(BackgroundTask::key).collect();
+        assert_eq!(
+            done_keys,
+            vec!["terminal:t1", "subagent:child_1", "tool_call:call_wf"]
+        );
+
+        // SendMessage resumed the subagent: the bridge announces it again
+        // with `resumed` and a running state, no stopReason. The finished
+        // run becomes live again and moves to the newest end of the list.
+        s = apply(
+            &s,
+            json!({
+                "sessionUpdate": "subagent_update",
+                "sessionId": "child_1",
+                "title": "research the parser again",
+                "capabilities": { "cancel": {} },
+                "state": { "state": "running" },
+                "_meta": { "zcode": { "taskId": "agent_1", "resumed": true } },
+            }),
+        );
+        let back = subagent(&s, "child_1");
+        assert_eq!(
+            (
+                back.stop_reason.as_deref(),
+                back.error.as_deref(),
+                back.cancellable,
+                back.state,
+                back.title.as_str()
+            ),
+            (
+                None,
+                None,
+                true,
+                TaskPhase::Running,
+                "research the parser again"
+            )
+        );
+        assert!(s.tasks.iter().all(BackgroundTask::is_live));
+        let keys: Vec<String> = s.tasks.iter().map(BackgroundTask::key).collect();
+        assert_eq!(
+            keys,
+            vec!["terminal:t1", "tool_call:call_wf", "subagent:child_1"],
+            "the revived subagent is the newest active task"
+        );
     }
 
     #[test]

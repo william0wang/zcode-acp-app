@@ -1701,8 +1701,9 @@ impl SessionCore {
 
     // ---- background work (V2) ----
 
-    /// A session's background tasks, in registration order (finished ones
-    /// linger until dismissed).
+    /// A session's background tasks, in activation order (oldest first;
+    /// finished ones linger until dismissed, and newly active work — a
+    /// resumed subagent — moves to the end).
     pub fn background_tasks(&self, session_id: &str) -> &[BackgroundTask] {
         self.background
             .get(session_id)
@@ -4456,6 +4457,66 @@ mod tests {
         let rows = core.child_transcript("child_1").expect("still held");
         assert_eq!(rows.len(), 1, "rebuilt from the replay, not appended to");
         assert_eq!(rows[0].parts.len(), 1);
+    }
+
+    #[test]
+    fn a_resumed_subagent_announcement_clears_its_old_transcript_and_returns_to_live() {
+        let mut core = connected_core();
+        let announced = |resumed: bool| {
+            bg(
+                "subagent_update",
+                json!({
+                    "sessionId": "child_1",
+                    "title": "research the parser",
+                    "capabilities": { "cancel": {} },
+                    "state": { "state": "running" },
+                    "_meta": { "zcode": { "taskId": "agent_1", if resumed { "resumed" } else { "replayed" }: true } },
+                }),
+            )
+        };
+        core.on_update(2000, "sess_1", announced(false), None);
+        core.on_update(
+            2001,
+            "child_1",
+            text_update("agent_message_chunk", Some("msg_a1"), "done"),
+            None,
+        );
+        core.flush_update_batch(2120);
+        assert_eq!(core.child_transcript("child_1").map(|r| r.len()), Some(1));
+
+        // The run ends; its transcript lingers for reading.
+        core.on_update(
+            2200,
+            "sess_1",
+            bg(
+                "subagent_update",
+                json!({ "sessionId": "child_1", "capabilities": null, "state": { "state": "idle", "stopReason": "end_turn" } }),
+            ),
+            None,
+        );
+        assert_eq!(core.background_live_count("sess_1"), 0);
+        assert_eq!(core.child_transcript("child_1").map(|r| r.len()), Some(1));
+
+        // SendMessage resumed it: the bridge re-announces with `resumed`. The
+        // task is live again and the superseded transcript is cleared for the
+        // replay that follows.
+        core.on_update(2300, "sess_1", announced(true), None);
+        assert_eq!(core.background_live_count("sess_1"), 1);
+        assert!(core.background_tasks("sess_1")[0].is_live());
+        assert!(
+            core.child_transcript("child_1").is_none(),
+            "a resumed run's opening transcript is rebuilt, not merged into the old one"
+        );
+        core.on_update(
+            2301,
+            "child_1",
+            text_update("user_message_chunk", Some("msg_u2"), "check again"),
+            None,
+        );
+        core.flush_update_batch(2420);
+        let rows = core.child_transcript("child_1").expect("rebuilt");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "msg_u2");
     }
 
     #[test]
