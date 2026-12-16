@@ -86,7 +86,7 @@ use crate::server_form::ServerForm;
 use crate::terminal_panel;
 use gpui_terminal::TerminalView;
 use crate::ui_prefs::ui_text;
-use crate::ui_tokens::diff_colors;
+use crate::ui_tokens::diff_trunc_bg;
 use crate::workflows_page::{WorkflowAmendForm, WorkflowMetaForm, WorkflowStartForm};
 use crate::zconfig_pages::ZConfigForm;
 
@@ -971,7 +971,7 @@ fn render_diff_block(
                 )))
                 .px_2()
                 .py(px(3.))
-                .bg(diff_colors().trunc_bg)
+                .bg(diff_trunc_bg())
                 .text_color(theme.warning_foreground)
                 .child(t!("chat.diffTruncated").to_string())
                 .test_support(),

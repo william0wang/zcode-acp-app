@@ -65,24 +65,10 @@ pub(crate) fn selected_bg() -> Hsla {
     c.opacity(0.08)
 }
 
-/// Diff line colors (workbench diff cards): text + row background. The
-/// former literals at workbench.rs:680-681, named once.
-pub(crate) struct DiffColors {
-    pub add_text: Hsla,
-    pub add_bg: Hsla,
-    pub del_text: Hsla,
-    pub del_bg: Hsla,
-    pub trunc_bg: Hsla,
-}
-
-pub(crate) fn diff_colors() -> DiffColors {
-    DiffColors {
-        add_text: rgb(0x6ee7b7).into(), // emerald-300
-        add_bg: rgb(0x0f2a1e).into(),
-        del_text: rgb(0xfca5a5).into(), // red-300
-        del_bg: rgb(0x33141a).into(),
-        trunc_bg: rgb(0x2a1d08).into(),
-    }
+/// Background of a truncated diff card's footer; the kit `Diff` component
+/// themes its own rows.
+pub(crate) fn diff_trunc_bg() -> Hsla {
+    rgb(0x2a1d08).into()
 }
 
 /// The categorical chart palette (TS --color-chart-1..6): workflow artifact
