@@ -968,6 +968,7 @@
     "statusWarning": "需要处理"
   },
   "git": {
+    "title": "Git 变更",
     "refresh": "刷新差异",
     "loading": "正在读取工作区…",
     "noChanges": "工作区没有未提交的改动。",
@@ -979,6 +980,7 @@
     "sourceUnstaged": "未暂存",
     "sourceCommits": "提交记录",
     "wrap": "自动换行",
+    "expand": "全窗口展开",
     "prevChange": "上一个变更",
     "nextChange": "下一个变更",
     "expandUnchanged": "展开全部行",

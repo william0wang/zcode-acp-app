@@ -968,6 +968,7 @@
     "statusWarning": "Needs attention"
   },
   "git": {
+    "title": "Git changes",
     "refresh": "Refresh diff",
     "loading": "Reading the working tree…",
     "noChanges": "No uncommitted changes.",
@@ -979,6 +980,7 @@
     "sourceUnstaged": "Unstaged",
     "sourceCommits": "Commits",
     "wrap": "Wrap long lines",
+    "expand": "Expand to full window",
     "prevChange": "Previous change",
     "nextChange": "Next change",
     "expandUnchanged": "Show all lines",
