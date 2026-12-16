@@ -324,7 +324,8 @@ pub struct Workbench {
     /// Soft-wrap long diff lines. On by default: the right panel is narrow
     /// and horizontal scrolling hides most of a line.
     git_wrap: bool,
-    /// Ignore whitespace-only changes in the Git page (`git diff -w`).
+    /// Ignore whitespace-only changes in the Git page (`git diff -w`). On by
+    /// default: pure reindentation is noise in a review pass.
     git_ignore_whitespace: bool,
     /// The Git page expanded over the whole workbench (view-local; the same
     /// retained `DiffState` is reused so folds, scroll and mode carry over).
@@ -1949,7 +1950,7 @@ impl Workbench {
             git_source: GitDiffSource::Worktree,
             git_commits: Vec::new(),
             git_wrap: true,
-            git_ignore_whitespace: false,
+            git_ignore_whitespace: true,
             git_expanded: false,
             tab_terminals: std::collections::HashMap::new(),
             remote_panes: std::collections::HashMap::new(),
@@ -16557,31 +16558,19 @@ mod ui_tests {
         .unwrap();
         pump(cx);
 
-        // Default: the whitespace edit is a visible change (2 lines changed).
-        cx.update(|cx| {
-            let wb_ref = wb.read(cx);
-            assert!(!wb_ref.git_ignore_whitespace);
-            assert_eq!(wb_ref.git_diff.read(cx).files().len(), 1);
-        });
-
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.click(id("git-ignore-whitespace"), cx);
-            window.draw(cx).clear(cx);
-        })
-        .unwrap();
-        pump(cx);
+        // Default: whitespace-only edits are ignored. The file still shows
+        // (it has a real addition) but the whitespace edit is gone: one
+        // addition, no deletion.
         cx.update(|cx| {
             let wb_ref = wb.read(cx);
             assert!(wb_ref.git_ignore_whitespace);
-            // The file still shows (it has a real addition) but the
-            // whitespace-only edit is gone: one addition, no deletion.
             let files = wb_ref.git_diff.read(cx).files();
             assert_eq!(files.len(), 1);
             assert_eq!(files[0].additions(), 1);
             assert_eq!(files[0].deletions(), 0);
         });
 
-        // Toggling back restores the whitespace edit.
+        // Turning it off restores the whitespace edit.
         cx.update_window(handle.into(), |_, window, cx| {
             window.click(id("git-ignore-whitespace"), cx);
             window.draw(cx).clear(cx);
@@ -16594,6 +16583,21 @@ mod ui_tests {
             let files = wb_ref.git_diff.read(cx).files();
             assert_eq!(files[0].additions(), 2);
             assert_eq!(files[0].deletions(), 1);
+        });
+
+        // Toggling it back hides the whitespace edit again.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click(id("git-ignore-whitespace"), cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        pump(cx);
+        cx.update(|cx| {
+            let wb_ref = wb.read(cx);
+            assert!(wb_ref.git_ignore_whitespace);
+            let files = wb_ref.git_diff.read(cx).files();
+            assert_eq!(files[0].additions(), 1);
+            assert_eq!(files[0].deletions(), 0);
         });
         let _ = std::fs::remove_dir_all(&dir);
     }
