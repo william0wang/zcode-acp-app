@@ -1,11 +1,12 @@
-//! Local git working-tree diff reader for the desktop workbench's Git page.
+//! Local git diff reader for the desktop workbench's Git page.
 //!
 //! The hub exposes no git endpoint (protocol/src/hub_client.rs), so the
-//! desktop reads the active workspace's uncommitted changes directly:
-//! `git diff HEAD` for tracked modifications (staged and unstaged), plus a
-//! `git diff --no-index /dev/null <file>` patch per untracked file (a diff
-//! with no baseline does not exist otherwise). The concatenated patch is
-//! handed to gpui-component's `DiffFile::parse`.
+//! desktop reads the active workspace's git state directly: uncommitted
+//! changes (`git diff HEAD` for tracked modifications, `--cached` and the
+//! work-tree diff for the staged / unstaged splits, plus a
+//! `git diff --no-index /dev/null <file>` patch per untracked file) and one
+//! commit's diff (`git show`). The concatenated patch is handed to
+//! gpui-component's `DiffFile::parse`.
 //!
 //! This module is pure: it runs `git` via `Command` and returns the patch
 //! text. The app layer runs it on the background executor and parses on the
@@ -22,9 +23,43 @@ const MAX_UNTRACKED_FILES: usize = 200;
 /// Untracked files larger than this are skipped: a giant new file would
 /// parse slowly and is better viewed in an editor.
 const MAX_UNTRACKED_FILE_BYTES: u64 = 1_000_000;
-/// Total untracked patch budget, so many medium files cannot add up to a
-/// huge parse on the UI thread.
-const MAX_UNTRACKED_PATCH_BYTES: usize = 2_000_000;
+/// Total patch budget, so many medium files cannot add up to a huge parse
+/// on the UI thread.
+const MAX_PATCH_BYTES: usize = 2_000_000;
+/// Cap on the recent commits the Git page lists.
+pub const MAX_COMMITS: usize = 50;
+/// Context lines requested from git. The component folds unchanged lines
+/// beyond three around each change and expands them on demand, so the patch
+/// must carry more than three: enough to scroll through, little enough that
+/// an untouched file adds no rows.
+const DIFF_CONTEXT_LINES: usize = 200;
+
+/// Which slice of history the Git page shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitDiffSource {
+    /// Uncommitted changes against HEAD: tracked modifications and untracked
+    /// files.
+    Worktree,
+    /// Staged changes: the index against HEAD (in a fresh repo with no
+    /// commit yet, the index itself).
+    Staged,
+    /// Unstaged changes: the working tree against the index, tracked files
+    /// only (untracked files belong to `Worktree`).
+    Unstaged,
+    /// One commit's diff against its first parent.
+    Commit(String),
+}
+
+/// One row of the recent-commit selector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitCommit {
+    pub hash: String,
+    pub short_hash: String,
+    pub author: String,
+    /// Seconds since the epoch (the commit's author timestamp).
+    pub timestamp: u64,
+    pub subject: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitDiffError {
@@ -48,9 +83,63 @@ pub fn parse_patch(patch: &str) -> Result<Vec<DiffFile>, GitDiffError> {
         .map_err(|e| GitDiffError::Parse(e.to_string()))
 }
 
-/// Reads the workspace's uncommitted changes (tracked + untracked) as one
-/// unified patch. Returns `Ok("")` for a clean work tree.
-pub fn read_worktree_patch(dir: &str) -> Result<String, GitDiffError> {
+/// Reads the patch for `source` in the workspace. Returns `Ok("")` for a
+/// clean work tree or an empty commit diff.
+pub fn read_patch(dir: &str, source: &GitDiffSource) -> Result<String, GitDiffError> {
+    let toplevel = repo_toplevel(dir)?;
+    let patch = match source {
+        GitDiffSource::Worktree => read_worktree_patch(dir, &toplevel)?,
+        GitDiffSource::Staged => git_diff(dir, &["--cached", "--"])?,
+        GitDiffSource::Unstaged => git_diff(dir, &[])?,
+        GitDiffSource::Commit(hash) => git_output(
+            dir,
+            &[
+                "show",
+                "--no-color",
+                "--no-ext-diff",
+                "--first-parent",
+                "--format=",
+                &format!("--unified={DIFF_CONTEXT_LINES}"),
+                hash.as_str(),
+                "--",
+            ],
+        )?,
+    };
+    Ok(cap_patch(patch))
+}
+
+/// Lists the workspace's most recent commits, newest first. A repo with no
+/// commits yet answers an empty list.
+pub fn list_commits(dir: &str, limit: usize) -> Result<Vec<GitCommit>, GitDiffError> {
+    repo_toplevel(dir)?;
+    if !has_head(dir) {
+        return Ok(Vec::new());
+    }
+    let spec = format!("-n{}", limit.max(1));
+    let text = git_output(
+        dir,
+        &["log", &spec, "--format=%H%x1f%h%x1f%an%x1f%at%x1f%s"],
+    )?;
+    Ok(text.lines().filter_map(parse_commit_line).collect())
+}
+
+fn parse_commit_line(line: &str) -> Option<GitCommit> {
+    let mut parts = line.split('\x1f');
+    let hash = parts.next()?.to_string();
+    let short_hash = parts.next()?.to_string();
+    let author = parts.next()?.to_string();
+    let timestamp = parts.next()?.parse::<u64>().ok()?;
+    let subject = parts.next().unwrap_or_default().to_string();
+    (!hash.is_empty()).then_some(GitCommit {
+        hash,
+        short_hash,
+        author,
+        timestamp,
+        subject,
+    })
+}
+
+fn repo_toplevel(dir: &str) -> Result<String, GitDiffError> {
     if dir.trim().is_empty() {
         return Err(GitDiffError::NotRepo);
     }
@@ -58,9 +147,14 @@ pub fn read_worktree_patch(dir: &str) -> Result<String, GitDiffError> {
         git_output(dir, &["rev-parse", "--show-toplevel"]).map_err(|_| GitDiffError::NotRepo)?;
     let toplevel = toplevel.trim().to_string();
     if toplevel.is_empty() {
-        return Err(GitDiffError::NotRepo);
+        Err(GitDiffError::NotRepo)
+    } else {
+        Ok(toplevel)
     }
+}
 
+/// Uncommitted changes (tracked + untracked) as one unified patch.
+fn read_worktree_patch(dir: &str, toplevel: &str) -> Result<String, GitDiffError> {
     let mut patch = String::new();
 
     // Tracked changes: staged + unstaged against HEAD. An unborn HEAD (a
@@ -79,21 +173,21 @@ pub fn read_worktree_patch(dir: &str) -> Result<String, GitDiffError> {
 
     // Untracked files: an added-file patch against /dev/null. `--no-index`
     // exits 1 when the files differ, which is the expected case.
-    let untracked = git_output(&toplevel, &["ls-files", "--others", "--exclude-standard"])?;
+    let untracked = git_output(toplevel, &["ls-files", "--others", "--exclude-standard"])?;
     let mut count = 0usize;
     for rel in untracked.lines().filter(|l| !l.is_empty()) {
         if count >= MAX_UNTRACKED_FILES {
             break;
         }
-        let abs: PathBuf = PathBuf::from(&toplevel).join(rel);
+        let abs: PathBuf = PathBuf::from(toplevel).join(rel);
         let too_big = std::fs::metadata(&abs)
             .map(|m| m.len() > MAX_UNTRACKED_FILE_BYTES)
             .unwrap_or(true);
         if too_big {
             continue;
         }
-        if let Some(text) = no_index_diff(&toplevel, rel) {
-            if patch.len() + text.len() > MAX_UNTRACKED_PATCH_BYTES {
+        if let Some(text) = no_index_diff(toplevel, rel) {
+            if patch.len() + text.len() > MAX_PATCH_BYTES {
                 break;
             }
             patch.push_str(&text);
@@ -104,11 +198,31 @@ pub fn read_worktree_patch(dir: &str) -> Result<String, GitDiffError> {
     Ok(patch)
 }
 
+/// Cuts a patch at a line boundary once it exceeds [`MAX_PATCH_BYTES`], so a
+/// huge diff cannot stall the UI thread; the component tolerates a hunk cut
+/// short (`truncated_hunks`).
+fn cap_patch(patch: String) -> String {
+    cap_patch_to(patch, MAX_PATCH_BYTES)
+}
+
+fn cap_patch_to(patch: String, max: usize) -> String {
+    if patch.len() <= max {
+        return patch;
+    }
+    let mut cut = max;
+    while cut > 0 && !patch.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let cut = patch[..cut].rfind('\n').map_or(0, |ix| ix + 1);
+    patch[..cut].to_string()
+}
+
 fn has_head(dir: &str) -> bool {
     git_status(dir, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_some()
 }
 
 fn git_diff(dir: &str, tail: &[&str]) -> Result<String, GitDiffError> {
+    let unified = format!("--unified={DIFF_CONTEXT_LINES}");
     let mut args = vec![
         "-c",
         "core.pager=cat",
@@ -117,7 +231,7 @@ fn git_diff(dir: &str, tail: &[&str]) -> Result<String, GitDiffError> {
         "diff",
         "--no-color",
         "--no-ext-diff",
-        "--unified=3",
+        unified.as_str(),
     ];
     args.extend_from_slice(tail);
     git_output(dir, &args)
@@ -185,6 +299,8 @@ mod tests {
     use std::process::Command as StdCommand;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    const IDENTITY: [&str; 4] = ["-c", "user.name=t", "-c", "user.email=t@t"];
+
     fn temp_repo() -> PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -212,6 +328,25 @@ mod tests {
         assert!(status.success(), "git {args:?} failed");
     }
 
+    fn commit(dir: &PathBuf, message: &str) {
+        git(
+            dir,
+            &[
+                IDENTITY[0],
+                IDENTITY[1],
+                IDENTITY[2],
+                IDENTITY[3],
+                "commit",
+                "-qm",
+                message,
+            ],
+        );
+    }
+
+    fn patch(dir: &PathBuf, source: GitDiffSource) -> String {
+        read_patch(dir.to_str().unwrap(), &source).unwrap()
+    }
+
     #[test]
     fn non_repo_is_not_repo() {
         let dir =
@@ -219,7 +354,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(
-            read_worktree_patch(dir.to_str().unwrap()),
+            read_patch(dir.to_str().unwrap(), &GitDiffSource::Worktree),
+            Err(GitDiffError::NotRepo)
+        );
+        assert_eq!(
+            list_commits(dir.to_str().unwrap(), MAX_COMMITS),
             Err(GitDiffError::NotRepo)
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -230,22 +369,11 @@ mod tests {
         let dir = temp_repo();
         std::fs::write(dir.join("a.txt"), "one\n").unwrap();
         git(&dir, &["add", "a.txt"]);
-        git(
-            &dir,
-            &[
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "commit",
-                "-qm",
-                "init",
-            ],
-        );
+        commit(&dir, "init");
         std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
         std::fs::write(dir.join("new.txt"), "fresh\n").unwrap();
 
-        let patch = read_worktree_patch(dir.to_str().unwrap()).unwrap();
+        let patch = patch(&dir, GitDiffSource::Worktree);
         assert!(patch.contains("diff --git a/a.txt b/a.txt"), "{patch}");
         assert!(patch.contains("+two"), "{patch}");
         assert!(patch.contains("diff --git a/new.txt b/new.txt"), "{patch}");
@@ -257,26 +385,125 @@ mod tests {
     }
 
     #[test]
+    fn staged_and_unstaged_split_the_same_file() {
+        let dir = temp_repo();
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(&dir, &["add", "a.txt"]);
+        commit(&dir, "init");
+        // staged change
+        std::fs::write(dir.join("a.txt"), "one\nstaged\n").unwrap();
+        git(&dir, &["add", "a.txt"]);
+        // unstaged change on top
+        std::fs::write(dir.join("a.txt"), "one\nstaged\nunstaged\n").unwrap();
+
+        let staged = patch(&dir, GitDiffSource::Staged);
+        assert!(staged.contains("+staged"), "{staged}");
+        assert!(!staged.contains("+unstaged"), "{staged}");
+
+        let unstaged = patch(&dir, GitDiffSource::Unstaged);
+        assert!(!unstaged.contains("+staged"), "{unstaged}");
+        assert!(unstaged.contains("+unstaged"), "{unstaged}");
+
+        let all = patch(&dir, GitDiffSource::Worktree);
+        assert!(all.contains("+staged"), "{all}");
+        assert!(all.contains("+unstaged"), "{all}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unstaged_leaves_untracked_files_out() {
+        let dir = temp_repo();
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(&dir, &["add", "a.txt"]);
+        commit(&dir, "init");
+        std::fs::write(dir.join("new.txt"), "fresh\n").unwrap();
+
+        assert_eq!(patch(&dir, GitDiffSource::Unstaged), "");
+        assert!(patch(&dir, GitDiffSource::Worktree).contains("+fresh"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn clean_worktree_is_empty_patch() {
         let dir = temp_repo();
         std::fs::write(dir.join("a.txt"), "one\n").unwrap();
         git(&dir, &["add", "a.txt"]);
-        git(
-            &dir,
-            &[
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "commit",
-                "-qm",
-                "init",
-            ],
-        );
-        assert_eq!(
-            read_worktree_patch(dir.to_str().unwrap()),
-            Ok(String::new())
-        );
+        commit(&dir, "init");
+        assert_eq!(patch(&dir, GitDiffSource::Worktree), "");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_repo_without_commits_lists_nothing_and_stages_the_index() {
+        let dir = temp_repo();
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(&dir, &["add", "a.txt"]);
+
+        assert_eq!(list_commits(dir.to_str().unwrap(), MAX_COMMITS), Ok(vec![]));
+        let staged = patch(&dir, GitDiffSource::Staged);
+        assert!(staged.contains("+one"), "{staged}");
+        let worktree = patch(&dir, GitDiffSource::Worktree);
+        assert!(worktree.contains("+one"), "{worktree}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_commits_come_newest_first_and_one_commit_shows_its_diff() {
+        let dir = temp_repo();
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(&dir, &["add", "a.txt"]);
+        commit(&dir, "first");
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        git(&dir, &["add", "a.txt"]);
+        commit(&dir, "second");
+
+        let commits = list_commits(dir.to_str().unwrap(), MAX_COMMITS).unwrap();
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].subject, "second");
+        assert_eq!(commits[1].subject, "first");
+        assert_eq!(commits[0].author, "t");
+        assert!(commits[0].timestamp > 0);
+        assert_eq!(commits[0].short_hash.len(), 7);
+
+        let show = patch(&dir, GitDiffSource::Commit(commits[0].hash.clone()));
+        assert!(show.contains("+two"), "{show}");
+        assert!(!show.contains("+one"), "{show}");
+
+        let limited = list_commits(dir.to_str().unwrap(), 1).unwrap();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].subject, "second");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_context_is_large_enough_for_the_components_fold_controls() {
+        let dir = temp_repo();
+        let lines: Vec<String> = (1..=60).map(|i| format!("line {i}")).collect();
+        std::fs::write(dir.join("a.txt"), lines.join("\n") + "\n").unwrap();
+        git(&dir, &["add", "a.txt"]);
+        commit(&dir, "init");
+        let mut changed = lines.clone();
+        changed[29] = "changed".to_string();
+        std::fs::write(dir.join("a.txt"), changed.join("\n") + "\n").unwrap();
+
+        let patch = patch(&dir, GitDiffSource::Worktree);
+        parse_patch(&patch).unwrap();
+        // The change sits between 26 unchanged lines on each side: a
+        // three-line context would hide them, the larger context must carry
+        // them so the component can fold them.
+        assert!(patch.contains(" line 1"), "{patch}");
+        assert!(patch.contains(" line 60"), "{patch}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cap_patch_cuts_at_a_line_boundary() {
+        let patch = "a\nbb\nccc\ndddd\n".repeat(4);
+        // Below the cap nothing changes.
+        assert_eq!(cap_patch_to(patch.clone(), 1000), patch);
+        // Cutting mid-line backs up to the previous newline.
+        let capped = cap_patch_to(patch.clone(), 5);
+        assert_eq!(capped, "a\nbb\n");
+        assert!(capped.len() <= 5);
     }
 }

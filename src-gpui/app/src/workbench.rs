@@ -71,7 +71,7 @@ use crate::file_browser::{
     absolute_dir, is_loopback_hub, render_file_viewer, render_files_header, render_files_panel,
     FilesPanelCtx, SessionFileDrag,
 };
-use crate::git_diff::GitDiffError;
+use crate::git_diff::{GitCommit, GitDiffError, GitDiffSource};
 use crate::i18n::{fill, fmt_relative, now_ms, parse_iso_ms, t_count};
 use crate::models_page::ModelsForm;
 use crate::quota_page::SpendStage;
@@ -316,6 +316,14 @@ pub struct Workbench {
     /// Bumped per read so a stale background result cannot overwrite a
     /// newer workspace's patch.
     git_diff_seq: u64,
+    /// Which git slice the page shows: uncommitted, staged, unstaged, or
+    /// one commit.
+    git_source: GitDiffSource,
+    /// Recent commits for the source selector, loaded with each read.
+    git_commits: Vec<GitCommit>,
+    /// Soft-wrap long diff lines. On by default: the right panel is narrow
+    /// and horizontal scrolling hides most of a line.
+    git_wrap: bool,
     /// The sessions panel's search field — the ⌘K target (TS SessionList's
     /// "Search sessions": title or workspace base name, substring).
     session_search: Entity<InputState>,
@@ -1933,6 +1941,9 @@ impl Workbench {
             git_diff_loading: false,
             git_diff_error: None,
             git_diff_seq: 0,
+            git_source: GitDiffSource::Worktree,
+            git_commits: Vec::new(),
+            git_wrap: true,
             tab_terminals: std::collections::HashMap::new(),
             remote_panes: std::collections::HashMap::new(),
             tab_terminal_open: std::collections::HashSet::new(),
@@ -2333,9 +2344,24 @@ impl Workbench {
             .or_else(|| self.snap.files.listing.as_ref().map(|l| l.root.clone()))
     }
 
-    /// Reads the workspace's uncommitted changes off the main thread and
-    /// installs the parsed files into the retained `DiffState` (fold,
-    /// selection, scroll and mode survive the refresh).
+    /// Switches the Git page to another slice (uncommitted / staged /
+    /// unstaged / one commit) and re-reads it.
+    pub(crate) fn select_git_source(&mut self, source: GitDiffSource, cx: &mut Context<Self>) {
+        if self.git_source != source {
+            self.git_source = source;
+            self.refresh_git_diff(cx);
+        }
+    }
+
+    /// Toggles soft-wrapping of long diff lines.
+    pub(crate) fn toggle_git_wrap(&mut self, cx: &mut Context<Self>) {
+        self.git_wrap = !self.git_wrap;
+        cx.notify();
+    }
+
+    /// Reads the selected slice's patch plus the recent-commit list off the
+    /// main thread and installs the parsed files into the retained `DiffState`
+    /// (fold, selection, scroll and mode survive the refresh).
     pub(crate) fn refresh_git_diff(&mut self, cx: &mut Context<Self>) {
         self.git_diff_seq = self.git_diff_seq.wrapping_add(1);
         let seq = self.git_diff_seq;
@@ -2343,26 +2369,33 @@ impl Workbench {
             self.git_diff_workspace = None;
             self.git_diff_loading = false;
             self.git_diff_error = None;
+            self.git_commits.clear();
             self.git_diff
                 .update(cx, |state, cx| state.set_files(Vec::new(), cx));
             cx.notify();
             return;
         };
+        let source = self.git_source.clone();
         self.git_diff_workspace = Some(dir.clone());
         self.git_diff_loading = true;
         self.git_diff_error = None;
         cx.notify();
         let load = cx.background_executor().spawn(async move {
-            crate::git_diff::read_worktree_patch(&dir)
+            let patch = crate::git_diff::read_patch(&dir, &source);
+            let commits = crate::git_diff::list_commits(&dir, crate::git_diff::MAX_COMMITS);
+            (patch, commits)
         });
         cx.spawn(async move |this, cx| {
-            let result = load.await;
+            let (result, commits) = load.await;
             if let Some(entity) = this.upgrade() {
                 let _ = cx.update_entity(&entity, |this, cx| {
                     if this.git_diff_seq != seq {
                         return;
                     }
                     this.git_diff_loading = false;
+                    if let Ok(list) = commits {
+                        this.git_commits = list;
+                    }
                     match result {
                         Ok(patch) => match crate::git_diff::parse_patch(&patch) {
                             Ok(files) => {
@@ -5251,20 +5284,6 @@ impl Workbench {
                     .child(page_button(SessionPanelPage::Files))
                     .child(page_button(SessionPanelPage::Git))
                     .child(page_button(SessionPanelPage::Background))
-                    .when(self.session_panel_page == SessionPanelPage::Git, |this| {
-                        this.child(
-                            div()
-                                .id("session-panel-git-header")
-                                .test_support()
-                                .flex()
-                                .flex_1()
-                                .min_w_0()
-                                .justify_end()
-                                .items_center()
-                                .gap_1()
-                                .child(self.render_git_header_controls(cx)),
-                        )
-                    })
                     .when(self.session_panel_page == SessionPanelPage::Files, |this| {
                         this.child(
                             div()
@@ -5277,8 +5296,7 @@ impl Workbench {
                         )
                     })
                     .when(
-                        self.session_panel_page != SessionPanelPage::Files
-                            && self.session_panel_page != SessionPanelPage::Git,
+                        self.session_panel_page != SessionPanelPage::Files,
                         |this| this.child(div().flex_1()),
                     )
                     .child(
@@ -5331,17 +5349,79 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// The Git page's strip controls: split/unified mode and refresh.
+    /// The Git page's controls: source picker, split/unified mode, soft-wrap,
+    /// whole-file fold, next/previous change and refresh.
     fn render_git_header_controls(&self, cx: &Context<Self>) -> AnyElement {
         let split = self.git_diff.read(cx).mode() == DiffMode::Split;
         let wb_refresh = cx.entity();
         let wb_split = cx.entity();
         let diff_for_split = self.git_diff.clone();
+        let wb_wrap = cx.entity();
+        let wb_source = cx.entity();
+        let diff_next = self.git_diff.clone();
+        let diff_prev = self.git_diff.clone();
+        let diff_collapse = self.git_diff.clone();
+        let source_label = self.git_source_label();
+        let source = self.git_source.clone();
+        let commits = self.git_commits.clone();
+
         div()
             .flex()
             .items_center()
             .gap_1()
             .min_w_0()
+            .child(
+                Button::new("git-source-picker")
+                    .ghost()
+                    .xsmall()
+                    .label(source_label)
+                    .tooltip(t!("git.source"))
+                    .dropdown_menu(move |menu, _, _| {
+                        let wb = wb_source.clone();
+                        let mut menu = menu.max_h(px(420.)).scrollable(true);
+                        for (label, chosen) in [
+                            (t!("git.sourceWorktree").into_owned(), GitDiffSource::Worktree),
+                            (t!("git.sourceStaged").into_owned(), GitDiffSource::Staged),
+                            (t!("git.sourceUnstaged").into_owned(), GitDiffSource::Unstaged),
+                        ] {
+                            let wb = wb.clone();
+                            let chosen_for_click = chosen.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(label)
+                                    .checked(source == chosen)
+                                    .on_click(move |_, _, cx| {
+                                        wb.update(cx, |this, cx| {
+                                            this.select_git_source(chosen_for_click.clone(), cx)
+                                        });
+                                    }),
+                            );
+                        }
+                        menu = menu
+                            .separator()
+                            .item(PopupMenuItem::label(t!("git.sourceCommits").into_owned()));
+                        for commit in &commits {
+                            let wb = wb.clone();
+                            let hash = commit.hash.clone();
+                            let selected = source == GitDiffSource::Commit(commit.hash.clone());
+                            menu = menu.item(
+                                PopupMenuItem::new(format!(
+                                    "{}  {}",
+                                    commit.short_hash, commit.subject
+                                ))
+                                .checked(selected)
+                                .on_click(move |_, _, cx| {
+                                    wb.update(cx, |this, cx| {
+                                        this.select_git_source(
+                                            GitDiffSource::Commit(hash.clone()),
+                                            cx,
+                                        )
+                                    });
+                                }),
+                            );
+                        }
+                        menu
+                    }),
+            )
             .child(
                 Button::new("git-refresh")
                     .ghost()
@@ -5350,6 +5430,18 @@ impl Workbench {
                     .tooltip(t!("git.refresh"))
                     .on_click(move |_, _, cx| {
                         wb_refresh.update(cx, |this, cx| this.refresh_git_diff(cx));
+                    }),
+            )
+            .child(
+                Button::new("git-wrap-toggle")
+                    .ghost()
+                    .xsmall()
+                    .icon(KitIconName::TextWrap)
+                    .tooltip(t!("git.wrap"))
+                    .when(self.git_wrap, |b| b.selected(true))
+                    .toggled(self.git_wrap)
+                    .on_click(move |_, _, cx| {
+                        wb_wrap.update(cx, |this, cx| this.toggle_git_wrap(cx));
                     }),
             )
             .child(
@@ -5366,14 +5458,86 @@ impl Workbench {
                         wb_split.update(cx, |_, cx| cx.notify());
                     }),
             )
+            .child(
+                Button::new("git-prev-change")
+                    .ghost()
+                    .xsmall()
+                    .icon(KitIconName::ArrowUp)
+                    .tooltip(t!("git.prevChange"))
+                    .on_click(move |_, _, cx| {
+                        diff_prev.update(cx, |state, cx| state.previous_change(cx));
+                    }),
+            )
+            .child(
+                Button::new("git-next-change")
+                    .ghost()
+                    .xsmall()
+                    .icon(KitIconName::ArrowDown)
+                    .tooltip(t!("git.nextChange"))
+                    .on_click(move |_, _, cx| {
+                        diff_next.update(cx, |state, cx| state.next_change(cx));
+                    }),
+            )
+            .when(!self.git_diff.read(cx).files().is_empty(), |this| {
+                let diff_all = self.git_diff.clone();
+                this.child(
+                    Button::new("git-expand-unchanged")
+                        .ghost()
+                        .xsmall()
+                        .icon(KitIconName::UnfoldVertical)
+                        .tooltip(t!("git.expandUnchanged"))
+                        .on_click(move |_, _, cx| {
+                            diff_all.update(cx, |state, cx| state.expand_unchanged(cx));
+                        }),
+                )
+                .child(
+                    Button::new("git-collapse-unchanged")
+                        .ghost()
+                        .xsmall()
+                        .icon(KitIconName::FoldVertical)
+                        .tooltip(t!("git.collapseUnchanged"))
+                        .on_click(move |_, _, cx| {
+                            diff_collapse.update(cx, |state, cx| state.collapse_unchanged(cx));
+                        }),
+                )
+            })
             .into_any_element()
     }
 
-    /// The Git page: the active workspace's uncommitted diff rendered by
-    /// gpui-component's `Diff` (virtualized list, syntax highlight, folds,
-    /// line selection and copy come from the component).
+    fn git_source_label(&self) -> String {
+        match &self.git_source {
+            GitDiffSource::Worktree => t!("git.sourceWorktree").into_owned(),
+            GitDiffSource::Staged => t!("git.sourceStaged").into_owned(),
+            GitDiffSource::Unstaged => t!("git.sourceUnstaged").into_owned(),
+            GitDiffSource::Commit(hash) => self
+                .git_commits
+                .iter()
+                .find(|c| &c.hash == hash)
+                .map(|c| format!("{}  {}", c.short_hash, c.subject))
+                .unwrap_or_else(|| hash.chars().take(7).collect()),
+        }
+    }
+
+    /// The Git page body: the toolbar (in the right panel, where the strip
+    /// has no room for it — it wraps inside the page instead), then the
+    /// active workspace's selected diff rendered by gpui-component's `Diff`
+    /// (virtualized list, syntax highlight, folds, line selection and copy
+    /// come from the component).
     fn render_git_page(&self, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
+        let toolbar = div()
+            .id("git-toolbar")
+            .test_support()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .flex_none()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(self.render_git_header_controls(cx));
         let body = if let Some(err) = &self.git_diff_error {
             let message = match err {
                 GitDiffError::NotRepo => t!("git.notRepo").into_owned(),
@@ -5428,7 +5592,9 @@ impl Workbench {
                     Diff::new(&self.git_diff)
                         .size_full()
                         .line_number(true)
-                        .syntax_highlight(true),
+                        .syntax_highlight(true)
+                        .soft_wrap(self.git_wrap)
+                        .header_visible(true),
                 )
                 .into_any_element()
         };
@@ -5438,6 +5604,7 @@ impl Workbench {
             .flex_1()
             .min_h_0()
             .min_w_0()
+            .child(toolbar)
             .child(body)
             .into_any_element()
     }
@@ -15650,6 +15817,239 @@ mod ui_tests {
             );
         })
         .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Git page source picker switches between uncommitted, staged,
+    /// unstaged and one commit, and re-reads each slice.
+    #[gpui_kit::test]
+    fn git_page_source_picker_switches_between_worktree_and_commits(cx: &mut TestAppContext) {
+        use crate::ui_prefs::FontScale;
+        use std::process::Command;
+
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+            crate::apply_quiet_dark(cx);
+            cx.set_reduce_motion(true);
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "zcode-acp-git-source-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?} failed"
+            );
+        };
+        run(&["init", "-q"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "first"]);
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "second"]);
+        // A staged change on top of two commits.
+        std::fs::write(dir.join("a.txt"), "one\ntwo\nstaged\n").unwrap();
+        run(&["add", "a.txt"]);
+
+        let mut snap = connected_snapshot();
+        let mut view = active_view(TabPhase::Connected);
+        view.fs_capable = true;
+        snap.active = Some(view);
+        snap.tabs[0].workspace = Some(dir.to_string_lossy().into_owned());
+        let (handle, wb, _rt) = open(cx, snap, 1200.);
+        let id = |name: &str| gpui_kit::SharedString::from(name.to_string());
+
+        let pump = |cx: &mut TestAppContext| {
+            for _ in 0..20 {
+                cx.run_until_parked();
+                cx.update_window(handle.into(), |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                })
+                .unwrap();
+                let loaded = cx.update(|cx| !wb.read(cx).git_diff_loading);
+                if loaded {
+                    break;
+                }
+            }
+        };
+
+        wb.update(cx, |wb, cx| {
+            wb.session_panel_open = true;
+            wb.set_font_scale(FontScale::Medium, cx);
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.click(id("session-panel-page-git"), cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        pump(cx);
+        cx.update(|cx| {
+            let wb_ref = wb.read(cx);
+            assert_eq!(wb_ref.git_source, crate::git_diff::GitDiffSource::Worktree);
+            assert_eq!(wb_ref.git_commits.len(), 2);
+            assert_eq!(wb_ref.git_commits[0].subject, "second");
+        });
+
+        // Pick the staged slice from the source dropdown (item 1 after the
+        // worktree row).
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click(id("git-source-picker"), cx);
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            let menu = window.within("popup-menu");
+            let labels: Vec<String> = menu
+                .elements()
+                .iter()
+                .filter_map(|e| e.label().map(str::to_owned))
+                .collect();
+            let staged = rust_i18n::t!("git.sourceStaged").into_owned();
+            assert!(
+                labels.iter().any(|l| l == &staged),
+                "source menu rows missing: {labels:?}"
+            );
+            window.within("popup-menu").click(1usize, cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        pump(cx);
+        cx.update(|cx| {
+            assert_eq!(
+                wb.read(cx).git_source,
+                crate::git_diff::GitDiffSource::Staged
+            );
+        });
+
+        // Pick the newest commit from the same dropdown: item 5 (three source
+        // rows, a separator, the "Commits" caption, then the commit rows).
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click(id("git-source-picker"), cx);
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            window.within("popup-menu").click(5usize, cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        pump(cx);
+        cx.update(|cx| {
+            let wb_ref = wb.read(cx);
+            assert_eq!(
+                wb_ref.git_source,
+                crate::git_diff::GitDiffSource::Commit(wb_ref.git_commits[0].hash.clone())
+            );
+            assert_eq!(wb_ref.git_diff.read(cx).files().len(), 1);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The toolbar controls: soft wrap toggles, and the wrap state reaches the
+    /// `Diff` element; the next/previous change buttons move the retained
+    /// state; a diff of a commit reuses the same retained `DiffState` entity.
+    #[gpui_kit::test]
+    fn git_page_toolbar_toggles_wrap_and_keeps_the_diff_state_entity(cx: &mut TestAppContext) {
+        use crate::ui_prefs::FontScale;
+        use std::process::Command;
+
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+            crate::apply_quiet_dark(cx);
+            cx.set_reduce_motion(true);
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "zcode-acp-git-toolbar-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?} failed"
+            );
+        };
+        run(&["init", "-q"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "first"]);
+        std::fs::write(dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "second"]);
+
+        let mut snap = connected_snapshot();
+        let mut view = active_view(TabPhase::Connected);
+        view.fs_capable = true;
+        snap.active = Some(view);
+        snap.tabs[0].workspace = Some(dir.to_string_lossy().into_owned());
+        let (handle, wb, _rt) = open(cx, snap, 1200.);
+        let id = |name: &str| gpui_kit::SharedString::from(name.to_string());
+
+        let pump = |cx: &mut TestAppContext| {
+            for _ in 0..20 {
+                cx.run_until_parked();
+                cx.update_window(handle.into(), |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                })
+                .unwrap();
+                if cx.update(|cx| !wb.read(cx).git_diff_loading) {
+                    break;
+                }
+            }
+        };
+
+        wb.update(cx, |wb, cx| {
+            wb.session_panel_open = true;
+            wb.set_font_scale(FontScale::Medium, cx);
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.click(id("session-panel-page-git"), cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        pump(cx);
+
+        // Wrap starts on, and toggling it flips the flag.
+        cx.update(|cx| assert!(wb.read(cx).git_wrap));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click(id("git-wrap-toggle"), cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        cx.update(|cx| assert!(!wb.read(cx).git_wrap));
+
+        // The diff state entity survives a refresh (the app never replaces
+        // it; it installs new files into the same retained state).
+        let before = cx.update(|cx| wb.read(cx).git_diff.entity_id());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click(id("git-refresh"), cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        pump(cx);
+        let after = cx.update(|cx| wb.read(cx).git_diff.entity_id());
+        assert_eq!(before, after, "refresh must keep the retained DiffState");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

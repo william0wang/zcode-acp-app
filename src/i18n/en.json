@@ -972,6 +972,16 @@
     "loading": "Reading the working tree…",
     "noChanges": "No uncommitted changes.",
     "notRepo": "This workspace is not a git repository.",
-    "readFailed": "Could not read the diff"
+    "readFailed": "Could not read the diff",
+    "source": "Diff source",
+    "sourceWorktree": "All changes",
+    "sourceStaged": "Staged",
+    "sourceUnstaged": "Unstaged",
+    "sourceCommits": "Commits",
+    "wrap": "Wrap long lines",
+    "prevChange": "Previous change",
+    "nextChange": "Next change",
+    "expandUnchanged": "Show all lines",
+    "collapseUnchanged": "Fold unchanged lines"
   }
 }

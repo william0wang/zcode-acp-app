@@ -972,6 +972,16 @@
     "loading": "正在读取工作区…",
     "noChanges": "工作区没有未提交的改动。",
     "notRepo": "当前工作目录不是 git 仓库。",
-    "readFailed": "读取差异失败"
+    "readFailed": "读取差异失败",
+    "source": "差异来源",
+    "sourceWorktree": "全部改动",
+    "sourceStaged": "已暂存",
+    "sourceUnstaged": "未暂存",
+    "sourceCommits": "提交记录",
+    "wrap": "自动换行",
+    "prevChange": "上一个变更",
+    "nextChange": "下一个变更",
+    "expandUnchanged": "展开全部行",
+    "collapseUnchanged": "折叠未改动行"
   }
 }
