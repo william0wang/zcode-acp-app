@@ -1257,8 +1257,10 @@ pub struct TabView {
     /// waiting items (`InputRouting::Choice` / `heldQueueDispositionRequired`).
     pub held_queue_choice: Option<HeldQueueChoiceView>,
     /// The active session's background work (ACP V2): shells, subagents and
-    /// workflow runs in registration order — finished ones linger until
-    /// dismissed. Each names what stops it.
+    /// workflow runs in activation order (oldest first) — finished ones
+    /// linger until dismissed, and newly active work (a resumed subagent)
+    /// moves to the end. Views iterate backwards to show the newest first.
+    /// Each names what stops it.
     pub background: Vec<protocol::background::BackgroundTask>,
     /// Mirrored child transcripts for the active session's subagents, keyed by
     /// child session id (`SubagentTask::session_id`).
@@ -17137,6 +17139,76 @@ mod tests {
         assert_eq!(snap.tabs[0].background, 1);
         assert_eq!(snap.active.expect("active").background.len(), 1);
         assert!(d.toast.current().is_none());
+    }
+
+    /// A subagent that SendMessage resumed comes back through the bridge's
+    /// resumed announcement: the snapshot counts it as live again and lists
+    /// it newest.
+    #[tokio::test]
+    async fn a_resumed_subagent_returns_to_the_live_background_count() {
+        let (mut d, mut ev_rx) = driver_with_events();
+        let tab = connected_tab(&mut d, "i1", "s1");
+        let mut update = |d: &mut super::Driver, kind: &str, rest: serde_json::Value| {
+            d.handle_loop_event(
+                LoopEvent::Update {
+                    tab,
+                    session_id: "s1".to_string(),
+                    update: background_update(kind, rest),
+                    meta: None,
+                },
+                1_000,
+            );
+        };
+        update(
+            &mut d,
+            "subagent_update",
+            serde_json::json!({
+                "sessionId": "child_1",
+                "title": "research the parser",
+                "capabilities": { "cancel": {} },
+                "state": { "state": "running" },
+                "_meta": { "zcode": { "taskId": "agent_1" } },
+            }),
+        );
+        update(
+            &mut d,
+            "subagent_update",
+            serde_json::json!({
+                "sessionId": "child_1",
+                "capabilities": null,
+                "state": { "state": "idle", "stopReason": "end_turn" },
+            }),
+        );
+        d.emit_if_changed();
+        let _ = snapshot_of(&mut ev_rx);
+        assert_eq!(
+            d.tab(tab).unwrap().core.background_live_count("s1"),
+            0,
+            "the finished subagent is no longer live"
+        );
+
+        update(
+            &mut d,
+            "subagent_update",
+            serde_json::json!({
+                "sessionId": "child_1",
+                "title": "research the parser again",
+                "capabilities": { "cancel": {} },
+                "state": { "state": "running" },
+                "_meta": { "zcode": { "taskId": "agent_1", "resumed": true } },
+            }),
+        );
+        d.emit_if_changed();
+        let snap = snapshot_of(&mut ev_rx);
+        assert_eq!(snap.tabs[0].background, 1);
+        let active = snap.active.expect("active");
+        assert_eq!(active.background.len(), 1);
+        assert!(active.background[0].is_live());
+        assert_eq!(
+            active.background[0].title(),
+            "research the parser again",
+            "the resumed run's title supersedes the finished one"
+        );
     }
 
     /// A workflow page's Stop with no owning instance reaches a run a tab

@@ -8345,26 +8345,17 @@ impl Workbench {
                     }
                 }),
         );
-        if self.tab.as_ref().is_some_and(|t| t.running) {
-            let runtime = self.runtime.clone();
-            controls = controls.child(
-                Button::new("stop")
-                    .secondary()
-                    .small()
-                    .icon(IconName::Square)
-                    .tooltip(t!("chat.cancelTurn"))
-                    .on_click(move |_, _, _| runtime.send(UiCommand::CancelTurn)),
-            );
-        } else if let Some(count) = self
+        // Background work still going (V2) — subagents included — shows its
+        // count whether or not the foreground turn is running: the count
+        // leads to the background page. Spelled out, not a bare number: the
+        // status bar's segment sums every tab, so this is the one count that
+        // names its own session.
+        if let Some(count) = self
             .tab
             .as_ref()
             .map(|t| t.background.iter().filter(|task| task.is_live()).count())
             .filter(|&count| count > 0)
         {
-            // Idle foreground, work still going in the background (V2): no
-            // stop button — the count leads to the background page instead.
-            // Spelled out, not a bare number: the status bar's segment sums
-            // every tab, so this is the one count that names its own session.
             let wb = cx.entity();
             controls = controls.child(
                 Button::new("composer-background")
@@ -8378,6 +8369,17 @@ impl Workbench {
                     .on_click(move |_, _, cx| {
                         wb.update(cx, |this, cx| this.open_background_panel(cx));
                     }),
+            );
+        }
+        if self.tab.as_ref().is_some_and(|t| t.running) {
+            let runtime = self.runtime.clone();
+            controls = controls.child(
+                Button::new("stop")
+                    .secondary()
+                    .small()
+                    .icon(IconName::Square)
+                    .tooltip(t!("chat.cancelTurn"))
+                    .on_click(move |_, _, _| runtime.send(UiCommand::CancelTurn)),
             );
         }
         // (One-tap compact removed 2026-11-19: the composer's "/compact"
@@ -15379,6 +15381,114 @@ mod ui_tests {
                 btn.bounds().size.width >= px(72.),
                 "the badge must spell out its count, not show a bare number, got width {:?}",
                 btn.bounds().size.width
+            );
+        })
+        .unwrap();
+    }
+
+    /// A live subagent counts as background work next to the composer even
+    /// while the foreground turn is still running: the count sits beside the
+    /// Stop control and opens the background page.
+    #[gpui_kit::test]
+    fn composer_background_counts_subagents_while_the_foreground_turn_runs(
+        cx: &mut TestAppContext,
+    ) {
+        use protocol::background::{BackgroundTask, SubagentTask, TaskPhase};
+
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut snap = connected_snapshot();
+        let mut view = active_view(TabPhase::Connected);
+        view.running = true;
+        view.background = vec![BackgroundTask::Subagent(SubagentTask {
+            session_id: "child_1".to_string(),
+            title: "audit parser".to_string(),
+            state: TaskPhase::Running,
+            stop_reason: None,
+            error: None,
+            cancellable: true,
+            task_id: Some("agent_1".to_string()),
+        })];
+        snap.active = Some(view);
+        let (handle, _wb, _rt) = open(cx, snap, 900.);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert!(
+                window.find("composer-background").visible(),
+                "a live subagent is background work whether or not the foreground turn runs"
+            );
+            assert!(
+                window.find("stop").visible(),
+                "the foreground turn's Stop control stays beside it"
+            );
+            assert_eq!(
+                window.find("composer-background").bounds().size.height,
+                window.find("stop").bounds().size.height,
+                "the count and Stop share one control row"
+            );
+        })
+        .unwrap();
+    }
+
+    /// The background page lists mixed task kinds newest first (the vector is
+    /// in activation order, so a resumed subagent moved to its end paints on
+    /// top of older shells).
+    #[gpui_kit::test]
+    fn background_page_lists_a_resumed_subagent_above_older_work(cx: &mut TestAppContext) {
+        use protocol::background::{
+            BackgroundTask, SubagentTask, TaskPhase, TaskStatus, TerminalTask,
+        };
+
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut snap = connected_snapshot();
+        let mut view = active_view(TabPhase::Connected);
+        view.background = vec![
+            BackgroundTask::Terminal(TerminalTask {
+                terminal_id: "t_old".to_string(),
+                title: "old shell".to_string(),
+                output: String::new(),
+                status: TaskStatus::Completed,
+                exit_code: Some(0),
+                cancellable: false,
+                task_id: None,
+            }),
+            BackgroundTask::Subagent(SubagentTask {
+                session_id: "child_1".to_string(),
+                title: "resumed subagent".to_string(),
+                state: TaskPhase::Running,
+                stop_reason: None,
+                error: None,
+                cancellable: true,
+                task_id: Some("agent_1".to_string()),
+            }),
+        ];
+        snap.active = Some(view);
+        let (handle, wb, _rt) = open(cx, snap, 900.);
+        let label = |name: &str| gpui_kit::SharedString::from(name.to_string());
+        cx.update_window(handle.into(), |_, window, cx| {
+            wb.update(cx, |wb, cx| wb.open_background_panel(cx));
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            let top = |index: usize| {
+                window
+                    .find(label(&format!("background-row-{index}")))
+                    .bounds()
+                    .origin
+                    .y
+            };
+            assert!(
+                top(1) < top(0),
+                "the resumed subagent is newest and paints first, got subagent={:?} shell={:?}",
+                top(1),
+                top(0)
             );
         })
         .unwrap();
