@@ -76,8 +76,8 @@ pub enum SupervisorEvent {
     ServerRequest(ServerRequest, ServerResponder),
     CancelRequest(u64),
     /// A V2 `state_update` snapshot: the session's running state (the
-    /// `_zcode_loading` state reads as running), with the last foreground
-    /// work's usage and clocks on the idle one.
+    /// attach marker carrying `_meta.zcode.loading` reads as running), with
+    /// the last foreground work's clocks and stop reason on the idle one.
     StateUpdate {
         session_id: String,
         running: bool,

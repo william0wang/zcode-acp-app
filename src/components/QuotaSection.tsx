@@ -2,7 +2,12 @@ import { Fragment, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { RefreshCw } from "lucide-react";
 import { useAppStore } from "../store/appStore";
-import type { AntigravityUsageStats, GoWindowEntry } from "../lib/types";
+import type {
+  AntigravityUsageStats,
+  GoWindowEntry,
+  QuotaMeter,
+  QuotaPool,
+} from "../lib/types";
 
 // Local `MM-DD HH:MM` reset stamp — the same layout the zcode-quota CLI card
 // uses, so the app reads identically to the terminal output.
@@ -193,12 +198,59 @@ function AntigravitySection({ section }: { section: AntigravityUsageStats }) {
   );
 }
 
-// Account-level quota card (hub REST /api/quota, ADR-0005). Session-
-// independent: rendered by both the chat-side SessionPanel and the global
-// SettingsPanel. Mounting the card (a panel just opened) refreshes the data
-// so it is current without a manual tap.
+// The standard `quota/status` allowance: one section per pool, one row per
+// meter, every value optional (show only what is reported). The bridge owns
+// the ordering and the pool verdicts; the card renders them as given.
+function QuotaPools({ pools }: { pools: QuotaPool[] }) {
+  return (
+    <>
+      {pools.map((pool, i) => {
+        const label = pool.label ?? pool.poolId;
+        const title =
+          pool.description &&
+          (pool.state === "available" || pool.state === "exhausted")
+            ? `${label} · ${capitalise(pool.description)}`
+            : pool.state === "exhausted"
+              ? `${label} · exhausted`
+              : label;
+        return (
+          <Fragment key={pool.poolId}>
+            <SectionLabel title={title} divided={i > 0} />
+            {pool.state === "unavailable" ? (
+              <p className="px-4 py-1 text-xs text-faint">
+                {pool.description ?? ""}
+              </p>
+            ) : (
+              pool.meters.map((m: QuotaMeter) => (
+                <QuotaRow
+                  key={m.meterId}
+                  label={m.label ?? m.meterId}
+                  percent={m.usedPercent ?? 0}
+                  resetMs={
+                    m.resetsAt ? Date.parse(m.resetsAt) || undefined : undefined
+                  }
+                  used={m.used}
+                  total={m.limit}
+                  compact
+                />
+              ))
+            )}
+          </Fragment>
+        );
+      })}
+    </>
+  );
+}
+
+// Account-level quota card. A V2 connection renders the standard
+// `quota/status` pools; a view with no V2 connection falls back to the hub
+// REST `/api/quota` answer (ADR-0005). Session-independent: rendered by both
+// the chat-side SessionPanel and the global SettingsPanel. Mounting the card
+// (a panel just opened) refreshes the data so it is current without a manual
+// tap.
 export function QuotaSection() {
   const { t } = useTranslation();
+  const quotaPools = useAppStore((s) => s.quotaPools);
   const usageStats = useAppStore((s) => s.usageStats);
   const usageStatsAt = useAppStore((s) => s.usageStatsAt);
   const quotaUnavailable = useAppStore((s) => s.quotaUnavailable);
@@ -208,7 +260,7 @@ export function QuotaSection() {
     void refreshUsageStats();
   }, [refreshUsageStats]);
 
-  if (!quotaUnavailable && !usageStats) return null;
+  if (!quotaUnavailable && !usageStats && !quotaPools) return null;
 
   return (
     <>
@@ -233,6 +285,8 @@ export function QuotaSection() {
       </div>
       {quotaUnavailable ? (
         <p className="px-4 py-1 text-xs text-faint">{t("quota.unavailable")}</p>
+      ) : quotaPools ? (
+        <QuotaPools pools={quotaPools} />
       ) : (
         usageStats && (
           <>

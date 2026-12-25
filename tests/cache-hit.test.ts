@@ -1,10 +1,9 @@
 // @vitest-environment node
-// Cache hit rate: a turn's usage rides the idle `state_update` snapshot (ACP
-// V2 answers `session/prompt` at insertion — ADR-0011), so it reaches the
-// sender and attach-only clients alike. The store computes cachedRead /
-// (input + cachedRead + cachedWrite) — inputTokens is cache-exclusive by
-// bridge convention — shows it next to the context bar, and keeps it when
-// the session is reloaded.
+// Cache hit rate: each completed backend turn sends `token_usage` before its
+// idle `state_update` snapshot (ACP 2.16.0; V2 answers `session/prompt` at
+// insertion). The store sums a turn's `token_usage` updates and computes
+// cachedRead / inputTokens — inputTokens INCLUDES the cache tokens — shows it
+// next to the context bar, and keeps it when the session is reloaded.
 import { afterAll, beforeAll, expect, test, vi } from "vitest";
 
 interface Frame {
@@ -15,16 +14,16 @@ interface Frame {
   result?: unknown;
 }
 
-// Idle-snapshot fixture: full cache numbers.
+// Turn fixture: full cache numbers (inputTokens includes read + write).
 const USAGE_CACHED = {
   totalTokens: 10500,
-  inputTokens: 1000,
+  inputTokens: 10000,
   outputTokens: 500,
   cachedReadTokens: 8000,
   cachedWriteTokens: 1000,
 };
 
-/** What a state snapshot carries for a turn: `_meta.zcode` and the usage. */
+/** What a turn reports: its `token_usage` block and the idle snapshot clocks. */
 interface TurnEnd {
   usage?: Record<string, number>;
   turnMs?: number;
@@ -60,12 +59,26 @@ class FakeWebSocket {
       this.reply(frame.id, { sessionId: frame.params?.sessionId });
     } else if (frame.method === "session/prompt") {
       // V2 (ADR-0011): the request answers with the inserted message's id
-      // right away; the turn runs on the state snapshots, the idle one
-      // carrying the usage and the clocks.
+      // right away; the turn runs on the state snapshots. Standard usage is
+      // a `token_usage` update before the idle snapshot (ACP 2.16.0).
+      const end = FakeWebSocket.promptTurn ?? DEFAULT_TURN_END;
       this.turnState("sess_1", true);
       this.reply(frame.id, { messageId: `m_${++this.promptSeq}` });
-      this.turnState("sess_1", false, FakeWebSocket.promptTurn ?? DEFAULT_TURN_END);
+      if (end.usage) this.tokenUsage("sess_1", end.usage);
+      this.turnState("sess_1", false, end);
     }
+  }
+
+  /** A `token_usage` update like the bridge's (standard ACP 2.16.0). */
+  tokenUsage(sessionId: string, usage: Record<string, number>): void {
+    this.server({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId,
+        update: { sessionUpdate: "token_usage", usage },
+      },
+    });
   }
 
   /** A `state_update` snapshot like the bridge's. */
@@ -83,7 +96,6 @@ class FakeWebSocket {
         update: {
           sessionUpdate: "state_update",
           state: running ? "running" : "idle",
-          ...(end.usage ? { usage: end.usage } : {}),
           ...(Object.keys(zcode).length > 0 ? { _meta: { zcode } } : {}),
         },
       },
@@ -147,7 +159,7 @@ afterAll(() => {
   );
 });
 
-test("an idle snapshot with cache numbers sets cacheHit (8000/10000)", async () => {
+test("a turn's token_usage before the idle snapshot sets cacheHit (8000/10000)", async () => {
   const { useAppStore } = await import("../src/store/appStore");
   const store = useAppStore;
 
@@ -161,7 +173,7 @@ test("an idle snapshot with cache numbers sets cacheHit (8000/10000)", async () 
   expect(store.getState().cacheHit).toBeNull();
 
   await store.getState().sendPrompt("hi");
-  // 8000 cached read / (1000 input + 8000 read + 1000 write) = 80%.
+  // 8000 cached read / 10000 inputTokens (inclusive) = 80%.
   expect(store.getState().cacheHit).toBe(80);
   expect(store.getState().isRunning).toBe(false);
 
@@ -183,7 +195,7 @@ test("the same snapshot feeds the turn speed readout (turnStats)", async () => {
     tps: 500,
     outputTokens: 500,
     seconds: 2,
-    tokens: { input: 1000, cacheRead: 8000, cacheWrite: 1000 },
+    tokens: { input: 10000, cacheRead: 8000, cacheWrite: 1000 },
   });
 
   // Switching sessions keeps the readout (snapshot restore, like cacheHit).
@@ -191,7 +203,7 @@ test("the same snapshot feeds the turn speed readout (turnStats)", async () => {
   expect(store.getState().turnStats?.outputTokens).toBe(500);
 });
 
-test("a foreign turn's idle snapshot (usage + turnMs) feeds the readouts", async () => {
+test("a foreign turn's token_usage + idle snapshot (turnMs) feeds the readouts", async () => {
   const { useAppStore } = await import("../src/store/appStore");
   const store = useAppStore;
   const ws = FakeWebSocket.current!;
@@ -200,25 +212,23 @@ test("a foreign turn's idle snapshot (usage + turnMs) feeds the readouts", async
   // snapshots, never a prompt response of its own.
   ws.turnState("sess_1", true);
   expect(store.getState().isRunning).toBe(true);
-  ws.turnState("sess_1", false, {
-    usage: {
-      totalTokens: 10500,
-      inputTokens: 1000,
-      outputTokens: 200,
-      cachedReadTokens: 8000,
-      cachedWriteTokens: 1000,
-    },
-    turnMs: 4000,
+  ws.tokenUsage("sess_1", {
+    totalTokens: 10200,
+    inputTokens: 10000,
+    outputTokens: 200,
+    cachedReadTokens: 8000,
+    cachedWriteTokens: 1000,
   });
-  // 8000 / (1000 + 8000 + 1000) = 80%; 200 tokens over 4s = 50 tok/s.
+  ws.turnState("sess_1", false, { turnMs: 4000 });
+  // 8000 / 10000 = 80%; 200 tokens over 4s = 50 tok/s.
   expect(store.getState().cacheHit).toBe(80);
   expect(store.getState().turnStats).toEqual({
     tps: 50,
     outputTokens: 200,
     seconds: 4,
-    // The V2 usage block's token detail rides along (ADR-0011 R8): only
-    // the counters the snapshot reported, thought left out.
-    tokens: { input: 1000, cacheRead: 8000, cacheWrite: 1000 },
+    // The summed token_usage's token detail rides along: only the counters
+    // reported, thought left out.
+    tokens: { input: 10000, cacheRead: 8000, cacheWrite: 1000 },
   });
   expect(store.getState().isRunning).toBe(false);
 });
@@ -233,8 +243,8 @@ test("llmMs from the bridge is the tps denominator, seconds stays wall", async (
 
   // Attach-only spelling: llmMs alongside turnMs on the idle snapshot.
   ws.turnState("sess_1", true);
+  ws.tokenUsage("sess_1", { totalTokens: 1200, inputTokens: 1000, outputTokens: 200 });
   ws.turnState("sess_1", false, {
-    usage: { totalTokens: 1200, inputTokens: 1000, outputTokens: 200 },
     turnMs: 4000, // wall would read 50 tok/s…
     llmMs: 1000, // …but only 1s was model time → 200 tok/s
   });
@@ -259,10 +269,8 @@ test("llmMs from the bridge is the tps denominator, seconds stays wall", async (
 
   // No llmMs anywhere: wall-clock fallback, exactly as before.
   ws.turnState("sess_1", true);
-  ws.turnState("sess_1", false, {
-    usage: { totalTokens: 1200, inputTokens: 1000, outputTokens: 200 },
-    turnMs: 4000,
-  });
+  ws.tokenUsage("sess_1", { totalTokens: 1200, inputTokens: 1000, outputTokens: 200 });
+  ws.turnState("sess_1", false, { turnMs: 4000 });
   expect(store.getState().turnStats?.tps).toBe(50);
 });
 
@@ -293,8 +301,8 @@ test("the bridge's tps is shown as it comes, and a running snapshot's is the liv
 
   // The idle snapshot's figure wins over the app's own division — here a
   // different number on purpose: 200 tokens over 1s would read 200.
+  ws.tokenUsage("sess_1", { totalTokens: 1200, inputTokens: 1000, outputTokens: 200 });
   ws.turnState("sess_1", false, {
-    usage: { totalTokens: 1200, inputTokens: 1000, outputTokens: 200 },
     turnMs: 4000,
     llmMs: 1000,
     tps: 150.4,

@@ -15,6 +15,7 @@ import {
   type ToolCallPart,
   type TurnStats,
 } from "../lib/types";
+import { decodeTerminalData } from "./background";
 
 // Server-side tail replay (REMOTE-CLIENTS.md "Tail replay and history
 // pagination"): attach ships only the last REPLAY_TAIL_LIMIT messages;
@@ -315,12 +316,10 @@ export function isEarlierPageMeta(meta: unknown): boolean {
   );
 }
 
-// `_meta.zcode.mid` on a replayed chunk (rewind spec §4.3): the backend's
-// stable message id, the handle session/edit_user_message and
-// session/retry_turn address. Live echoes carry none — absence is the
-// "not addressable" spelling. Both placements are read (notification-level
-// meta param first, then the update's own _meta), mirroring the
-// collapsed/earlierPage flags.
+// `_meta.zcode.mid` on a replayed chunk: the backend's stable message id —
+// the anchored message a standard rewind cursor points at. Both placements
+// are read (notification-level meta param first, then the update's own
+// `_meta`), mirroring the collapsed/earlierPage flags.
 export function zcodeMid(u: SessionUpdate, meta?: unknown): string | null {
   const read = (v: unknown): string | null => {
     if (typeof v !== "object" || v === null) return null;
@@ -369,6 +368,19 @@ export function findToolCallPartIndex(
     }
   }
   return null;
+}
+
+// A terminal's exitStatus object (the standard frame, `{}` included for a
+// code-unknown stop) → the card's status. A non-zero code or a signal fails;
+// anything else is completed.
+function terminalExitStatus(exit: {
+  exitCode?: unknown;
+  signal?: unknown;
+}): "completed" | "failed" {
+  return (typeof exit.exitCode === "number" && exit.exitCode !== 0) ||
+    (typeof exit.signal === "string" && exit.signal.length > 0)
+    ? "failed"
+    : "completed";
 }
 
 // Applies one update; returns a partial state patch, or null when nothing
@@ -569,19 +581,12 @@ export function applyOne(
     const toolCallId = String(u.toolCallId ?? "");
     const chunk = contentText(u.content);
     const diffBlocks = contentDiffBlocks(u.content);
-    // Terminal-channel Bash (enabled while an editor client is attached):
-    // output streams as _meta.terminal_output.data deltas — append them so
-    // the card keeps its output; the terminal_exit update then only closes.
     const updateMeta = u._meta as
       | {
-          terminal_output?: { data?: unknown };
-          zcode?: { terminalOutput?: { data?: unknown }; partialInput?: unknown };
+          zcode?: { partialInput?: unknown };
           claudeCode?: { toolName?: unknown };
         }
       | undefined;
-    // V1 spelled it `_meta.terminal_output`; V2 keeps it under `_meta.zcode`.
-    const termData = updateMeta?.terminal_output?.data ?? updateMeta?.zcode?.terminalOutput?.data;
-    const termText = typeof termData === "string" ? termData : null;
     const partialInput = updateMeta?.zcode?.partialInput;
     // Non-terminal tools may carry a rawOutput string without content blocks.
     const rawOut = typeof u.rawOutput === "string" ? u.rawOutput : null;
@@ -609,9 +614,7 @@ export function applyOne(
           p.type === "tool-call" && p.toolCallId === toolCallId
             ? {
                 ...p,
-                detail: termText
-                  ? p.detail + termText
-                  : chunk || rawOut || p.detail,
+                detail: chunk || rawOut || p.detail,
                 status: status ?? p.status,
                 // V2 upserts: a later update may complete the card's identity.
                 ...(typeof u.title === "string" ? { toolName: u.title } : {}),
@@ -635,6 +638,53 @@ export function applyOne(
       };
     }
     return null;
+  }
+  // Foreground shell output arrives on the standard terminal frames
+  // (`terminalId` = the Bash tool call's `toolCallId`): bytes are base64
+  // UTF-8 appended to that card, and `exitStatus` (any object, even `{}`)
+  // closes it. A terminal owned by a background task is routed to the
+  // background list instead and never reaches here.
+  if (kind === "terminal_output_chunk") {
+    const terminalId = typeof u.terminalId === "string" ? u.terminalId : "";
+    if (!terminalId) return null;
+    const chunk = decodeTerminalData(u.data);
+    if (chunk === null) return null;
+    const at = findToolCallPartIndex(msgs, terminalId);
+    if (!at) return null;
+    const { mi, pi } = at;
+    const part = msgs[mi].parts[pi] as ToolCallPart;
+    return {
+      messages: patchMessage(msgs, mi, {
+        ...msgs[mi],
+        parts: msgs[mi].parts.map((p, j) =>
+          j === pi ? { ...part, detail: part.detail + chunk } : p,
+        ),
+      }),
+    };
+  }
+  if (kind === "terminal_update") {
+    const terminalId = typeof u.terminalId === "string" ? u.terminalId : "";
+    const exit = u.exitStatus;
+    if (
+      !terminalId ||
+      typeof exit !== "object" ||
+      exit === null ||
+      Array.isArray(exit)
+    )
+      return null;
+    const at = findToolCallPartIndex(msgs, terminalId);
+    if (!at) return null;
+    const { mi, pi } = at;
+    const part = msgs[mi].parts[pi] as ToolCallPart;
+    const status = terminalExitStatus(exit as { exitCode?: unknown; signal?: unknown });
+    return {
+      messages: patchMessage(msgs, mi, {
+        ...msgs[mi],
+        parts: msgs[mi].parts.map((p, j) =>
+          j === pi ? { ...part, status } : p,
+        ),
+      }),
+    };
   }
   if (kind === "plan" || kind === "plan_update") {
     // Plan updates are full snapshots; render the latest one as a live
@@ -692,7 +742,15 @@ export function applyOne(
   }
   if (kind === "cursor_update") {
     // A fork cursor after a user message (V2): remember it on the message so
-    // "fork from here" can name it.
+    // "fork from here" can name it. Rewind cursors (`capabilities.rewind`)
+    // and fork cursors (`capabilities.fork`) are separate surfaces: a rewind
+    // cursor never arms fork, and a withdrawal carries `rewind: null`.
+    const caps = u.capabilities;
+    if (caps && typeof caps === "object") {
+      const c = caps as { rewind?: unknown; fork?: unknown };
+      if ("rewind" in c) return null;
+      if (c.fork == null) return null;
+    } else if (caps === null) return null;
     const anchor = u.anchor as { type?: string; messageId?: unknown } | undefined;
     if (
       anchor?.type !== "user_message" ||
@@ -847,6 +905,10 @@ export function updateOnScreen(
   const kind = u.sessionUpdate;
   if (kind === "tool_call" || kind === "tool_call_update") {
     const id = String(u.toolCallId ?? "");
+    return id !== "" && findToolCallPart(messages, id) !== null;
+  }
+  if (kind === "terminal_output_chunk" || kind === "terminal_update") {
+    const id = typeof u.terminalId === "string" ? u.terminalId : "";
     return id !== "" && findToolCallPart(messages, id) !== null;
   }
   const mid =

@@ -75,6 +75,28 @@ describe("reset-card confirm threshold", () => {
     };
     expect(windowUsedPercent(usage, "FIVE_HOUR")).toBe(20);
   });
+
+  it("reads a quota/status snapshot alone, never the REST payload beside it", () => {
+    // The standard lane: the GLM pool's own meter, and 0 for a window the pool
+    // does not list. The REST payload beside it is the private form of the
+    // same number and must not be consulted.
+    const rest = {
+      glm: { items: [{ key: "token_week", usedPercent: 100 }] },
+    };
+    const pools = [
+      {
+        poolId: "glm",
+        label: "GLM Coding Plan",
+        meters: [{ meterId: "token_5h", usedPercent: 20 }],
+      },
+    ];
+    expect(windowUsedPercent(rest, "FIVE_HOUR", pools)).toBe(20);
+    expect(windowUsedPercent(rest, "WEEK", pools)).toBe(0);
+    // An empty snapshot is still a snapshot.
+    expect(windowUsedPercent(rest, "WEEK", [])).toBe(0);
+    // No snapshot: the REST payload counts.
+    expect(windowUsedPercent(rest, "WEEK", null)).toBe(100);
+  });
 });
 
 describe("provider eligibility", () => {

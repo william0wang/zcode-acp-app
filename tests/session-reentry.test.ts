@@ -512,7 +512,7 @@ test("V2 state_update running outranks stale replayMeta.turnActive:false and sur
     method: "session/update",
     params: {
       sessionId: "sess_v2_state_wins",
-      update: { sessionUpdate: "state_update", state: "_zcode_loading", loading: { stage: "resume" } },
+      update: { sessionUpdate: "state_update", state: "running", _meta: { zcode: { loading: { stage: "resume" } } } },
     },
   });
   ws.server({

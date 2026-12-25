@@ -62,7 +62,22 @@ pub struct SpendStage {
 /// `windowUsedPercent`). A card's confirmation reads its OWN window — an
 /// exhausted week must not let a 5-hour card skip its warning — and a window
 /// the payload does not list reads as 0 (unknown usage keeps the warning).
+/// One source per lane: a `quota/status` snapshot is read ALONE (the GLM
+/// pool's own meter); the legacy REST payload counts only when there is
+/// none.
 pub fn window_used_percent(page: &QuotaPageView, reset_type: ResetCardType) -> f64 {
+    if let Some(pools) = page.pools.as_ref() {
+        return pools
+            .iter()
+            .find(|p| p.pool_id == "glm")
+            .and_then(|pool| {
+                pool.meters
+                    .iter()
+                    .find(|m| m.meter_id == reset_type.window_key())
+            })
+            .and_then(|meter| meter.used_percent)
+            .unwrap_or(0.0);
+    }
     page.glm_items
         .iter()
         .find(|it| it.key == reset_type.window_key())
@@ -95,6 +110,15 @@ fn fmt_percent(pct: f64) -> String {
         format!("{}", v as i64)
     } else {
         format!("{v:.1}")
+    }
+}
+
+/// A count in the shared row: integral values print without a decimal point.
+fn fmt_count(value: f64) -> String {
+    if value.fract() == 0.0 {
+        format!("{}", value as i64)
+    } else {
+        format!("{value}")
     }
 }
 
@@ -145,7 +169,7 @@ pub(crate) use crate::ui_tokens::faint;
 // ---------------------------------------------------------------------------
 
 /// One quota bar line (TS `QuotaRow`): mono label + `NN% · reset` (or the
-/// MCP row's absolute `used / total`) over a 4px heat bar.
+/// reported absolute `used / limit`) over a 4px heat bar.
 fn quota_row(theme: &Theme, item: &protocol::quota::QuotaItem) -> AnyElement {
     // CLI parity: only the MCP limit renders its absolute used/total; every
     // other row stays on `NN%`.
@@ -162,6 +186,29 @@ fn quota_row(theme: &Theme, item: &protocol::quota::QuotaItem) -> AnyElement {
     )
 }
 
+/// One standard `quota/status` meter row: every value is optional, and only
+/// what the bridge reported is shown (`used / limit` when both are present).
+fn meter_row(theme: &Theme, meter: &protocol::quota::QuotaMeter) -> AnyElement {
+    let counts = match (meter.used, meter.limit) {
+        (Some(used), Some(limit)) => Some((used, limit)),
+        _ => None,
+    };
+    div()
+        .id(SharedString::from(format!(
+            "quota-page-meter-{}",
+            meter.meter_id
+        )))
+        .test_support()
+        .child(quota_bar_row_f64(
+            theme,
+            meter.label.as_deref().unwrap_or(&meter.meter_id),
+            meter.used_percent.unwrap_or(0.0),
+            meter.resets_at_ms(),
+            counts,
+        ))
+        .into_any_element()
+}
+
 /// The one row implementation both quota surfaces paint (TS exports
 /// `QuotaRow` for the same reason — the side-panel card and the plan page
 /// cannot drift apart visually): `counts` renders `used / total` instead of
@@ -173,15 +220,43 @@ pub(crate) fn quota_bar_row(
     reset_ms: Option<u64>,
     counts: Option<(u64, u64)>,
 ) -> AnyElement {
-    let clamped = percent.clamp(0.0, 100.0);
+    quota_bar_row_f64(
+        theme,
+        label,
+        percent,
+        reset_ms,
+        counts.map(|(used, total)| (used as f64, total as f64)),
+    )
+}
+
+/// The trailing text of a quota row (TS `QuotaRow`'s value): `used / total`
+/// when the API carries counts, else `NN%`; the local reset stamp follows.
+pub(crate) fn quota_row_line(
+    percent: f64,
+    reset_ms: Option<u64>,
+    counts: Option<(f64, f64)>,
+) -> String {
     let value = match counts {
-        Some((used, total)) => format!("{used} / {total}"),
+        Some((used, total)) => format!("{} / {}", fmt_count(used), fmt_count(total)),
         None => format!("{}%", fmt_percent(percent)),
     };
-    let line = match reset_ms {
+    match reset_ms {
         Some(reset) => format!("{value} · {}", fmt_stamp(reset)),
         None => value,
-    };
+    }
+}
+
+/// The shared row with floating-point counts (the standard `quota/status`
+/// meter's `used` / `limit` are numbers, not necessarily integers).
+pub(crate) fn quota_bar_row_f64(
+    theme: &Theme,
+    label: &str,
+    percent: f64,
+    reset_ms: Option<u64>,
+    counts: Option<(f64, f64)>,
+) -> AnyElement {
+    let clamped = percent.clamp(0.0, 100.0);
+    let line = quota_row_line(percent, reset_ms, counts);
     div()
         .px(px(16.))
         .py(px(6.))
@@ -813,6 +888,29 @@ impl Workbench {
         // ---- the allowance itself (GLM only — see the module doc) ----
         let allowance: Vec<AnyElement> = if page.quota_unavailable {
             vec![config_empty(&theme, &t!("quota.unavailable"))]
+        } else if let Some(pools) = page.pools.as_ref() {
+            let glm_pool = pools.iter().find(|p| p.pool_id == "glm");
+            match glm_pool {
+                Some(pool) if pool.state.as_deref() == Some("unavailable") => vec![config_empty(
+                    &theme,
+                    pool.description
+                        .as_deref()
+                        .filter(|d| !d.is_empty())
+                        .unwrap_or(&t!("quota.unavailable")),
+                )],
+                Some(pool) if !pool.meters.is_empty() => pool
+                    .meters
+                    .iter()
+                    .map(|meter| meter_row(&theme, meter))
+                    .collect(),
+                _ if page.loading => {
+                    // The frame's spinner-while-nothing-shown: a refresh
+                    // over an already-populated list keeps the list on
+                    // screen (empty GLM pool while another read is in flight).
+                    vec![config_empty(&theme, &t!("zconfig.loading"))]
+                }
+                _ => vec![config_empty(&theme, &t!("quota.unavailable"))],
+            }
         } else if page.glm_kind.as_deref() == Some("success") {
             page.glm_items
                 .iter()
@@ -1017,9 +1115,33 @@ mod tests {
     // re-exports GPUI's `test` macro, which would shadow Rust's built-in
     // #[test] (the kit's own doc note).
     use super::{
-        fmt_percent, heat_rgb, is_team_plan, provider_label, window_used_percent, QuotaPageView,
+        fmt_percent, heat_rgb, is_team_plan, provider_label, quota_row_line,
+        window_used_percent, QuotaPageView,
     };
+    use crate::local_time::fmt_stamp;
     use protocol::settings::ResetCardType;
+
+    #[test]
+    fn quota_row_line_shows_counts_when_reported_else_the_percent() {
+        // A standard meter's `used` / `limit` are numbers, not necessarily
+        // integers; both present replace the percent.
+        assert_eq!(
+            quota_row_line(12.5, None, Some((125.0, 1000.0))),
+            "125 / 1000"
+        );
+        assert_eq!(
+            quota_row_line(12.5, None, Some((12.5, 1000.0))),
+            "12.5 / 1000"
+        );
+        // One of the two is not a pair: the percent stays.
+        assert_eq!(quota_row_line(12.34, None, None), "12.3%");
+        assert_eq!(quota_row_line(140.0, None, None), "140%");
+        // The local reset stamp follows the value.
+        assert_eq!(
+            quota_row_line(12.5, Some(1_798_106_400_000), None),
+            format!("12.5% · {}", fmt_stamp(1_798_106_400_000))
+        );
+    }
 
     #[test]
     fn percent_shapes_match_the_ts_rounding() {
@@ -1069,5 +1191,67 @@ mod tests {
         // An exhausted week must not let a 5-hour card skip its warning.
         assert_eq!(window_used_percent(&page, ResetCardType::FiveHour), 93.5);
         assert_eq!(window_used_percent(&page, ResetCardType::Week), 12.0);
+    }
+
+    #[test]
+    fn window_usage_reads_the_standard_glm_pool_alone_and_the_legacy_snapshot_only_without_it() {
+        use protocol::quota::{QuotaMeter, QuotaPool};
+        let mut page = QuotaPageView::default();
+        page.pools = Some(vec![
+            QuotaPool {
+                pool_id: "glm".into(),
+                label: Some("GLM Coding Plan".into()),
+                description: None,
+                state: Some("available".into()),
+                meters: vec![
+                    QuotaMeter {
+                        meter_id: "token_5h".into(),
+                        used_percent: Some(93.5),
+                        ..Default::default()
+                    },
+                    QuotaMeter {
+                        meter_id: "token_week".into(),
+                        used_percent: Some(12.0),
+                        ..Default::default()
+                    },
+                ],
+            },
+            QuotaPool {
+                pool_id: "opencode".into(),
+                meters: vec![QuotaMeter {
+                    meter_id: "token_5h".into(),
+                    used_percent: Some(1.0),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(window_used_percent(&page, ResetCardType::FiveHour), 93.5);
+        assert_eq!(window_used_percent(&page, ResetCardType::Week), 12.0);
+
+        // A GLM pool lacking the card's own meter reads as 0: the legacy
+        // snapshot beside it is the private form of the same number and is
+        // not consulted (nor is another provider's pool).
+        page.pools.as_mut().unwrap()[0].meters.clear();
+        page.glm_items = vec![protocol::quota::QuotaItem {
+            key: "token_week".into(),
+            label: "Week".into(),
+            used_percent: 44.0,
+            left_percent: None,
+            used_count: None,
+            total_count: None,
+            next_reset_time: None,
+            detail: None,
+        }];
+        assert_eq!(window_used_percent(&page, ResetCardType::Week), 0.0);
+        assert_eq!(window_used_percent(&page, ResetCardType::FiveHour), 0.0);
+
+        // An empty snapshot is still a snapshot.
+        page.pools = Some(Vec::new());
+        assert_eq!(window_used_percent(&page, ResetCardType::Week), 0.0);
+
+        // No snapshot (the hub REST lane): the legacy payload counts.
+        page.pools = None;
+        assert_eq!(window_used_percent(&page, ResetCardType::Week), 44.0);
     }
 }

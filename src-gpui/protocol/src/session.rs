@@ -307,20 +307,12 @@ pub enum WireRequest {
         config_id: String,
         value: String,
     },
-    /// `_zcode/session/edit_user_message` (rewind spec §4.1): edit-and-resend
-    /// the latest user message. The ack is the cue to resume the rewritten
-    /// tail; the replacement turn reports through the regular update/state
-    /// pipeline.
-    EditMessage {
+    /// `session/rewind {sessionId, cursorId}`: the standard V2 rewind. A
+    /// success answers after `session_rewound`; the pending replacement
+    /// prompt then goes out at once.
+    Rewind {
         session_id: String,
-        message_id: String,
-        new_text: String,
-    },
-    /// `_zcode/session/retry_turn` (rewind spec §4.2); `message_id` omitted
-    /// means the bridge resolves the latest retryable turn itself.
-    RetryTurn {
-        session_id: String,
-        message_id: Option<String>,
+        cursor_id: String,
     },
     /// `_zcode/queue/get` — re-reads the session's server queue (a topic
     /// subscribed earlier pushes nothing on its own).
@@ -529,6 +521,12 @@ pub enum PromptFailure {
     /// Images cannot ride the queued path (`attachmentsNotQueued`): the draft
     /// waits for a session that starts a turn with it. Nothing to say.
     Attachments,
+    /// The rewound message could no longer be edited (`rewindLost`): reload
+    /// the session and keep the draft in the composer.
+    RewindLost,
+    /// The edit prompt carried non-text blocks (`rewindNeedsText`): the rewind
+    /// is still pending; send text only.
+    RewindNeedsText,
     /// The server refused the prompt; `message` is its wording.
     Rejected(String),
 }
@@ -635,6 +633,33 @@ struct PendingLoad {
     /// non-loading `state_update` arriving after this outranks
     /// `replayMeta.turnActive`.
     state_seq_at_start: u64,
+}
+
+/// The held rewind cursor: the newest `cursor_update` whose
+/// `capabilities.rewind` is an object, until withdrawn or discarded. The
+/// cursor id is opaque and only passed back verbatim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewindCursor {
+    pub cursor_id: String,
+    /// The anchored user message (`anchor.messageId`).
+    pub message_id: String,
+}
+
+/// What a pending rewind will send once `session/rewind` answers: the
+/// replacement prompt text (the original text for a regenerate, captured
+/// before `session_rewound` cuts the row) and the chip kind.
+#[derive(Debug, Clone, PartialEq)]
+struct PendingRewindSend {
+    kind: RewindKind,
+    text: String,
+}
+
+/// A cursor's anchor and current rewind capability, keyed by opaque cursor
+/// id. `session_rewound` resolves its cursor to the anchored message.
+#[derive(Debug, Clone, PartialEq)]
+struct CursorState {
+    message_id: String,
+    rewind: bool,
 }
 
 /// The session-scoped half of the app store. Field-for-field port of the
@@ -780,10 +805,20 @@ pub struct SessionCore {
     /// rows, never as transcript messages, until their answer places them.
     /// Not the outbox — nothing can edit, discard or re-send these.
     sending_prompts: HashMap<String, Vec<SendingPrompt>>,
-    /// Armed by the rewind result handler while its post-ack `session/load`
-    /// is in flight; stamped into `rewind_mark` (at the message count the
-    /// reload produced) when that load lands, dropped if it fails.
-    pending_rewind_mark: Option<RewindKind>,
+    /// Cursors announced by `cursor_update`, keyed by opaque cursor id.
+    cursors: HashMap<String, CursorState>,
+    /// The held rewindable cursor (latest user message; newest cursor with
+    /// `capabilities.rewind` an object).
+    pub rewind_cursor: Option<RewindCursor>,
+    /// The pending replacement prompt of our own rewind, waiting for the
+    /// `session/rewind` answer (`session_rewound` may arrive first).
+    pending_rewind: Option<PendingRewindSend>,
+    /// Session total tokens from `usage_update.cumulativeUsage`: each value
+    /// replaces the previous one; never added to by `token_usage`.
+    pub cumulative_usage: Option<Value>,
+    /// The sum of `token_usage` updates received during the current turn
+    /// (between turn start and idle snapshot).
+    turn_token_usage: Option<Value>,
 }
 
 impl SessionCore {
@@ -849,13 +884,57 @@ impl SessionCore {
         update: SessionUpdate,
         meta: Option<Value>,
     ) {
+        let kind = update.session_update.as_str();
+        // Standard rewind cursors and the rewind cut apply at once: they are
+        // session state, never transcript content to batch.
+        if kind == "cursor_update" {
+            self.apply_cursor_update(session_id, &update);
+            return;
+        }
+        if kind == "session_rewound" {
+            self.apply_session_rewound(now_ms, session_id, &update);
+            return;
+        }
+        // Token accounting is kept outside the update batch: `token_usage`
+        // must reach the idle snapshot that follows it, and the cumulative
+        // total replaces wholesale.
+        if kind == "token_usage" {
+            self.apply_token_usage(session_id, &update);
+            return;
+        }
+        if kind == "usage_update" {
+            self.apply_cumulative_usage(session_id, &update);
+        }
         // Background work is session-level state, not transcript: it applies
         // at once, outside the page/replay buffers (a resume replays the live
         // items after the transcript, so nothing here is replay-shaped). The
         // update still takes the transcript path below — a workflow's card is
-        // ordinary content too.
-        if BACKGROUND_KINDS.contains(&update.session_update.as_str()) {
-            self.apply_background(session_id, &update);
+        // ordinary content too. Foreground terminal frames (bare announce,
+        // bytes, exit) are transcript content for the matching tool card,
+        // never a background task.
+        if BACKGROUND_KINDS.contains(&kind) {
+            if matches!(kind, "terminal_update" | "terminal_output_chunk") {
+                let owned = self.is_background_terminal(session_id, &update);
+                let registration = kind == "terminal_update"
+                    && update.rest.get("exitStatus").is_none()
+                    && (update.rest.get("output").is_some()
+                        || update
+                            .rest
+                            .get("_meta")
+                            .and_then(|m| m.get("zcode"))
+                            .and_then(|z| z.get("taskId"))
+                            .is_some());
+                if owned || registration {
+                    self.apply_background(session_id, &update);
+                    // A background list's terminal owns its frames; the
+                    // transcript path leaves the cards alone.
+                    return;
+                }
+                // A foreground terminal frame: nothing background to fold,
+                // it flows to the tool card through the update batch.
+            } else {
+                self.apply_background(session_id, &update);
+            }
         }
         if self.child_parent.contains_key(session_id) {
             // A subagent child's row: its transcript only — batched with the
@@ -1110,6 +1189,237 @@ impl SessionCore {
         self.earlier_session = None;
     }
 
+    /// Whether `update`'s terminal belongs to a background task this session
+    /// already lists (the background list owns its bytes and exit; the
+    /// transcript card is left alone).
+    fn is_background_terminal(&self, session_id: &str, update: &SessionUpdate) -> bool {
+        if !matches!(
+            update.session_update.as_str(),
+            "terminal_update" | "terminal_output_chunk"
+        ) {
+            return false;
+        }
+        let Some(terminal_id) = update.rest.get("terminalId").and_then(Value::as_str) else {
+            return false;
+        };
+        self.background.get(session_id).is_some_and(|state| {
+            state
+                .tasks
+                .iter()
+                .any(|t| matches!(t, BackgroundTask::Terminal(x) if x.terminal_id == terminal_id))
+        })
+    }
+
+    /// Tracks a `cursor_update`: an anchor plus the capabilities it carries.
+    /// A `capabilities.rewind` object makes it the held rewind cursor,
+    /// `rewind: null` withdraws it; the anchor rides only the first update.
+    fn apply_cursor_update(&mut self, session_id: &str, update: &SessionUpdate) {
+        if self.active_session_id.as_deref() != Some(session_id) {
+            return;
+        }
+        let Some(cursor_id) = update
+            .rest
+            .get("cursorId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let anchor_message = update
+            .rest
+            .get("anchor")
+            .and_then(|a| a.get("type").and_then(Value::as_str).map(|t| (a, t)))
+            .filter(|(_, t)| *t == "user_message")
+            .and_then(|(a, _)| a.get("messageId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let rewind_cap = update
+            .rest
+            .get("capabilities")
+            .and_then(|c| c.get("rewind"));
+        let entry = self.cursors.remove(cursor_id);
+        let message_id = anchor_message.or_else(|| entry.as_ref().map(|e| e.message_id.clone()));
+        let Some(message_id) = message_id else {
+            if let Some(entry) = entry {
+                self.cursors.insert(cursor_id.to_owned(), entry);
+            }
+            return;
+        };
+        let rewind = match rewind_cap {
+            Some(v) if v.is_object() => true,
+            Some(v) if v.is_null() => false,
+            Some(_) => false,
+            None => entry.as_ref().map(|e| e.rewind).unwrap_or(false),
+        };
+        if rewind_cap.is_some() && !rewind {
+            // A withdrawal frees the held slot when it was this cursor.
+            if self
+                .rewind_cursor
+                .as_ref()
+                .is_some_and(|c| c.cursor_id == cursor_id)
+            {
+                self.rewind_cursor = None;
+            }
+            self.cursors.insert(
+                cursor_id.to_owned(),
+                CursorState {
+                    message_id: message_id.clone(),
+                    rewind: false,
+                },
+            );
+            return;
+        }
+        self.cursors.insert(
+            cursor_id.to_owned(),
+            CursorState {
+                message_id: message_id.clone(),
+                rewind,
+            },
+        );
+        if rewind {
+            self.rewind_cursor = Some(RewindCursor {
+                cursor_id: cursor_id.to_owned(),
+                message_id,
+            });
+        }
+    }
+
+    /// A `session_rewound`: remove the anchored user message and every
+    /// entity after it, discard the rewound cursor and every cursor anchored
+    /// to a removed entity, and clear a cached resume watermark naming a
+    /// removed message. The composer is untouched.
+    fn apply_session_rewound(&mut self, now_ms: u64, session_id: &str, update: &SessionUpdate) {
+        if self.active_session_id.as_deref() != Some(session_id) {
+            return;
+        }
+        // Earlier frames still sitting in the coalescing batch belong before
+        // the cut; apply them first so the truncation below removes the tail
+        // they built instead of letting them land after it.
+        self.flush_update_batch(now_ms);
+        let Some(cursor_id) = update
+            .rest
+            .get("cursorId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let anchored_message = self
+            .cursors
+            .get(cursor_id)
+            .map(|c| c.message_id.clone())
+            .or_else(|| {
+                self.rewind_cursor
+                    .as_ref()
+                    .filter(|c| c.cursor_id == cursor_id)
+                    .map(|c| c.message_id.clone())
+            });
+        let Some(message_id) = anchored_message else {
+            // Unknown cursor: still drop the held cursor if it names it.
+            if self
+                .rewind_cursor
+                .as_ref()
+                .is_some_and(|c| c.cursor_id == cursor_id)
+            {
+                self.rewind_cursor = None;
+            }
+            return;
+        };
+        let cut = self
+            .messages
+            .iter()
+            .position(|m| m.id == message_id || m.mid.as_deref() == Some(message_id.as_str()));
+        let Some(cut) = cut else {
+            return;
+        };
+        // Any update already buffered for the removed tail dies with it.
+        let removed_ids: HashSet<String> = self.messages[cut..]
+            .iter()
+            .flat_map(|m| std::iter::once(m.id.clone()).chain(m.mid.clone()))
+            .collect();
+        self.messages.truncate(cut);
+        self.plan_entries = None;
+        // Discard the rewound cursor and every cursor anchored to a removed
+        // entity.
+        self.cursors
+            .retain(|cid, c| !(cid == cursor_id || removed_ids.contains(&c.message_id)));
+        if self
+            .rewind_cursor
+            .as_ref()
+            .is_some_and(|c| c.cursor_id == cursor_id || removed_ids.contains(&c.message_id))
+        {
+            self.rewind_cursor = None;
+        }
+        // The background list and child transcripts are bridge-owned: a task
+        // the rewound turn started may still be running, and the next snapshot
+        // / task events keep them true. Only the transcript is cut here.
+        // Clear resume watermarks that name a removed message.
+        self.clear_watermarks(session_id, &removed_ids);
+        // The boundary chip sits where the cut happened. A pending rewind
+        // of ours names its kind; another holder's is an edit boundary.
+        let kind = self
+            .pending_rewind
+            .as_ref()
+            .map(|p| p.kind)
+            .unwrap_or(RewindKind::Edit);
+        self.rewind_mark = Some((kind, cut));
+    }
+
+    /// Clear a cached resume watermark (`last_message_id`) naming a removed
+    /// message, in the replay cache and any pending load snapshot.
+    fn clear_watermarks(&mut self, session_id: &str, removed: &HashSet<String>) {
+        self.cache
+            .clear_tail_if(session_id, |id| removed.contains(id));
+        if let Some(pending) = self.pending_load.as_mut() {
+            if pending.session_id == session_id {
+                if let Some(snap) = pending.snapshot.as_mut() {
+                    if snap
+                        .last_message_id
+                        .as_deref()
+                        .is_some_and(|id| removed.contains(id))
+                    {
+                        snap.last_message_id = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// `token_usage`: sums into the turn accumulator while a turn is active;
+    /// outside a turn it counts toward nothing per-turn (the cumulative total
+    /// already includes it).
+    fn apply_token_usage(&mut self, session_id: &str, update: &SessionUpdate) {
+        if self.active_session_id.as_deref() != Some(session_id) {
+            return;
+        }
+        if !self.is_running {
+            return;
+        }
+        let Some(usage) = update.rest.get("usage").filter(|u| u.is_object()) else {
+            return;
+        };
+        self.turn_token_usage = Some(match self.turn_token_usage.take() {
+            Some(prev) => add_usage(&prev, usage),
+            None => usage.clone(),
+        });
+    }
+
+    /// `usage_update.cumulativeUsage`: replaces the session total wholesale;
+    /// `token_usage` never adds to it.
+    fn apply_cumulative_usage(&mut self, session_id: &str, update: &SessionUpdate) {
+        if self.active_session_id.as_deref() != Some(session_id) {
+            return;
+        }
+        if let Some(cumulative) = update.rest.get("cumulativeUsage") {
+            self.cumulative_usage = if cumulative.is_object() {
+                Some(cumulative.clone())
+            } else {
+                None
+            };
+        }
+    }
+
     // ---- cache snapshot ----
 
     /// Snapshots the active session into the replay cache. Skipped while a
@@ -1201,8 +1511,8 @@ impl SessionCore {
     /// active session, the running UI. The idle snapshot carries the turn's
     /// usage block and clocks, and it — not the prompt response — ends the
     /// turn for the sender too (V2 answers `session/prompt` at insertion).
-    /// The bridge's `_zcode_loading` state reads as running (a resume in
-    /// flight); `turn` then describes what is being loaded.
+    /// An attach marker is the standard `running` state carrying
+    /// `_meta.zcode.loading`; `turn` then describes what is being loaded.
     ///
     /// Every attach ends with an idle snapshot, so "just finished" and the
     /// unread count are raised only for a turn this client saw running: a
@@ -1226,7 +1536,7 @@ impl SessionCore {
             self.last_non_loading_state
                 .insert(session_id.to_owned(), (self.state_update_seq, running));
             if running {
-                // A real new turn (not `_zcode_loading` on attach): whatever
+                // A real new turn (not an attach loading marker): whatever
                 // failed before it is history.
                 self.turn_errors.remove(session_id);
             } else if let Some(error) = turn.and_then(|info| {
@@ -1304,6 +1614,10 @@ impl SessionCore {
         }
         if running {
             let was_running = self.is_running;
+            if !was_running && !loading {
+                // A real new turn opens: no earlier turn's tokens carry in.
+                self.turn_token_usage = None;
+            }
             self.is_running = true;
             // The bridge's live rate of the turn under way (bridge ADR-0037's
             // 2026-12-11 amendment). A running window opens on no reading —
@@ -1322,7 +1636,8 @@ impl SessionCore {
         // readouts below are the figure it ended with.
         self.live_tps = None;
         if let Some(info) = turn {
-            if let Some(usage) = info.usage.as_ref().filter(|u| !u.is_null()) {
+            let usage = self.turn_token_usage.take();
+            if let Some(usage) = usage.as_ref().filter(|u| !u.is_null()) {
                 let seconds = info.turn_ms.map(|ms| (ms / 1000.0).max(0.1));
                 let llm_secs = info.llm_ms.map(|ms| ms / 1000.0);
                 self.apply_turn_usage(session_id, usage, seconds, llm_secs, info.tps);
@@ -1347,6 +1662,7 @@ impl SessionCore {
     fn stop_running(&mut self) {
         self.is_running = false;
         self.live_tps = None;
+        self.turn_token_usage = None;
     }
 
     /// Turn end: the spinner goes, the view is cached, the outbox's head
@@ -1951,7 +2267,30 @@ impl SessionCore {
         if may_start {
             self.own_turns.remove(&req.session_id);
         }
+        let reason = error.reason_code();
         self.requeue_head(req);
+        let rewind_failure = match reason {
+            Some("rewindLost") => {
+                // Nothing is pending any more: the runtime reloads the
+                // session and prefills the draft from the outbox head.
+                self.pending_rewind = None;
+                Some(PromptFailure::RewindLost)
+            }
+            Some("rewindNeedsText") => {
+                // The rewind is still pending: the runtime retries text only.
+                Some(PromptFailure::RewindNeedsText)
+            }
+            _ => None,
+        };
+        if let Some(failure) = rewind_failure {
+            if !self.local_prompt_active
+                && self.active_session_id.as_deref() == Some(req.session_id.as_str())
+            {
+                self.stop_running();
+                self.cache_active_snapshot();
+            }
+            return Some(failure);
+        }
         // No turn started for this prompt. A prompt of ours still unanswered
         // may own one, though — its snapshots keep the composer locked.
         if !self.local_prompt_active
@@ -1960,7 +2299,7 @@ impl SessionCore {
             self.stop_running();
             self.cache_active_snapshot();
         }
-        Some(match error.reason_code() {
+        Some(match reason {
             Some("heldQueueDispositionRequired") => PromptFailure::Held,
             Some("guard.heldQueueConfirmationStale") => PromptFailure::HeldStale,
             Some("attachmentsNotQueued") => PromptFailure::Attachments,
@@ -2474,75 +2813,108 @@ impl SessionCore {
         true
     }
 
-    // ---- rewind (bridge spec: edit & resend / regenerate) ----
+    // ---- rewind (ACP 2.16.0: cursors, session/rewind, session_rewound) ----
 
-    /// Edit-and-resend the latest user message (`_zcode/session/edit_user_message`).
-    /// The bridge raises busy at handler entry, but that broadcast races the
-    /// ack — the optimistic `is_running` closes the composer gap in between
-    /// (the TS store does the same). A failure unlocks in
-    /// [`Self::on_rewind_failed`]; a success keeps the lock: the busy window
-    /// spans the whole replacement turn, whose state snapshots re-assert it.
-    pub fn edit_user_message(&mut self, message_id: &str, new_text: &str) -> bool {
+    /// The text of the user message a rewind cursor anchors, as the bridge
+    /// reads it for its regenerate match: every text part joined with `""`.
+    fn anchored_user_text(&self, message_id: &str) -> Option<String> {
+        let msg = self
+            .messages
+            .iter()
+            .find(|m| m.id == message_id || m.mid.as_deref() == Some(message_id))?;
+        let mut text = String::new();
+        for p in &msg.parts {
+            match p {
+                ChatPart::Text { text: part } => text.push_str(part),
+                _ => {}
+            }
+        }
+        Some(text)
+    }
+
+    /// Edit-and-resend over the standard `session/rewind`: `cursor_id` is
+    /// the held rewind cursor's opaque id; after the answer the replacement
+    /// prompt (text-only) goes out at once. True when the request was
+    /// queued.
+    pub fn edit_user_message(&mut self, cursor_id: &str, new_text: &str) -> bool {
+        self.begin_rewind(cursor_id, RewindKind::Edit, new_text.to_owned())
+    }
+
+    /// Regenerate the anchored user message: the original text is captured
+    /// now, BEFORE `session_rewound` removes the row; the bridge matches the
+    /// emitted prompt text to recognize the regenerate.
+    pub fn regenerate(&mut self, cursor_id: &str) -> bool {
+        let Some(cursor) = self
+            .rewind_cursor
+            .as_ref()
+            .filter(|c| c.cursor_id == cursor_id)
+        else {
+            return false;
+        };
+        let Some(text) = self.anchored_user_text(&cursor.message_id) else {
+            return false;
+        };
+        self.begin_rewind(cursor_id, RewindKind::Retry, text)
+    }
+
+    fn begin_rewind(&mut self, cursor_id: &str, kind: RewindKind, text: String) -> bool {
         let sid = match &self.active_session_id {
             Some(s) => s.clone(),
             None => return false,
         };
-        if !self.conn_open {
+        if !self.conn_open
+            || self
+                .rewind_cursor
+                .as_ref()
+                .is_none_or(|c| c.cursor_id != cursor_id)
+        {
             return false;
         }
         self.is_running = true;
-        self.outbox.push(WireRequest::EditMessage {
+        self.pending_rewind = Some(PendingRewindSend { kind, text });
+        self.outbox.push(WireRequest::Rewind {
             session_id: sid,
-            message_id: message_id.to_owned(),
-            new_text: new_text.to_owned(),
+            cursor_id: cursor_id.to_owned(),
         });
         true
     }
 
-    /// Regenerate (`_zcode/session/retry_turn`): `message_id` names the
-    /// assistant row via its mid; None = the bridge's default-latest.
-    pub fn retry_turn(&mut self, message_id: Option<&str>) -> bool {
-        let sid = match &self.active_session_id {
-            Some(s) => s.clone(),
-            None => return false,
-        };
-        if !self.conn_open {
-            return false;
-        }
-        self.is_running = true;
-        self.outbox.push(WireRequest::RetryTurn {
-            session_id: sid,
-            message_id: message_id.map(str::to_owned),
-        });
-        true
-    }
-
-    /// The rewind ack landed (admission): reload the rewritten tail (the
-    /// discarded branch is gone from the store) and arm the boundary chip.
-    /// The replacement turn streams on its own — its state snapshots keep
-    /// the composer locked, never the ack.
-    pub fn on_rewind_result(&mut self, kind: RewindKind) {
-        let sid = match &self.active_session_id {
-            Some(s) => s.clone(),
-            None => return,
-        };
-        self.load_session(&sid);
-        self.pending_rewind_mark = Some(kind);
-    }
-
-    /// The rewind request failed: undo the optimistic lock (the TS notice
-    /// path is not ported; the runtime logs the message).
-    pub fn on_rewind_failed(&mut self, _message: &str) {
-        self.stop_running();
-        self.pending_rewind_mark = None;
-    }
-
-    /// The post-rewind reload settled: the chip anchors at the message count
-    /// the reload produced — everything above is kept history, everything
-    /// below is the rewound-and-resent content streaming in after.
-    fn apply_pending_rewind_mark(&mut self) {
-        if let Some(kind) = self.pending_rewind_mark.take() {
-            self.rewind_mark = Some((kind, self.messages.len()));
+    /// The `session/rewind` request settled. On success the pending
+    /// replacement prompt goes out at once (text-only blocks); on `-32602`
+    /// the stale cursor is dropped and the view refreshed. Other failures
+    /// unlock and leave the view alone.
+    pub fn on_rewind_result(&mut self, now_ms: u64, result: Result<Value, AcpRequestError>) {
+        match result {
+            Ok(_) => {
+                let Some(PendingRewindSend { text, .. }) = self.pending_rewind.take() else {
+                    return;
+                };
+                self.stop_running();
+                self.run_prompt(
+                    now_ms,
+                    PromptDraft {
+                        text,
+                        images: Vec::new(),
+                    },
+                    PromptMeta::default(),
+                );
+            }
+            Err(error) => {
+                self.pending_rewind = None;
+                self.stop_running();
+                if error.code() == Some(-32602) {
+                    // The cursor was unknown or no longer rewindable: nothing
+                    // was cancelled or cut. Drop the stale cursor and refresh.
+                    if let Some(cursor) = &self.rewind_cursor {
+                        let stale = cursor.cursor_id.clone();
+                        self.cursors.remove(&stale);
+                    }
+                    self.rewind_cursor = None;
+                    if let Some(sid) = self.active_session_id.clone() {
+                        self.load_session(&sid);
+                    }
+                }
+            }
         }
     }
 
@@ -2574,7 +2946,11 @@ impl SessionCore {
         self.loading_session = false;
         self.stop_running();
         self.rewind_mark = None;
-        self.pending_rewind_mark = None;
+        self.rewind_cursor = None;
+        self.cursors.clear();
+        self.pending_rewind = None;
+        self.turn_token_usage = None;
+        self.cumulative_usage = None;
         self.local_prompt_active = false;
         self.in_flight_prompts.clear();
         self.sending_prompts.clear();
@@ -2642,9 +3018,13 @@ impl SessionCore {
         self.loading_earlier = false;
         self.loading_session = true;
         self.stop_running();
-        // A rewind result handler re-arms pending_rewind_mark AFTER its
-        // load_session call, so clearing here is safe for both callers.
         self.rewind_mark = None;
+        if switched_session {
+            self.rewind_cursor = None;
+            self.cursors.clear();
+            self.pending_rewind = None;
+            self.cumulative_usage = None;
+        }
         // The in-flight prompt belonged to the session being left (or to a
         // turn this load is about to replace): its response must not settle
         // whatever the attach restores. The attach's own state snapshot then
@@ -2780,9 +3160,6 @@ impl SessionCore {
                 self.refresh_server_queue(req.session_id.as_str());
                 self.refresh_turn_summaries(req.session_id.as_str());
                 self.flush_pending(now_ms);
-                // AFTER the flush: the chip anchors at the final message
-                // count, batched replay chunks included.
-                self.apply_pending_rewind_mark();
                 return;
             }
             // History moved while away: drop the painted snapshot and replay
@@ -2848,9 +3225,6 @@ impl SessionCore {
         self.refresh_server_queue(req.session_id.as_str());
         self.refresh_turn_summaries(req.session_id.as_str());
         self.flush_pending(now_ms);
-        // AFTER the flush: the chip anchors at the final message count,
-        // batched replay chunks included.
-        self.apply_pending_rewind_mark();
     }
 
     /// A `session/resume` failed. The in-flight batch AND the
@@ -2876,13 +3250,6 @@ impl SessionCore {
         // The resume's loading snapshot read as running; with the load dead
         // nothing would clear it.
         if self.active_session_id.as_deref() == Some(req.session_id.as_str()) {
-            self.stop_running();
-        }
-        // A post-rewind reload that fails leaves the optimistic lock on
-        // forever — settle it here (a turn genuinely running re-raises it
-        // with its next state snapshot).
-        if self.pending_rewind_mark.is_some() {
-            self.pending_rewind_mark = None;
             self.stop_running();
         }
         if req.limit == REPLAY_TAIL_LIMIT
@@ -2914,7 +3281,11 @@ impl SessionCore {
         self.loading_session = false;
         self.stop_running();
         self.rewind_mark = None;
-        self.pending_rewind_mark = None;
+        self.rewind_cursor = None;
+        self.cursors.clear();
+        self.pending_rewind = None;
+        self.cumulative_usage = None;
+        self.turn_token_usage = None;
         self.local_prompt_active = false;
         self.in_flight_prompts.clear();
         self.sending_prompts.clear();
@@ -3081,29 +3452,41 @@ impl SessionCore {
     }
 }
 
-/// appStore's `cacheHitRate`: cachedRead / (input + cachedRead + cachedWrite)
-/// — the ACP de-facto convention (inputTokens is cache-exclusive; the bridge
-/// normalizes the backend's inclusive counts). None when the turn reported
+/// ACP 2.16.0 `Usage`: `inputTokens` INCLUDES the cache tokens, so the cache
+/// hit rate is `cachedReadTokens / inputTokens`. None when the turn reported
 /// no cache numbers at all (the caller keeps the previous rate then).
 pub fn cache_hit_rate(usage: &Value) -> Option<u32> {
     if !usage.is_object() {
         return None;
     }
     let cached_read = usage.get("cachedReadTokens").and_then(Value::as_f64)?;
-    let input = usage
-        .get("inputTokens")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let write = usage
-        .get("cachedWriteTokens")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let denom = input + cached_read + write;
-    if denom > 0.0 {
-        Some((cached_read / denom * 100.0).round() as u32)
+    let input = usage.get("inputTokens").and_then(Value::as_f64)?;
+    if input > 0.0 {
+        Some((cached_read / input * 100.0).round() as u32)
     } else {
         None
     }
+}
+
+/// Sum two `Usage` objects: a count either side did not report stays
+/// unreported; `totalTokens` sums when both carry it.
+fn add_usage(a: &Value, b: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for field in [
+        "totalTokens",
+        "inputTokens",
+        "outputTokens",
+        "thoughtTokens",
+        "cachedReadTokens",
+        "cachedWriteTokens",
+    ] {
+        let x = a.get(field).and_then(Value::as_f64);
+        let y = b.get(field).and_then(Value::as_f64);
+        if let (Some(x), Some(y)) = (x, y) {
+            out.insert(field.to_owned(), json!(x + y));
+        }
+    }
+    Value::Object(out)
 }
 
 fn append_text(msg: &mut crate::chat::ChatMessage, text: &str) {
@@ -3252,10 +3635,68 @@ mod tests {
     fn cursor_update(message_id: &str) -> SessionUpdate {
         SessionUpdate::with_rest(
             "cursor_update",
-            serde_json::Map::from_iter([(
-                "cursorId".to_owned(),
-                json!(format!("after:{message_id}")),
-            )]),
+            serde_json::Map::from_iter([
+                ("cursorId".to_owned(), json!(format!("after:{message_id}"))),
+                (
+                    "anchor".to_owned(),
+                    json!({
+                        "type": "user_message",
+                        "messageId": message_id,
+                        "position": "after",
+                    }),
+                ),
+                ("capabilities".to_owned(), json!({ "fork": {} })),
+            ]),
+        )
+    }
+
+    /// The rewind cursor the bridge announces for the latest user message.
+    fn rewind_cursor_update(message_id: &str) -> SessionUpdate {
+        SessionUpdate::with_rest(
+            "cursor_update",
+            serde_json::Map::from_iter([
+                ("cursorId".to_owned(), json!(format!("before:{message_id}"))),
+                (
+                    "anchor".to_owned(),
+                    json!({
+                        "type": "user_message",
+                        "messageId": message_id,
+                        "position": "before",
+                    }),
+                ),
+                ("capabilities".to_owned(), json!({ "rewind": {} })),
+            ]),
+        )
+    }
+
+    fn withdraw_rewind_cursor(cursor_id: &str) -> SessionUpdate {
+        SessionUpdate::with_rest(
+            "cursor_update",
+            serde_json::Map::from_iter([
+                ("cursorId".to_owned(), json!(cursor_id)),
+                ("capabilities".to_owned(), json!({ "rewind": null })),
+            ]),
+        )
+    }
+
+    fn session_rewound(cursor_id: &str) -> SessionUpdate {
+        SessionUpdate::with_rest(
+            "session_rewound",
+            serde_json::Map::from_iter([("cursorId".to_owned(), json!(cursor_id))]),
+        )
+    }
+
+    fn token_usage(usage: Value) -> SessionUpdate {
+        SessionUpdate::with_rest(
+            "token_usage",
+            serde_json::Map::from_iter([("usage".to_owned(), usage)]),
+        )
+    }
+
+    fn usage_update(rest: Value) -> SessionUpdate {
+        SessionUpdate::with_rest(
+            "usage_update",
+            rest.as_object().cloned().unwrap_or_default(),
         )
     }
 
@@ -3312,6 +3753,8 @@ mod tests {
     }
 
     /// `idle_with`, with the rate the bridge publishes beside the clocks.
+    /// The turn's usage reaches the client as `token_usage` updates ahead of
+    /// the idle snapshot.
     fn idle_with_rate(
         core: &mut SessionCore,
         now_ms: u64,
@@ -3321,12 +3764,14 @@ mod tests {
         llm_ms: Option<f64>,
         tps: Option<f64>,
     ) {
+        if core.is_running {
+            core.on_update(now_ms, sid, token_usage(usage), None);
+        }
         core.on_state_update(
             now_ms,
             sid,
             false,
             Some(&StateInfo {
-                usage: Some(usage),
                 turn_ms: Some(turn_ms),
                 llm_ms,
                 tps,
@@ -3489,9 +3934,10 @@ mod tests {
     }
 
     fn usage_cached() -> Value {
+        // inputTokens includes the cache tokens (ACP 2.16.0 Usage).
         json!({
             "totalTokens": 10500,
-            "inputTokens": 1000,
+            "inputTokens": 10000,
             "outputTokens": 500,
             "cachedReadTokens": 8000,
             "cachedWriteTokens": 1000,
@@ -3849,12 +4295,7 @@ mod tests {
         assert!(core.own_turn_active());
 
         // The echo lands after the answer: it merges into the painted row.
-        core.on_update(
-            2012,
-            "sess_1",
-            whole("user_message", "msg_n", "next"),
-            None,
-        );
+        core.on_update(2012, "sess_1", whole("user_message", "msg_n", "next"), None);
         core.flush_update_batch(2020);
         assert_eq!(ids(&core), vec!["msg_n"]);
 
@@ -3869,7 +4310,10 @@ mod tests {
             whole("user_message", "msg_k", "again"),
             None,
         );
-        assert!(idx_of(&core, "again").is_none(), "the echo is still batched");
+        assert!(
+            idx_of(&core, "again").is_none(),
+            "the echo is still batched"
+        );
         core.on_prompt_result(2112, &req, &started("msg_k"));
         assert_eq!(ids(&core), vec!["msg_n", "msg_k"]);
     }
@@ -4101,7 +4545,7 @@ mod tests {
             "a running turn is not cached"
         );
 
-        // 8000 / (1000 + 8000 + 1000) = 80%; 500 tokens over 4s = 125 tok/s.
+        // cachedRead 8000 / input 10000 = 80%; 500 tokens over 4s = 125 tok/s.
         idle_with(&mut core, 2100, "sess_1", usage_cached(), 4000.0, None);
         assert!(!core.is_running);
         assert_eq!(core.cache_hit, Some(80));
@@ -4135,6 +4579,7 @@ mod tests {
         assert_eq!(ts.output_tokens, 200);
 
         // An older bridge (no llmMs): the wall clock is the denominator again.
+        running(&mut core, 2300, "sess_1");
         idle_with(
             &mut core,
             2400,
@@ -5936,7 +6381,7 @@ mod tests {
         );
         assert_eq!(core.take_turn_error("sess_1"), None, "raised once");
 
-        // The reconnect opens with `_zcode_loading` (running=true, loading=Some)
+        // The reconnect opens with the standard running loading marker
         // followed by the same failed idle snapshot: loading must NOT clear
         // `turn_errors` or re-raise the already dismissed failure.
         let loading = StateInfo {
@@ -6012,7 +6457,7 @@ mod tests {
         assert!(!core.is_running);
 
         // Re-attach while a compaction/turn is active: bridge sends
-        // `_zcode_loading` then `state: "running"` before the limit-0 answer
+        // loading marker then `state: "running"` before the limit-0 answer
         // with stale `turnActive: false`.
         core.load_session("sess_1");
         let req0 = expect_load(&mut core);
@@ -6192,8 +6637,8 @@ mod tests {
             None,
         );
         core.on_queue_view(2002, "sess_1", &queue_view("sess_1", "enqueue", &["q_1"]));
-        assert!(core.edit_user_message("m_1", "edited"));
-        core.on_rewind_result(RewindKind::Edit);
+        core.on_update(2002, "sess_1", rewind_cursor_update("m_1"), None);
+        assert!(core.edit_user_message("before:m_1", "edited"));
         let _ = core.take_wire();
 
         core.on_new_session(&SessionAttachInfo {
@@ -6216,7 +6661,8 @@ mod tests {
         assert_eq!(core.available_commands[0].name, "fork");
         assert!(!core.is_running && !core.loading_session && !core.local_prompt_active);
         assert!(core.rewind_mark.is_none());
-        assert!(core.pending_rewind_mark.is_none());
+        assert!(core.rewind_cursor.is_none());
+        assert!(core.pending_rewind.is_none());
         assert!(
             core.update_queue.is_empty(),
             "the old session's batch is dropped"
@@ -6661,7 +7107,7 @@ mod tests {
             core.cache_hit, None,
             "the insertion answer carries no usage"
         );
-        // 8000 cached read / (1000 input + 8000 read + 1000 write) = 80%.
+        // 8000 cached read / 10000 input (cache-inclusive) = 80%.
         idle_with(&mut core, 2200, "sess_1", usage_cached(), 3000.0, None);
         assert_eq!(core.cache_hit, Some(80));
 
@@ -6999,82 +7445,514 @@ mod tests {
         assert!(core.messages.is_empty());
     }
 
-    // Port anchor: the TS appStore editUserMessage/retryTurn semantics —
-    // optimistic lock, ack-driven reload, boundary chip, unlock on failure.
-
-    #[test]
-    fn rewind_mark_lands_at_the_reload_boundary_and_clears() {
-        let mut core = booted_with_tail("0.44.1", "cursor");
-        assert!(!core.messages.is_empty());
-
-        // Edit-resend: optimistic lock + the wire request.
-        assert!(core.edit_user_message("some-mid", "edited"));
-        assert!(core.is_running);
-        assert!(matches!(
-            core.take_wire().as_slice(),
-            [WireRequest::EditMessage {
-                session_id,
-                message_id,
-                new_text,
-            }] if session_id == "sess_1"
-                && message_id == "some-mid"
-                && new_text == "edited"
-        ));
-
-        // Ack = admission: reload the rewritten tail, arm the chip. The
-        // replacement turn keeps the composer locked via its running
-        // snapshots, never via the ack. The boot's snapshot is cached, so
-        // the reload is the usual double hop: a limit-0 reconcile that sees
-        // the tail MOVE (the rewind rewrote it), then the full tail replay.
-        core.on_rewind_result(RewindKind::Edit);
-        let reconcile = expect_load(&mut core);
-        assert_eq!(reconcile.limit, 0);
-        land(&mut core, 2001, &reconcile, resume_result(json!({})));
-        let replay = expect_load(&mut core);
-        assert_eq!(replay.limit, REPLAY_TAIL_LIMIT);
-        for (kind, mid, text) in [
-            ("user_message_chunk", "keep_1", "kept q "),
-            ("agent_message_chunk", "keep_1", "kept a "),
-        ] {
-            core.on_update(2002, "sess_1", text_update(kind, Some(mid), text), None);
-        }
-        land(&mut core, 2003, &replay, resume_result(json!({})));
-        let (kind, at) = core.rewind_mark.expect("the chip landed");
-        assert_eq!(kind, RewindKind::Edit);
-        assert_eq!(at, core.messages.len(), "the boundary is the reload's end");
-        assert!(!core.is_running, "no running snapshot in this replay");
-
-        // load_earlier's prepend shifts indices — the anchor dies with it.
-        core.has_more = true;
-        core.replay_cursor = Some("cur".into());
-        core.load_earlier(3000);
-        assert!(matches!(
-            core.take_wire().as_slice(),
-            [WireRequest::LoadEarlier(_)]
-        ));
-        core.on_load_earlier_result(3001, &json!({}));
-        assert_eq!(core.rewind_mark, None);
+    // ACP 2.16.0 rewind: cursors, session/rewind, session_rewound, and the
+    // text-only replacement prompt.
+    fn rewound_boot() -> SessionCore {
+        let mut core = connected_core();
+        core.on_update(
+            1001,
+            "sess_1",
+            whole("user_message", "u_old", "older question"),
+            None,
+        );
+        core.on_update(
+            1002,
+            "sess_1",
+            whole("agent_message", "a_old", "older answer"),
+            None,
+        );
+        core.on_update(
+            1003,
+            "sess_1",
+            whole("user_message", "u_new", "latest question"),
+            None,
+        );
+        core.on_update(
+            1004,
+            "sess_1",
+            whole("agent_message", "a_new", "latest answer"),
+            None,
+        );
+        core.on_update(1005, "sess_1", rewind_cursor_update("u_new"), None);
+        core.flush_update_batch(1006);
+        core
     }
 
     #[test]
-    fn rewind_failure_unlocks_and_arms_no_reload() {
-        let mut core = booted_with_tail("0.44.1", "cursor");
-        assert!(core.retry_turn(None));
+    fn edit_rewinds_truncates_the_tail_and_sends_the_text_only_prompt_after_the_answer() {
+        let mut core = rewound_boot();
+        assert_eq!(ids(&core), vec!["u_old", "a_old", "u_new", "a_new"]);
+        assert_eq!(
+            core.rewind_cursor
+                .as_ref()
+                .map(|c| (c.cursor_id.as_str(), c.message_id.as_str())),
+            Some(("before:u_new", "u_new"))
+        );
+
+        assert!(core.edit_user_message("before:u_new", "edited question"));
         assert!(core.is_running);
         assert!(matches!(
             core.take_wire().as_slice(),
-            [WireRequest::RetryTurn {
-                session_id,
-                message_id,
-            }] if session_id == "sess_1" && message_id.is_none()
+            [WireRequest::Rewind { session_id, cursor_id }]
+                if session_id == "sess_1" && cursor_id == "before:u_new"
         ));
-        core.on_rewind_failed("rewind rejected by backend");
-        assert!(!core.is_running, "the optimistic lock is undone");
-        assert!(core.rewind_mark.is_none());
+
+        // session_rewound arrives BEFORE the answer: the anchored message and
+        // everything after it go, the cursor is discarded, and the chip sits
+        // at the cut. The composer is untouched.
+        core.on_update(1100, "sess_1", session_rewound("before:u29"), None);
+        core.on_update(1101, "sess_1", session_rewound("before:u_new"), None);
+        assert_eq!(ids(&core), vec!["u_old", "a_old"]);
+        assert!(core.rewind_cursor.is_none());
+        assert_eq!(core.rewind_mark, Some((RewindKind::Edit, 2)));
         assert!(
-            core.take_wire().is_empty(),
-            "a failed rewind triggers no reload"
+            core.pending_rewind.is_some(),
+            "the prompt waits for the answer"
         );
+
+        // The answer releases the replacement prompt: text-only blocks.
+        core.on_rewind_result(1102, Ok(json!({})));
+        let prompt = find_prompt(&mut core);
+        assert_eq!(prompt.session_id, "sess_1");
+        assert_eq!(
+            prompt.prompt,
+            vec![json!({ "type": "text", "text": "edited question" })]
+        );
+        assert!(core.pending_rewind.is_none());
+        core.on_prompt_result(1110, &prompt, &started("u_new2"));
+        assert_eq!(ids(&core), vec!["u_old", "a_old", "u_new2"]);
+    }
+
+    #[test]
+    fn regenerate_captures_the_original_text_before_the_rewound_row_is_removed() {
+        let mut core = rewound_boot();
+        assert!(core.regenerate("before:u_new"));
+        assert!(matches!(
+            core.take_wire().as_slice(),
+            [WireRequest::Rewind { cursor_id, .. }] if cursor_id == "before:u_new"
+        ));
+        core.on_update(1100, "sess_1", session_rewound("before:u_new"), None);
+        assert!(core.messages.iter().all(|m| m.id != "u_new"));
+        core.on_rewind_result(1101, Ok(json!({})));
+        let prompt = find_prompt(&mut core);
+        assert_eq!(
+            prompt.prompt,
+            vec![json!({ "type": "text", "text": "latest question" })]
+        );
+    }
+
+    #[test]
+    fn a_withdrawn_or_superseded_cursor_is_not_offered() {
+        let mut core = rewound_boot();
+        // A newer user message supersedes: the bridge withdraws the old
+        // cursor and announces the newest one.
+        core.on_update(1100, "sess_1", withdraw_rewind_cursor("before:u_new"), None);
+        assert!(core.rewind_cursor.is_none());
+        assert!(!core.edit_user_message("before:u_new", "x"));
+
+        // A fork cursor is not rewindable.
+        core.on_update(1101, "sess_1", cursor_update("u_new"), None);
+        assert!(core.rewind_cursor.is_none());
+    }
+
+    #[test]
+    fn a_session_rewound_from_another_holder_drops_removed_cursors_and_watermarks() {
+        let mut core = rewound_boot();
+        // A second cursor anchored to the removed tail.
+        core.on_update(
+            1050,
+            "sess_1",
+            SessionUpdate::with_rest(
+                "cursor_update",
+                serde_json::Map::from_iter([
+                    ("cursorId".to_owned(), json!("after:a_new")),
+                    (
+                        "anchor".to_owned(),
+                        json!({ "type": "user_message", "messageId": "a_new", "position": "after" }),
+                    ),
+                    ("capabilities".to_owned(), json!({ "fork": {} })),
+                ]),
+            ),
+            None,
+        );
+        // Seed a cached snapshot whose watermark names a removed message.
+        let mut snap = core.cache.read("sess_1").unwrap_or_default();
+        snap.last_message_id = Some("a_new".to_owned());
+        core.cache.write("sess_1", snap);
+        // Composer draft survives.
+        core.pending_prompts.insert(
+            "sess_1".to_owned(),
+            vec![PromptDraft {
+                text: "typed while another client rewinds".to_owned(),
+                images: vec![],
+            }],
+        );
+
+        core.on_update(1200, "sess_1", session_rewound("before:u_new"), None);
+        assert_eq!(ids(&core), vec!["u_old", "a_old"]);
+        assert!(core.rewind_cursor.is_none());
+        assert!(!core.cursors.contains_key("after:a_new"));
+        assert_eq!(core.rewind_mark, Some((RewindKind::Edit, 2)));
+        assert_eq!(
+            queue_texts(&core, "sess_1"),
+            vec!["typed while another client rewinds"],
+            "the composer is untouched"
+        );
+        let cached = core.cache.read("sess_1").expect("snapshot still cached");
+        assert_eq!(
+            cached.last_message_id, None,
+            "the removed watermark is cleared"
+        );
+    }
+
+    #[test]
+    fn a_rewound_tail_leaves_background_tasks_and_child_transcripts_alone() {
+        // After a resume the bridge replays the whole transcript and THEN
+        // re-announces every live background item (message count already at
+        // the total). Rewinding the latest user message cuts the transcript
+        // only: the background list and child mirrors are bridge-owned.
+        let mut core = rewound_boot();
+        core.on_update(
+            1100,
+            "sess_1",
+            bg(
+                "terminal_update",
+                json!({
+                    "terminalId": "call_bg",
+                    "output": { "data": "" },
+                    "capabilities": { "cancel": {} },
+                    "_meta": { "zcode": { "taskId": "exec_1", "title": "npm test" } },
+                }),
+            ),
+            None,
+        );
+        core.on_update(
+            1101,
+            "sess_1",
+            bg(
+                "subagent_update",
+                json!({
+                    "sessionId": "child_1",
+                    "title": "research the parser",
+                    "capabilities": { "cancel": {} },
+                    "state": { "state": "running" },
+                }),
+            ),
+            None,
+        );
+        core.on_update(
+            1102,
+            "child_1",
+            text_update("agent_message_chunk", Some("msg_a1"), "still working"),
+            None,
+        );
+        core.flush_update_batch(1103);
+        assert_eq!(core.background_live_count("sess_1"), 2);
+        assert_eq!(core.child_transcript("child_1").map(|r| r.len()), Some(1));
+
+        core.on_update(1200, "sess_1", session_rewound("before:u_new"), None);
+        assert_eq!(ids(&core), vec!["u_old", "a_old"]);
+        assert_eq!(
+            core.background_live_count("sess_1"),
+            2,
+            "still-running tasks stay listed after the transcript cut"
+        );
+        assert!(core
+            .background_tasks("sess_1")
+            .iter()
+            .any(|t| t.key() == "terminal:call_bg"));
+        assert_eq!(
+            core.child_transcript("child_1").map(|r| r.len()),
+            Some(1),
+            "the child mirror stays alive"
+        );
+        assert_eq!(core.child_parent("child_1"), Some("sess_1"));
+    }
+
+    #[test]
+    fn a_cursor_error_drops_the_stale_cursor_and_refreshes_the_view() {
+        let mut core = rewound_boot();
+        assert!(core.edit_user_message("before:u_new", "edited"));
+        let _ = core.take_wire();
+        core.on_rewind_result(
+            1200,
+            Err(AcpRequestError(
+                "unknown cursor".to_owned(),
+                Some(json!({ "reasonCode": "unknownCursor" })),
+                Some(-32602),
+            )),
+        );
+        assert!(core.rewind_cursor.is_none());
+        assert!(!core.is_running);
+        // Refresh = a session load on the outbox; no prompt went out.
+        assert!(matches!(
+            core.take_wire().as_slice(),
+            [WireRequest::Load(_)]
+        ));
+        assert!(core.pending_rewind.is_none());
+    }
+
+    #[test]
+    fn consecutive_token_usage_updates_sum_per_turn_and_outside_a_turn_count_nothing() {
+        let mut core = connected_core();
+        // Outside a turn: ignored for turn stats.
+        core.on_update(
+            1999,
+            "sess_1",
+            token_usage(json!({ "totalTokens": 999, "inputTokens": 900, "outputTokens": 99 })),
+            None,
+        );
+        assert!(core.turn_token_usage.is_none());
+
+        core.on_update(2000, "sess_1", whole("user_message", "u_1", "hi"), None);
+        running(&mut core, 2003, "sess_1");
+        // Two backend turns before one idle snapshot.
+        core.on_update(
+            2004,
+            "sess_1",
+            token_usage(json!({
+                "totalTokens": 150, "inputTokens": 120, "outputTokens": 30,
+                "thoughtTokens": 8, "cachedReadTokens": 100, "cachedWriteTokens": 0
+            })),
+            None,
+        );
+        core.on_update(
+            2005,
+            "sess_1",
+            token_usage(json!({
+                "totalTokens": 150, "inputTokens": 120, "outputTokens": 30,
+                "thoughtTokens": 2, "cachedReadTokens": 20, "cachedWriteTokens": 4
+            })),
+            None,
+        );
+        core.on_state_update(
+            2006,
+            "sess_1",
+            false,
+            Some(&StateInfo {
+                turn_ms: Some(4000.0),
+                stop_reason: Some("end_turn".to_owned()),
+                ..StateInfo::default()
+            }),
+        );
+        // Summed: output 60 over 4s = 15 tok/s; cache 120 / input 240 = 50%.
+        assert_eq!(core.cache_hit, Some(50));
+        let ts = core.turn_stats.expect("turn stats");
+        assert_eq!(ts.output_tokens, 60);
+        assert_eq!(ts.tps, 15.0);
+        assert!(core.turn_token_usage.is_none());
+        // A late token_usage outside the turn does not disturb the stats.
+        core.on_update(
+            2007,
+            "sess_1",
+            token_usage(json!({ "totalTokens": 10, "inputTokens": 10, "outputTokens": 0 })),
+            None,
+        );
+        assert_eq!(core.turn_stats.map(|t| t.output_tokens), Some(60));
+    }
+
+    #[test]
+    fn cumulative_usage_replaces_and_never_adds_token_usage() {
+        let mut core = connected_core();
+        core.on_update(
+            2000,
+            "sess_1",
+            usage_update(json!({
+                "cumulativeUsage": { "totalTokens": 300, "inputTokens": 260, "outputTokens": 40 }
+            })),
+            None,
+        );
+        assert_eq!(
+            core.cumulative_usage
+                .as_ref()
+                .and_then(|u| u.get("totalTokens").and_then(Value::as_u64)),
+            Some(300)
+        );
+        // A token_usage never adds to the cumulative total.
+        running(&mut core, 2001, "sess_1");
+        core.on_update(
+            2002,
+            "sess_1",
+            token_usage(json!({ "totalTokens": 150, "inputTokens": 120, "outputTokens": 30 })),
+            None,
+        );
+        assert_eq!(
+            core.cumulative_usage
+                .as_ref()
+                .and_then(|u| u.get("totalTokens").and_then(Value::as_u64)),
+            Some(300)
+        );
+        // The next cumulative snapshot REPLACES the previous one.
+        core.on_update(
+            2003,
+            "sess_1",
+            usage_update(json!({
+                "cumulativeUsage": { "totalTokens": 450, "inputTokens": 380, "outputTokens": 70 }
+            })),
+            None,
+        );
+        assert_eq!(
+            core.cumulative_usage
+                .as_ref()
+                .and_then(|u| u.get("totalTokens").and_then(Value::as_u64)),
+            Some(450)
+        );
+    }
+
+    #[test]
+    fn foreground_terminal_frames_reach_the_tool_card_while_background_owned_ones_do_not() {
+        let mut core = connected_core();
+        // A foreground Bash card.
+        core.on_update(
+            2000,
+            "sess_1",
+            SessionUpdate::with_rest(
+                "tool_call_update",
+                serde_json::Map::from_iter([
+                    ("toolCallId".to_owned(), json!("call_fg")),
+                    ("title".to_owned(), json!("Bash")),
+                    ("status".to_owned(), json!("in_progress")),
+                ]),
+            ),
+            None,
+        );
+        core.flush_update_batch(2001);
+        core.on_update(
+            2002,
+            "sess_1",
+            SessionUpdate::with_rest(
+                "terminal_output_chunk",
+                serde_json::Map::from_iter([
+                    ("terminalId".to_owned(), json!("call_fg")),
+                    ("data".to_owned(), json!("aGVsbG8K")),
+                ]),
+            ),
+            None,
+        );
+        core.on_update(
+            2003,
+            "sess_1",
+            SessionUpdate::with_rest(
+                "terminal_update",
+                serde_json::Map::from_iter([
+                    ("terminalId".to_owned(), json!("call_fg")),
+                    ("exitStatus".to_owned(), json!({ "exitCode": 0 })),
+                ]),
+            ),
+            None,
+        );
+        core.flush_update_batch(2004);
+        let card = crate::replay::find_tool_call_part(&core.messages, "call_fg").expect("card");
+        assert_eq!(card.detail, "hello\n");
+        assert_eq!(card.status, "completed");
+
+        // A background terminal announced by the list owns its frames.
+        core.on_update(
+            2005,
+            "sess_1",
+            SessionUpdate::with_rest(
+                "terminal_update",
+                serde_json::Map::from_iter([
+                    ("terminalId".to_owned(), json!("call_bg")),
+                    ("output".to_owned(), json!({ "data": "" })),
+                    ("capabilities".to_owned(), json!({ "cancel": {} })),
+                ]),
+            ),
+            None,
+        );
+        core.on_update(
+            2006,
+            "sess_1",
+            SessionUpdate::with_rest(
+                "tool_call_update",
+                serde_json::Map::from_iter([
+                    ("toolCallId".to_owned(), json!("call_bg")),
+                    ("title".to_owned(), json!("Bash")),
+                    ("status".to_owned(), json!("in_progress")),
+                ]),
+            ),
+            None,
+        );
+        core.flush_update_batch(2007);
+        core.on_update(
+            2008,
+            "sess_1",
+            SessionUpdate::with_rest(
+                "terminal_output_chunk",
+                serde_json::Map::from_iter([
+                    ("terminalId".to_owned(), json!("call_bg")),
+                    ("data".to_owned(), json!("YmFja2dyb3VuZAo=")),
+                ]),
+            ),
+            None,
+        );
+        core.on_update(
+            2009,
+            "sess_1",
+            SessionUpdate::with_rest(
+                "terminal_update",
+                serde_json::Map::from_iter([
+                    ("terminalId".to_owned(), json!("call_bg")),
+                    ("exitStatus".to_owned(), json!({})),
+                ]),
+            ),
+            None,
+        );
+        core.flush_update_batch(2010);
+        let bg_card =
+            crate::replay::find_tool_call_part(&core.messages, "call_bg").expect("bg card");
+        assert_eq!(
+            bg_card.detail, "",
+            "background terminal bytes stay with the list"
+        );
+        assert_eq!(bg_card.status, "in_progress");
+    }
+
+    #[test]
+    fn rewind_prompt_failures_reload_or_retry_text_only() {
+        // rewindLost: draft back at the outbox head, pending rewind cleared.
+        let mut core = rewound_boot();
+        assert!(core.edit_user_message("before:u_new", "edited"));
+        let _ = core.take_wire();
+        core.on_update(1100, "sess_1", session_rewound("before:u_new"), None);
+        core.on_rewind_result(1101, Ok(json!({})));
+        let prompt = find_prompt(&mut core);
+        let failed = core
+            .on_prompt_failed(
+                Some(&prompt),
+                &AcpRequestError(
+                    "rewind lost".to_owned(),
+                    Some(json!({ "reasonCode": "rewindLost" })),
+                    Some(-32603),
+                ),
+            )
+            .expect("failure");
+        assert_eq!(failed, PromptFailure::RewindLost);
+        assert_eq!(queue_texts(&core, "sess_1"), vec!["edited"]);
+        assert!(core.pending_rewind.is_none());
+        assert!(!core.is_running);
+
+        // rewindNeedsText: rewind stays pending, draft text-only in the queue.
+        let mut core = rewound_boot();
+        assert!(core.edit_user_message("before:u_new", "edited"));
+        let rewind = core.take_wire();
+        assert!(matches!(rewind.as_slice(), [WireRequest::Rewind { .. }]));
+        core.on_rewind_result(1101, Ok(json!({})));
+        let prompt = find_prompt(&mut core);
+        let failed = core
+            .on_prompt_failed(
+                Some(&prompt),
+                &AcpRequestError(
+                    "needs text".to_owned(),
+                    Some(json!({ "reasonCode": "rewindNeedsText" })),
+                    Some(-32603),
+                ),
+            )
+            .expect("failure");
+        assert_eq!(failed, PromptFailure::RewindNeedsText);
+        assert_eq!(queue_texts(&core, "sess_1"), vec!["edited"]);
+        // The bridge's pending rewind survives (the runtime retries text only).
+        assert!(!core.is_running);
     }
 
     #[test]

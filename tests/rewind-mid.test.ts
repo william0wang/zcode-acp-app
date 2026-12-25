@@ -1,7 +1,6 @@
-// Rewind plumbing (backend spec `.zcode/docs/session-rewind-backend-requirements.md`
-// §4.3): replayed addressable chunks carry `_meta.zcode.mid`; live echoes
-// and local optimistic bubbles never do. The mid doubles as the UI's
-// "addressable for edit/resend" gate next to `rewindCapable`.
+// Rewind plumbing: replayed addressable chunks carry `_meta.zcode.mid`, the
+// backend's stable message id a standard rewind cursor anchors at; live
+// echoes and local optimistic bubbles never do.
 import { describe, expect, it } from "vitest";
 import { applyOne } from "../src/store/replay";
 

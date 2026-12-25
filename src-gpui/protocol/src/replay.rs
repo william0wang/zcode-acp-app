@@ -96,6 +96,20 @@ impl SessionCache {
     pub fn contains(&self, session_id: &str) -> bool {
         self.entries.iter().any(|(k, _)| k == session_id)
     }
+
+    /// Clears a cached snapshot's resume watermark (`last_message_id`) when
+    /// it names a removed message (`matches`).
+    pub fn clear_tail_if(&mut self, session_id: &str, matches: impl Fn(&str) -> bool) {
+        if let Some((_, snap)) = self.entries.iter_mut().find(|(k, _)| k == session_id) {
+            if snap
+                .last_message_id
+                .as_deref()
+                .is_some_and(|id| matches(id))
+            {
+                snap.last_message_id = None;
+            }
+        }
+    }
 }
 
 /// Id of the newest chat message — the snapshot-side reconcile key. Compared
@@ -448,6 +462,23 @@ pub fn find_tool_call_part(msgs: &[ChatMessage], tool_call_id: &str) -> Option<T
     }
 }
 
+/// Mutable reference to the tool card addressed by `tool_call_id`.
+fn find_tool_call_part_mut<'a>(
+    msgs: &'a mut [ChatMessage],
+    tool_call_id: &str,
+) -> Option<&'a mut ToolCallPart> {
+    for m in msgs.iter_mut().rev() {
+        for p in m.parts.iter_mut() {
+            if let ChatPart::ToolCall(t) = p {
+                if t.tool_call_id == tool_call_id {
+                    return Some(t);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Same lookup, but returns message/part indices so the caller can replace
 /// the part in place (tool_call dedupe on insert). Empty ids never match.
 pub fn find_tool_call_part_index(
@@ -702,14 +733,6 @@ pub fn apply_one(
         let owned = content.cloned().unwrap_or(Value::Null);
         let chunk = content_text(&owned);
         let diff_blocks = content_diff_blocks(&owned);
-        // Terminal-channel Bash (enabled while an editor client is attached):
-        // output streams as deltas in `_meta.zcode.terminalOutput.data` (V2)
-        // — append them so the card keeps its output; the terminal-exit
-        // update then only closes.
-        let term_text = zcode_meta
-            .and_then(|z| z.get("terminalOutput"))
-            .and_then(|t| t.get("data"))
-            .and_then(Value::as_str);
         // Non-terminal tools may carry a rawOutput string without content
         // blocks.
         let raw_out = rest.get("rawOutput").and_then(Value::as_str);
@@ -752,9 +775,7 @@ pub fn apply_one(
                     }
                     // JS `chunk || rawOut || p.detail`: empty strings fall
                     // through, so each fallback only applies when non-empty.
-                    t.detail = if let Some(term) = term_text {
-                        format!("{}{}", t.detail, term)
-                    } else if !chunk.is_empty() {
+                    t.detail = if !chunk.is_empty() {
                         chunk.clone()
                     } else if raw_out.map(|r| !r.is_empty()).unwrap_or(false) {
                         raw_out.unwrap_or("").to_owned()
@@ -795,6 +816,49 @@ pub fn apply_one(
                     }
                 }
             }
+            return ApplyPatch::Messages;
+        }
+        return ApplyPatch::Nothing;
+    }
+    // Foreground shell output arrives on the standard terminal frames
+    // (`terminalId` = the Bash tool call's `toolCallId`): bytes are base64
+    // UTF-8 appended to that card, and `exitStatus` (any object, even `{}`)
+    // closes it. A terminal owned by a background task is left to the
+    // background list (SessionCore does not queue its frames here).
+    if kind == "terminal_output_chunk" {
+        let Some(terminal_id) = rest.get("terminalId").and_then(Value::as_str) else {
+            return ApplyPatch::Nothing;
+        };
+        let Some(chunk) = rest
+            .get("data")
+            .and_then(Value::as_str)
+            .and_then(crate::background::decode_terminal_data)
+        else {
+            return ApplyPatch::Nothing;
+        };
+        if let Some(t) = find_tool_call_part_mut(msgs, terminal_id) {
+            t.detail.push_str(&chunk);
+            return ApplyPatch::Messages;
+        }
+        return ApplyPatch::Nothing;
+    }
+    if kind == "terminal_update" {
+        let Some(terminal_id) = rest.get("terminalId").and_then(Value::as_str) else {
+            return ApplyPatch::Nothing;
+        };
+        let Some(exit) = rest.get("exitStatus").and_then(Value::as_object) else {
+            return ApplyPatch::Nothing;
+        };
+        if let Some(t) = find_tool_call_part_mut(msgs, terminal_id) {
+            let failed = exit
+                .get("exitCode")
+                .and_then(Value::as_i64)
+                .is_some_and(|code| code != 0)
+                || exit
+                    .get("signal")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
+            t.status = if failed { "failed" } else { "completed" }.to_owned();
             return ApplyPatch::Messages;
         }
         return ApplyPatch::Nothing;
@@ -1574,23 +1638,62 @@ mod tests {
         assert_eq!(part.detail, "replaced");
         assert_eq!(part.status, "completed");
 
-        // Terminal-output deltas append; rawOutput applies when content is
-        // empty; a content update without diff blocks clears diffs.
-        let mut term = serde_json::Map::new();
-        term.insert("toolCallId".to_owned(), json!("tc_1"));
-        term.insert(
-            "_meta".to_owned(),
-            json!({ "zcode": { "terminalOutput": { "terminalId": "t_1", "data": "line1\n" } } }),
-        );
+        // Foreground shell bytes arrive on the standard terminal frames and
+        // append to the card; the exit frame (an object, even empty) closes it.
+        let mut chunk = serde_json::Map::new();
+        chunk.insert("terminalId".to_owned(), json!("tc_1"));
+        chunk.insert("data".to_owned(), json!("bGluZTEK"));
         apply_one(
             &mut msgs,
-            &SessionUpdate::with_rest("tool_call_update", term),
+            &SessionUpdate::with_rest("terminal_output_chunk", chunk),
             None,
             &mut ids,
             4,
         );
         let part = find_tool_call_part(&msgs, "tc_1").unwrap();
         assert_eq!(part.detail, "replacedline1\n");
+        let mut exit = serde_json::Map::new();
+        exit.insert("terminalId".to_owned(), json!("tc_1"));
+        exit.insert("exitStatus".to_owned(), json!({ "exitCode": 2 }));
+        exit.insert("capabilities".to_owned(), json!(null));
+        apply_one(
+            &mut msgs,
+            &SessionUpdate::with_rest("terminal_update", exit),
+            None,
+            &mut ids,
+            4,
+        );
+        let part = find_tool_call_part(&msgs, "tc_1").unwrap();
+        assert_eq!(part.status, "failed");
+        // An announce with no exitStatus is a no-op in the transcript.
+        let mut announce = serde_json::Map::new();
+        announce.insert("terminalId".to_owned(), json!("tc_1"));
+        apply_one(
+            &mut msgs,
+            &SessionUpdate::with_rest("terminal_update", announce),
+            None,
+            &mut ids,
+            4,
+        );
+        assert_eq!(find_tool_call_part(&msgs, "tc_1").unwrap().status, "failed");
+        // A legacy `_meta.zcode.terminalOutput` carrier is not read on V2.
+        let mut legacy = serde_json::Map::new();
+        legacy.insert("toolCallId".to_owned(), json!("tc_1"));
+        legacy.insert(
+            "_meta".to_owned(),
+            json!({ "zcode": { "terminalOutput": { "terminalId": "t_1", "data": "legacy\n" } } }),
+        );
+        apply_one(
+            &mut msgs,
+            &SessionUpdate::with_rest("tool_call_update", legacy),
+            None,
+            &mut ids,
+            4,
+        );
+        assert_eq!(
+            find_tool_call_part(&msgs, "tc_1").unwrap().detail,
+            "replacedline1\n"
+        );
 
         // An update with NO content blocks and a rawOutput string: the empty
         // chunk falls through to the raw output (JS `chunk || rawOut`).
@@ -1614,7 +1717,10 @@ mod tests {
             json!([{
                 "type": "diff",
                 "changes": [{ "operation": "add", "path": "/a" }],
-                "_meta": { "zcode": { "diff": { "path": "/a", "oldText": null, "newText": "n" } } }
+                "patch": {
+                    "format": "git_patch",
+                    "text": "diff --git /a /a\n--- /dev/null\n+++ /a\n@@ -0,0 +1,1 @@\n+n\n"
+                }
             }]),
         );
         apply_one(

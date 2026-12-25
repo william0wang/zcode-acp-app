@@ -88,6 +88,7 @@ import {
   type ConfigOption,
   type ConnectionProfile,
   type ContextUsage,
+  type CumulativeUsage,
   type FsListing,
   type GoUsageStats,
   type GoWindowEntry,
@@ -100,6 +101,8 @@ import {
   type OcWindowEntry,
   type OllamaUsageStats,
   type PromptDraft,
+  type QuotaMeter,
+  type QuotaPool,
   type ServerQueueView,
   type QuotaItem,
   type SavedServer,
@@ -107,6 +110,7 @@ import {
   type SessionIntent,
   type SessionUpdate,
   type SlashCommand,
+  type TokenUsage,
   type TurnStats,
   type ConversationRunSummary,
   type WorkflowHubGroup,
@@ -133,24 +137,82 @@ export type ConnState =
 export type { PlanEntry } from "./replay";
 export type { ConfigSection } from "./configSlice";
 
-// Last-turn prompt-cache hit rate (percent) from a session/prompt response
-// usage: cachedRead / (input + cachedRead + cachedWrite), the ACP de-facto
-// convention. inputTokens is already cache-exclusive — the bridge normalizes
-// the backend's OpenAI-style inclusive counts. Null when the turn reported
-// no cache numbers at all (caller keeps the previous rate then).
+// Last-turn prompt-cache hit rate (percent) from a turn's summed `token_usage`:
+// cachedReadTokens / inputTokens. inputTokens is inclusive of cache reads and
+// writes (ACP 2.16.0 convention). Null when either count is missing or the
+// denominator is not positive (caller keeps the previous rate).
 function cacheHitRate(u: unknown): number | null {
   const v = u as {
     inputTokens?: unknown;
     cachedReadTokens?: unknown;
-    cachedWriteTokens?: unknown;
   } | null;
   if (!v || typeof v !== "object") return null;
   if (typeof v.cachedReadTokens !== "number") return null;
-  const input = typeof v.inputTokens === "number" ? v.inputTokens : 0;
-  const write =
-    typeof v.cachedWriteTokens === "number" ? v.cachedWriteTokens : 0;
-  const denom = input + v.cachedReadTokens + write;
-  return denom > 0 ? Math.round((v.cachedReadTokens / denom) * 100) : null;
+  if (typeof v.inputTokens !== "number" || v.inputTokens <= 0) return null;
+  return Math.round((v.cachedReadTokens / v.inputTokens) * 100);
+}
+
+function objValue(v: unknown): Record<string, unknown> | null {
+  return typeof v === "object" && v !== null && !Array.isArray(v)
+    ? (v as Record<string, unknown>)
+    : null;
+}
+
+function addUsage(a: TokenUsage, b: TokenUsage): TokenUsage {
+  const out: TokenUsage = {};
+  const keys: Array<keyof TokenUsage> = [
+    "totalTokens",
+    "inputTokens",
+    "outputTokens",
+    "thoughtTokens",
+    "cachedReadTokens",
+    "cachedWriteTokens",
+  ];
+  for (const key of keys) {
+    const x = a[key];
+    const y = b[key];
+    if (typeof x === "number" && typeof y === "number") out[key] = x + y;
+  }
+  return out;
+}
+
+function parseQuotaMeters(raw: unknown): QuotaMeter[] {
+  if (!Array.isArray(raw)) return [];
+  const out: QuotaMeter[] = [];
+  for (const item of raw) {
+    const o = objValue(item);
+    if (!o || typeof o.meterId !== "string") continue;
+    out.push({
+      meterId: o.meterId,
+      ...(typeof o.label === "string" ? { label: o.label } : {}),
+      ...(typeof o.usedPercent === "number" ? { usedPercent: o.usedPercent } : {}),
+      ...(typeof o.used === "number" ? { used: o.used } : {}),
+      ...(typeof o.limit === "number" ? { limit: o.limit } : {}),
+      ...(typeof o.remaining === "number" ? { remaining: o.remaining } : {}),
+      ...(typeof o.unit === "string" ? { unit: o.unit } : {}),
+      ...(typeof o.window === "string" ? { window: o.window } : {}),
+      ...(typeof o.resetsAt === "string" ? { resetsAt: o.resetsAt } : {}),
+      ...(typeof o.status === "string" ? { status: o.status } : {}),
+    });
+  }
+  return out;
+}
+
+function parseQuotaPools(raw: unknown): QuotaPool[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: QuotaPool[] = [];
+  for (const item of raw) {
+    const o = objValue(item);
+    if (!o || typeof o.poolId !== "string") continue;
+    out.push({
+      poolId: o.poolId,
+      ...(typeof o.label === "string" ? { label: o.label } : {}),
+      ...(typeof o.description === "string" ? { description: o.description } : {}),
+      ...(typeof o.state === "string" ? { state: o.state } : {}),
+      meters: parseQuotaMeters(o.meters),
+    });
+  }
+  return out;
 }
 
 // The card reads the Gemini family only — the third-party group ("Claude and
@@ -160,6 +222,19 @@ function cacheHitRate(u: unknown): number | null {
 function keepGeminiGroups<T extends { name: string }>(groups: T[]): T[] {
   const gemini = groups.filter((g) => g.name.toLowerCase().includes("gemini"));
   return gemini.length > 0 ? gemini : groups;
+}
+
+// The same rule for the standard `quota/status` pools: Antigravity's groups
+// arrive as `antigravity:<group>` pools whose label is the group's name. The
+// other providers' pools pass through untouched.
+function keepGeminiPools(pools: QuotaPool[]): QuotaPool[] {
+  const isGroup = (p: QuotaPool) => p.poolId.startsWith("antigravity:");
+  const groups = pools.filter(isGroup);
+  if (groups.length === 0) return pools;
+  const gemini = keepGeminiGroups(
+    groups.map((p) => ({ name: p.label ?? p.poolId, pool: p })),
+  ).map((g) => g.pool);
+  return pools.filter((p) => !isGroup(p) || gemini.includes(p));
 }
 
 // The Antigravity section (bridge 0.105), read field by field like the rest:
@@ -658,8 +733,9 @@ export interface AppState extends ConfigSlice, EnginesSlice {
   // Slash commands from available_commands_update (overwrite semantics),
   // driving the "/" completion menu in the composer.
   availableCommands: SlashCommand[];
-  // Account-level quota (account/usage_stats): the combined GLM + Opencode
-  // Go structure mirroring the zcode-quota CLI card, pulled after connect.
+  // Account-level quota: standard `quota/status` pools + meters when a V2
+  // connection is open, or the hub's REST payload when there is none.
+  quotaPools: QuotaPool[] | null;
   usageStats: AccountUsageStats | null;
   // The hub's preformatted one-line quota dock (ADR-0021) — the exact string
   // the Martty TUI renders in its bottom dock. Null = no data; a failed
@@ -686,12 +762,16 @@ export interface AppState extends ConfigSlice, EnginesSlice {
   // Bridge advertised session file access (initialize agentCapabilities
   // `_meta.zcode.fs`, server 0.7.0+); gates the file browser entry (ADR-0005).
   fsCapable: boolean;
-  // Bridge advertised the rewind extensions (`_meta.zcode.rewind`,
-  // session/edit_user_message + session/retry_turn — backend spec
-  // `.zcode/docs/session-rewind-backend-requirements.md`). Gates the
-  // edit-resend / regenerate actions; against an older bridge the buttons
-  // stay hidden (quote-to-composer remains).
-  rewindCapable: boolean;
+  // Bridge advertised the combined quota (`capabilities.quota`): gates the
+  // standard `quota/status` request on a V2 connection.
+  quotaCapable: boolean;
+  // Held standard rewind cursor (ACP 2.16.0 `cursor_update` with
+  // `capabilities.rewind`): newest cursor for the latest user message until
+  // withdrawn or discarded. Gates edit/regenerate; opaque `cursorId`.
+  rewindCursor: { cursorId: string; messageId: string } | null;
+  // Session total tokens from `usage_update.cumulativeUsage`; each value
+  // replaces the previous one and `token_usage` never adds to it.
+  cumulativeUsage: CumulativeUsage | null;
   // Rewind boundary marker (ADR-0012 amendment): after an edit-resend or
   // regenerate the reload boundary is where the discarded tail was cut. A
   // one-shot chip renders there so the discontinuity reads as intentional.
@@ -982,12 +1062,12 @@ export interface AppState extends ConfigSlice, EnginesSlice {
   dismissBackground: (task: BackgroundTask) => void;
   // Drill-down into a subagent's transcript (null closes).
   openSubagent: (sessionId: string | null) => void;
-  // Rewind extensions (gated on `rewindCapable`): edit the latest user
-  // message in place / retry the latest turn (messageId omitted). The ack
-  // means history rewrote server-side — both actions reload the session
-  // tail; the resumed turn streams through the normal pipeline.
-  editUserMessage: (messageId: string, newText: string) => Promise<void>;
-  retryTurn: (messageId?: string) => Promise<void>;
+  // Standard rewind (ACP 2.16.0): edit the latest user message in place /
+  // regenerate the latest turn through the held `rewindCursor`. The cursor
+  // id is opaque; a message id may also be passed and resolves to the held
+  // cursor anchored to it.
+  editUserMessage: (cursorIdOrMessageId: string, newText: string) => Promise<void>;
+  retryTurn: (cursorIdOrMessageId?: string) => Promise<void>;
   // User cancel of a wedged connect attempt (requirements 1.9): teardown
   // WITHOUT the reconnect loop — the user chose to stop, so no silent
   // retry. Clears the route back to the picker.
@@ -1101,6 +1181,17 @@ let replaySink: { sessionId: string; items: CapturedUpdate[] } | null = null;
 // announced (`subagent_update`): updates addressed to a child route to its
 // transcript, never to the parent's. Cleared with the connection's state.
 const childParent = new Map<string, string>();
+// Cursors announced by `cursor_update`, keyed by opaque cursor id. An entry
+// remembers the user message it anchors and whether it is rewindable; fork
+// cursors (capabilities.fork) stamp their id on the message instead.
+const cursors = new Map<string, { messageId: string; rewind: boolean }>();
+// A pending standard rewind waiting for its text-only replacement prompt:
+// the kind decides the boundary chip; the text is the prompt to send.
+let pendingRewind: {
+  kind: "edit" | "retry";
+  sessionId: string;
+  text: string;
+} | null = null;
 // A captured replay that never answers must not hold the session's live
 // stream hostage: past this the capture is abandoned like a failed load.
 const REPLAY_CAPTURE_TIMEOUT_MS = 30_000;
@@ -1299,6 +1390,8 @@ function activeProfile(
 // keeps the finished tasks (`backgroundReconnectPatch`).
 function backgroundResetPatch(): Partial<AppState> {
   childParent.clear();
+  cursors.clear();
+  pendingRewind = null;
   return { background: {}, childTranscripts: {}, subagentSheet: null };
 }
 
@@ -1378,14 +1471,17 @@ function connectionResetPatch(): Partial<AppState> {
     turnStats: null,
     availableCommands: [],
     usageStats: null,
+    quotaPools: null,
     quotaDock: null,
     usageStatsAt: null,
     sessionStates: {},
     ...backgroundResetPatch(),
     quotaUnavailable: false,
     fsCapable: false,
+    quotaCapable: false,
+    rewindCursor: null,
+    cumulativeUsage: null,
     pageMarkerCapable: false,
-    rewindCapable: false,
     rewindMark: null,
     loadingSession: false,
     isRunning: false,
@@ -1461,11 +1557,16 @@ export const useAppStore = create<AppState>((set, get) => {
   // double-flush (it only handles restored/foreign turns).
   let localPromptActive = false;
 
-  // Sessions whose attach is in flight (the bridge's `_zcode_loading`
-  // snapshot): the idle snapshot that closes the attach is not a turn end.
-  // Cleared by the first real running snapshot, so a resume INTO a running
-  // turn still reads as finished when that turn ends.
+  // Sessions whose attach is in flight (the standard `running` snapshot
+  // carrying `_meta.zcode.loading`): the idle snapshot that closes the attach
+  // is not a turn end. Cleared by the first real running snapshot, so a
+  // resume INTO a running turn still reads as finished when that turn ends.
   const attachLoading = new Set<string>();
+
+  // Sum of `token_usage` updates received during the current turn, for the
+  // active session. Cleared when a real new running turn opens; consumed and
+  // applied by the idle snapshot that ends it.
+  let turnTokenUsage: TokenUsage | null = null;
 
   // Latest non-loading V2 `state_update` phase observed per session. V2
   // `session/resume` emits the authoritative `state_update` snapshot AFTER
@@ -1509,8 +1610,8 @@ export const useAppStore = create<AppState>((set, get) => {
     const patch: Partial<AppState> = {};
     if (hit !== null) patch.cacheHit = hit;
     if (outTok > 0 && denom != null) {
-      // The idle snapshot's V2 usage block: the completed work's token
-      // detail (counters it does not report are left out).
+      // The turn's summed `token_usage`: the completed work's token detail
+      // (counters it does not report are left out).
       const count = (x: unknown) => (typeof x === "number" && x > 0 ? x : undefined);
       const tokens = {
         ...(count(v?.inputTokens) !== undefined ? { input: count(v!.inputTokens) } : {}),
@@ -2167,6 +2268,18 @@ export const useAppStore = create<AppState>((set, get) => {
     }, 120);
   }
 
+  // Whether `update`'s terminal belongs to a background task this session
+  // already lists (the background list owns its bytes and exit; the
+  // transcript card is left alone).
+  function isBackgroundTerminal(sessionId: string, update: SessionUpdate): boolean {
+    const terminalId =
+      typeof update.terminalId === "string" ? update.terminalId : "";
+    if (!terminalId) return false;
+    return (get().background[sessionId]?.tasks ?? []).some(
+      (t) => t.type === "terminal" && t.terminalId === terminalId,
+    );
+  }
+
   // Background work is session-level state, not transcript: it applies at
   // once, outside the page/replay buffers above (a resume replays the live
   // items after the transcript, so nothing here is replay-shaped).
@@ -2188,11 +2301,107 @@ export const useAppStore = create<AppState>((set, get) => {
     }
     const prev = get().background[sessionId] ?? EMPTY_BACKGROUND;
     const next = applyBackgroundUpdate(prev, update);
-    for (const t of next.tasks) {
-      if (t.type === "subagent") childParent.set(t.sessionId, sessionId);
+    if (next !== prev) {
+      for (const t of next.tasks) {
+        if (t.type === "subagent") childParent.set(t.sessionId, sessionId);
+      }
     }
     if (next === prev) return;
     set((s) => ({ background: { ...s.background, [sessionId]: next } }));
+  }
+
+  // Tracks one `cursor_update`: the anchor rides only the first update;
+  // `capabilities.rewind` object = rewindable (held), `null` = withdrawn,
+  // absent = keep the existing verdict. Fork cursors keep the id on the
+  // anchored message (replay.ts stamps it) and never hold a rewind cursor.
+  function applyCursorUpdate(sessionId: string, update: SessionUpdate): void {
+    if (sessionId !== get().activeSessionId) return;
+    const cursorId = typeof update.cursorId === "string" ? update.cursorId : "";
+    if (!cursorId) return;
+    const anchor = objValue(update.anchor);
+    const anchorMessage =
+      anchor?.type === "user_message" &&
+      typeof anchor.messageId === "string" &&
+      anchor.messageId
+        ? anchor.messageId
+        : null;
+    const caps = objValue(update.capabilities);
+    const hasRewind = caps !== null && "rewind" in caps;
+    const rewindCap = caps?.rewind;
+    const entry = cursors.get(cursorId);
+    const messageId = anchorMessage ?? entry?.messageId ?? null;
+    if (!messageId) return;
+    const rewind =
+      hasRewind && typeof rewindCap === "object" && rewindCap !== null
+        ? true
+        : hasRewind
+          ? false
+          : (entry?.rewind ?? false);
+    if (hasRewind && !rewind) {
+      const held = get().rewindCursor;
+      if (held?.cursorId === cursorId) set({ rewindCursor: null });
+      cursors.set(cursorId, { messageId, rewind: false });
+      return;
+    }
+    cursors.set(cursorId, { messageId, rewind });
+    if (rewind) {
+      set({ rewindCursor: { cursorId, messageId } });
+    }
+  }
+
+  // `session_rewound`: remove the anchored user message and every entity
+  // after it; discard the rewound cursor and every cursor anchored to a
+  // removed entity; clear a cached resume watermark naming a removed
+  // message. The composer is untouched.
+  function applySessionRewound(sessionId: string, update: SessionUpdate): void {
+    if (sessionId !== get().activeSessionId) return;
+    // Earlier frames still sitting in the coalescing batch belong before the
+    // cut; apply them first so the truncation removes the tail they built.
+    flushUpdateBatch();
+    const cursorId = typeof update.cursorId === "string" ? update.cursorId : "";
+    if (!cursorId) return;
+    const held = get().rewindCursor;
+    const anchored =
+      cursors.get(cursorId)?.messageId ??
+      (held?.cursorId === cursorId ? held.messageId : null);
+    if (!anchored) {
+      if (held?.cursorId === cursorId) set({ rewindCursor: null });
+      return;
+    }
+    const messages = get().messages;
+    const cut = messages.findIndex(
+      (m) => m.id === anchored || m.mid === anchored,
+    );
+    if (cut < 0) return;
+    const removedIds = new Set<string>();
+    for (const m of messages.slice(cut)) {
+      removedIds.add(m.id);
+      if (m.mid) removedIds.add(m.mid);
+    }
+    const truncated = messages.slice(0, cut);
+    for (const [cid, c] of [...cursors]) {
+      if (cid === cursorId || removedIds.has(c.messageId)) cursors.delete(cid);
+    }
+    if (held && (held.cursorId === cursorId || removedIds.has(held.messageId))) {
+      set({ rewindCursor: null });
+    }
+    const patch: Partial<AppState> = {
+      messages: truncated,
+      planEntries: null,
+      rewindMark: {
+        kind: pendingRewind?.kind ?? "edit",
+        at: cut,
+      },
+    };
+    // Background work, background terminals and child transcripts are
+    // bridge-owned session state, not transcript: a rewind leaves them alone.
+    // Clear a cached resume watermark that names a removed message.
+    const cached = readSessionCache(sessionId);
+    if (cached && cached.lastMessageId && removedIds.has(cached.lastMessageId)) {
+      writeSessionCache(sessionId, { ...cached, lastMessageId: null });
+    }
+    set(patch);
+    cacheActiveSnapshot();
   }
 
   // Patch or remove (change → null) one task of a session's list; no store
@@ -2260,6 +2469,46 @@ export const useAppStore = create<AppState>((set, get) => {
 
   // A turn ended while the local prompt was still being answered (V2).
   const turnEndedWhileLocal = new Set<string>();
+
+  // One standard rewind request: `session/rewind` with the held cursor. On
+  // success the text-only replacement prompt goes out at once; `-32602`
+  // drops the stale cursor and refreshes the view; other failures unlock.
+  async function beginRewind(
+    sid: string,
+    cursorId: string,
+    kind: "edit" | "retry",
+    text: string,
+  ): Promise<void> {
+    const conn = acp;
+    if (!conn) return;
+    set({ isRunning: true });
+    pendingRewind = { kind, sessionId: sid, text };
+    try {
+      await conn.request("session/rewind", { sessionId: sid, cursorId });
+      const send = pendingRewind;
+      pendingRewind = null;
+      if (get().activeSessionId !== sid) return;
+      set({ isRunning: false, liveTps: null });
+      if (send) {
+        await get().runPrompt({ text: send.text, images: [] });
+      }
+    } catch (e) {
+      pendingRewind = null;
+      if (get().activeSessionId !== sid) return;
+      set({ isRunning: false, liveTps: null });
+      if (e instanceof AcpRequestError && e.code === -32602) {
+        // The cursor was unknown or no longer rewindable: nothing was
+        // cancelled or cut. Drop the stale cursor and refresh the view.
+        if (get().rewindCursor?.cursorId === cursorId) {
+          cursors.delete(cursorId);
+          set({ rewindCursor: null });
+        }
+        await get().loadSession(sid);
+      } else if (!isTransientConnError(e)) {
+        set({ notice: `rewind failed: ${(e as Error).message}` });
+      }
+    }
+  }
 
   // Turn end: the spinner goes, the view is cached, the quota dock refreshes
   // and the queued follow-up goes out (ADR-0011: V2 answers `session/prompt`
@@ -2571,8 +2820,10 @@ export const useAppStore = create<AppState>((set, get) => {
         elicitations: {},
         notice: "notice.instanceGone",
         fsCapable: false,
+        quotaCapable: false,
         pageMarkerCapable: false,
-        rewindCapable: false,
+        rewindCursor: null,
+        cumulativeUsage: null,
         rewindMark: null,
         replayCursor: null,
         hasMore: false,
@@ -2757,8 +3008,84 @@ export const useAppStore = create<AppState>((set, get) => {
       onUpdate: (sessionId, update, meta) => {
         if (stale()) return;
         lastWireActivityAt = Date.now();
+        // Standard rewind cursors and the rewind cut apply at once: they are
+        // session state, never transcript content to batch.
+        if (update.sessionUpdate === "cursor_update") {
+          applyCursorUpdate(sessionId, update);
+          const caps = objValue(update.capabilities);
+          const isFork =
+            caps !== null && !("rewind" in caps) && caps.fork != null;
+          if (!isFork) return;
+          // Fork cursors still stamp the anchored user message's cursorId in
+          // the replay projection below.
+        } else if (update.sessionUpdate === "session_rewound") {
+          applySessionRewound(sessionId, update);
+          return;
+        }
+        // Token accounting is kept outside the update batch: `token_usage`
+        // must reach the idle snapshot that follows it, and the cumulative
+        // total replaces wholesale.
+        if (update.sessionUpdate === "token_usage") {
+          if (sessionId === get().activeSessionId && get().isRunning) {
+            const usage = objValue(update.usage);
+            if (usage) {
+              turnTokenUsage = turnTokenUsage
+                ? addUsage(turnTokenUsage, usage as TokenUsage)
+                : (usage as TokenUsage);
+            }
+          }
+          return;
+        }
+        if (update.sessionUpdate === "usage_update") {
+          if (sessionId === get().activeSessionId && "cumulativeUsage" in update) {
+            const raw = update.cumulativeUsage;
+            set({
+              cumulativeUsage:
+                typeof raw === "object" && raw !== null
+                  ? (raw as CumulativeUsage)
+                  : null,
+            });
+          }
+        }
+        if (update.sessionUpdate === "session_info_update") {
+          if (typeof update.title === "string" && update.title) {
+            const title = update.title;
+            set((state) => ({
+              instances: state.instances.map((i) =>
+                i.id === get().instanceId
+                  ? {
+                      ...i,
+                      sessions: (i.sessions ?? []).map((s) =>
+                        s.sessionId === sessionId ? { ...s, title } : s,
+                      ),
+                    }
+                  : i,
+              ),
+            }));
+          }
+        }
         if (BACKGROUND_KINDS.has(update.sessionUpdate)) {
-          applyBackground(sessionId, update);
+          if (
+            update.sessionUpdate === "terminal_update" ||
+            update.sessionUpdate === "terminal_output_chunk"
+          ) {
+            const owned = isBackgroundTerminal(sessionId, update);
+            const registration =
+              update.sessionUpdate === "terminal_update" &&
+              !("exitStatus" in update) &&
+              ("output" in update ||
+                objValue(objValue(update._meta)?.zcode)?.taskId !== undefined);
+            if (owned || registration) {
+              applyBackground(sessionId, update);
+              // A background list's terminal owns its frames; the
+              // transcript path leaves the cards alone.
+              return;
+            }
+            // A foreground terminal frame: nothing background to fold; it
+            // flows to the tool card through the update batch.
+          } else {
+            applyBackground(sessionId, update);
+          }
         }
         // Page updates ride the earlier buffer; live-turn updates streaming
         // during the page request append normally instead of being prepended
@@ -2860,6 +3187,11 @@ export const useAppStore = create<AppState>((set, get) => {
         }
         if (sessionId !== get().activeSessionId) return;
         if (running) {
+          const wasRunning = get().isRunning;
+          if (!wasRunning && !loading) {
+            // A real new turn opens: no earlier turn's tokens carry in.
+            turnTokenUsage = null;
+          }
           // The bridge's live rate of the turn under way (bridge ADR-0037,
           // 2026-12-11). A running window opens on no reading — the first
           // lands some seconds in — so the previous turn's never shows there;
@@ -2890,18 +3222,18 @@ export const useAppStore = create<AppState>((set, get) => {
               : "turn failed";
           set({ notice });
         }
-        // Turn-end broadcast carries the turn's usage (new bridges): an
-        // attach-only client learns cache/tps for turns driven from another
-        // client (TUI, editor, phone) — the response path only reaches the
-        // prompt's sender. llmMs and tps ride alongside turnMs on the same
-        // bridges (ADR-0037).
-        if (turn?.usage != null) {
+        // The turn's usage is the sum of the `token_usage` updates received
+        // since it started (ACP 2.16.0): an attach-only client learns it for
+        // turns driven from another surface too.
+        const usage = turnTokenUsage;
+        turnTokenUsage = null;
+        if (usage != null) {
           applyTurnUsage(
             sessionId,
-            turn.usage,
-            turn.turnMs != null ? Math.max(turn.turnMs / 1000, 0.1) : undefined,
-            turn.llmMs,
-            turn.tps,
+            usage,
+            turn?.turnMs != null ? Math.max(turn.turnMs / 1000, 0.1) : undefined,
+            turn?.llmMs,
+            turn?.tps,
           );
         }
         // A turn that ended while this client's own prompt was still being
@@ -3041,7 +3373,9 @@ export const useAppStore = create<AppState>((set, get) => {
       connectingSince = 0;
       set((s) => ({
         fsCapable: init.capabilities?._meta?.zcode?.fs === true,
-        rewindCapable: init.capabilities?._meta?.zcode?.rewind === true,
+        quotaCapable:
+          typeof init.capabilities?.quota === "object" &&
+          init.capabilities.quota !== null,
         pageMarkerCapable: bridgeSupportsPageMarker(init.info?.version),
         // Remembered per instance: a list row gates its entries on what the
         // row's own bridge advertised, not on the active connection's.
@@ -3143,6 +3477,7 @@ export const useAppStore = create<AppState>((set, get) => {
     turnStats: null,
     availableCommands: [],
     usageStats: null,
+    quotaPools: null,
     quotaDock: null,
     usageStatsAt: null,
     sessionStates: {},
@@ -3151,8 +3486,10 @@ export const useAppStore = create<AppState>((set, get) => {
     subagentSheet: null,
     quotaUnavailable: false,
     fsCapable: false,
+    quotaCapable: false,
     pageMarkerCapable: false,
-    rewindCapable: false,
+    rewindCursor: null,
+    cumulativeUsage: null,
     rewindMark: null,
     loadingSession: false,
     pinnedSessions: loadPinnedSessions(),
@@ -3463,8 +3800,10 @@ export const useAppStore = create<AppState>((set, get) => {
         turnStats: null,
         availableCommands: [],
         fsCapable: false,
+        quotaCapable: false,
         pageMarkerCapable: false,
-        rewindCapable: false,
+        rewindCursor: null,
+        cumulativeUsage: null,
         rewindMark: null,
         // usageStats stays: quota is hub-level (/api/quota), not tied to the
         // instance connection — switching instances must not blank the card.
@@ -3691,8 +4030,10 @@ export const useAppStore = create<AppState>((set, get) => {
         elicitations: {},
         notice: "notice.instanceShutdown",
         fsCapable: false,
+        quotaCapable: false,
         pageMarkerCapable: false,
-        rewindCapable: false,
+        rewindCursor: null,
+        cumulativeUsage: null,
         rewindMark: null,
         replayCursor: null,
         hasMore: false,
@@ -3756,13 +4097,38 @@ export const useAppStore = create<AppState>((set, get) => {
     renameSession: async (instanceId, sessionId, title) => {
       const trimmed = title.trim().slice(0, 80);
       if (!trimmed) return;
-      const client = hub();
-      if (!client) return;
-      try {
-        await client.renameSession(instanceId, sessionId, trimmed);
-      } catch {
-        set({ notice: "notice.sessionRenameFailed" });
-        return;
+      let shown = trimmed;
+      let viaRest = true;
+      // A standard `session/set_title` on the V2 connection holding this
+      // bridge (any session the bridge knows); the hub REST rename stays
+      // for a connectionless/foreign instance and a -32002 answer.
+      const conn = acp;
+      if (conn && get().connState === "open" && get().instanceId === instanceId) {
+        try {
+          const result = (await conn.request("session/set_title", {
+            sessionId,
+            title: trimmed,
+          })) as { title?: unknown } | null;
+          if (typeof result?.title === "string" && result.title) {
+            shown = result.title;
+          }
+          viaRest = false;
+        } catch (e) {
+          if (!(e instanceof AcpRequestError && e.code === -32002)) {
+            set({ notice: "notice.sessionRenameFailed" });
+            return;
+          }
+        }
+      }
+      if (viaRest) {
+        const client = hub();
+        if (!client) return;
+        try {
+          await client.renameSession(instanceId, sessionId, trimmed);
+        } catch {
+          set({ notice: "notice.sessionRenameFailed" });
+          return;
+        }
       }
       set((state) => ({
         instances: state.instances.map((i) =>
@@ -3770,7 +4136,7 @@ export const useAppStore = create<AppState>((set, get) => {
             ? {
                 ...i,
                 sessions: (i.sessions ?? []).map((s) =>
-                  s.sessionId === sessionId ? { ...s, title: trimmed } : s,
+                  s.sessionId === sessionId ? { ...s, title: shown } : s,
                 ),
               }
             : i,
@@ -3834,11 +4200,16 @@ export const useAppStore = create<AppState>((set, get) => {
           turnStats: null,
           availableCommands: [],
           subagentSheet: null,
+          rewindCursor: null,
+          cumulativeUsage: null,
           loadingSession: false,
           isRunning: false,
           liveTps: null,
         };
       });
+      cursors.clear();
+      pendingRewind = null;
+      turnTokenUsage = null;
     },
 
     loadSession: async (sessionId, opts) => {
@@ -3945,12 +4316,21 @@ export const useAppStore = create<AppState>((set, get) => {
           loadingSession: true,
           isRunning: false,
           liveTps: null,
+          ...(s.activeSessionId !== sessionId
+            ? { rewindCursor: null, cumulativeUsage: null }
+            : {}),
           // Session switch or same-session reload: a boundary chip set by the
           // rewind actions is re-stamped AFTER this load resolves, so clearing
           // here is safe for both callers.
           rewindMark: null,
         };
       });
+      if (before.activeSessionId !== sessionId) {
+        cursors.clear();
+        pendingRewind = null;
+        turnTokenUsage = null;
+      }
+      if (get().isRunning === false) turnTokenUsage = null;
       // True once a replay streams straight into the store: the wire may have
       // applied part of its notification stream when a failure lands. A
       // captured replay never touches the store, so its failure keeps the
@@ -4426,21 +4806,46 @@ export const useAppStore = create<AppState>((set, get) => {
     },
 
     // Combined quota via the hub's /api/quota (bridge 0.8.0, ADR-0005) — the
-    // same payload the ACP account/usage_stats method returns, but plain
-    // HTTP: no instance connection needed. Pull-only; fetched on hub connect
-    // and on demand from the panels. 502/network failures land in the catch
-    // (hide data, retry later). Per-provider failures arrive as section
-    // `kind` strings (rendered like the CLI's status lines), not rejections.
+    // Combined quota: standard `quota/status` (pools + meters) on an open
+    // V2 connection when the bridge declared `capabilities.quota`, else the
+    // hub's REST `/api/quota` (a view with no V2 connection). Pull-only;
+    // fetched on hub connect and on demand from the panels.
     refreshUsageStats: async () => {
-      const client = hub();
       const profile = get().profile;
-      if (!client || !profile) return;
+      if (!profile) return;
       void get().refreshQuotaDock();
+      const conn = acp;
+      const s = get();
+      if (conn && s.connState === "open" && s.quotaCapable) {
+        try {
+          const result = (await conn.request("quota/status", {})) as {
+            pools?: unknown;
+          } | null;
+          if (acp !== conn || get().profile !== profile) return;
+          // The standard alone: the pools ARE the snapshot (an answer without
+          // a `pools` array reads as none) and `_meta.zcode.usageStats` is not
+          // read — the legacy sections belong to the REST lane below, so a
+          // value the standard carries is never taken from the private one.
+          set({
+            quotaPools: keepGeminiPools(parseQuotaPools(result?.pools) ?? []),
+            usageStats: null,
+            quotaUnavailable: false,
+            usageStatsAt: Date.now(),
+          });
+        } catch {
+          if (acp === conn && get().profile === profile)
+            set({ quotaPools: null, usageStats: null, quotaUnavailable: true });
+        }
+        return;
+      }
+      const client = hub();
+      if (!client) return;
       try {
         const result = await client.quota();
         if (get().profile !== profile) return; // hub changed mid-flight
         set({
           usageStats: parseUsageStats(result),
+          quotaPools: null,
           quotaUnavailable: false,
           usageStatsAt: Date.now(),
         });
@@ -4757,6 +5162,38 @@ export const useAppStore = create<AppState>((set, get) => {
             heldChoice: { sessionId, draft, queueItemIds: heldQueueIds(sessionId) },
             notice: "notice.heldQueueChanged",
           }));
+        } else if (
+          e instanceof AcpRequestError &&
+          e.data?.reasonCode === "rewindLost"
+        ) {
+          // The rewound message can no longer be edited. Nothing is pending
+          // any more; reload the session and keep the draft in the composer.
+          pendingRewind = null;
+          localPromptActive = false;
+          set((state) => ({
+            messages: state.messages.filter((m) => m.id !== msg.id),
+            isRunning: false,
+            liveTps: null,
+          }));
+          prefillSeq += 1;
+          set({ composerPrefill: { text: draft.text, images: draft.images, nonce: prefillSeq } });
+          if (get().activeSessionId === sessionId)
+            await get().loadSession(sessionId, { reload: true });
+        } else if (
+          e instanceof AcpRequestError &&
+          e.data?.reasonCode === "rewindNeedsText"
+        ) {
+          // The rewind is still pending: resend the text only.
+          localPromptActive = false;
+          set((state) => ({
+            messages: state.messages.filter((m) => m.id !== msg.id),
+            isRunning: false,
+            liveTps: null,
+          }));
+          const retry: PromptDraft = { text: draft.text, images: [] };
+          if (get().activeSessionId === sessionId)
+            await get().runPrompt(retry);
+          else setQueue(sessionId, [retry, ...(get().pendingPrompts[sessionId] ?? [])]);
         } else if (
           e instanceof AcpRequestError &&
           e.data?.reasonCode === "attachmentsNotQueued"
@@ -5170,61 +5607,45 @@ export const useAppStore = create<AppState>((set, get) => {
 
     openSubagent: (sessionId) => set({ subagentSheet: sessionId }),
 
-    // Rewind extensions — see the interface comment. The optimistic
+    // Standard rewind (ACP 2.16.0): `session/rewind` over the held cursor,
+    // then the text-only replacement prompt after the answer. The optimistic
     // isRunning closes the composer gap until the bridge's own busy raise
-    // (turnState broadcast) lands; a failed request must undo it.
-    editUserMessage: async (messageId, newText) => {
+    // lands; a failed request must undo it.
+    editUserMessage: async (cursorIdOrMessageId, newText) => {
       const s = get();
       const sid = s.activeSessionId;
-      if (!acp || s.connState !== "open" || !sid) return;
-      set({ isRunning: true });
-      try {
-        await acp.request("_zcode/session/edit_user_message", {
-          sessionId: sid,
-          messageId,
-          newText,
-        });
-        // The edit Sheet closes before this runs — the user may have backed
-        // out and opened another session while the request was in flight.
-        // The edit landed server-side regardless; a background reload would
-        // drag activeSessionId back here and poison the other session's
-        // pagination state, so reload + mark only while still on screen.
-        if (get().activeSessionId !== sid) return;
-        // History rewrote in place — the ack is the caller's cue to reload
-        // (backend spec §6); the replacement turn streams on its own.
-        await get().loadSession(sid, { reload: true });
-        // ADR-0012: mark the reload boundary — everything above is kept
-        // history, everything below is the rewound-and-resent content.
-        set({ rewindMark: { kind: "edit", at: get().messages.length } });
-      } catch (e) {
-        // Another session may own the composer lock by now — only undo the
-        // optimistic isRunning for the session it was set for.
-        if (get().activeSessionId === sid) set({ isRunning: false, liveTps: null });
-        if (!isTransientConnError(e))
-          set({ notice: `edit failed: ${(e as Error).message}` });
-      }
+      const held = s.rewindCursor;
+      if (!acp || s.connState !== "open" || !sid || !held) return;
+      if (
+        cursorIdOrMessageId !== held.cursorId &&
+        cursorIdOrMessageId !== held.messageId
+      )
+        return;
+      await beginRewind(sid, held.cursorId, "edit", newText);
     },
 
-    retryTurn: async (messageId) => {
+    retryTurn: async (cursorIdOrMessageId) => {
       const s = get();
       const sid = s.activeSessionId;
-      if (!acp || s.connState !== "open" || !sid) return;
-      set({ isRunning: true });
-      try {
-        await acp.request("_zcode/session/retry_turn", {
-          sessionId: sid,
-          ...(messageId ? { messageId } : {}),
-        });
-        // Same switch-away guard as editUserMessage: no background reload
-        // or boundary mark while another session is on screen.
-        if (get().activeSessionId !== sid) return;
-        await get().loadSession(sid, { reload: true });
-        set({ rewindMark: { kind: "retry", at: get().messages.length } });
-      } catch (e) {
-        if (get().activeSessionId === sid) set({ isRunning: false, liveTps: null });
-        if (!isTransientConnError(e))
-          set({ notice: `retry failed: ${(e as Error).message}` });
-      }
+      const held = s.rewindCursor;
+      if (!acp || s.connState !== "open" || !sid || !held) return;
+      if (
+        cursorIdOrMessageId &&
+        cursorIdOrMessageId !== held.cursorId &&
+        cursorIdOrMessageId !== held.messageId
+      )
+        return;
+      // Regenerate sends the ORIGINAL text of the anchored user message,
+      // captured now — before `session_rewound` removes the row.
+      const anchor = s.messages.find(
+        (m) => m.id === held.messageId || m.mid === held.messageId,
+      );
+      if (!anchor) return;
+      const text = anchor.parts
+        .filter((p): p is { type: "text"; text: string } => p.type === "text")
+        .map((p) => p.text)
+        .join("");
+      await beginRewind(sid, held.cursorId, "retry", text);
     },
 
     retryConnection: () => {
@@ -5265,8 +5686,10 @@ export const useAppStore = create<AppState>((set, get) => {
         turnStats: null,
         availableCommands: [],
         fsCapable: false,
+        quotaCapable: false,
         pageMarkerCapable: false,
-        rewindCapable: false,
+        rewindCursor: null,
+        cumulativeUsage: null,
         rewindMark: null,
         sessionStates: {},
         ...backgroundResetPatch(),

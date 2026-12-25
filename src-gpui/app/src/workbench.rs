@@ -215,8 +215,8 @@ pub struct Workbench {
     /// `set_value` needs a window (the composer_prefill route).
     composer_append: Option<String>,
     /// The inline edit-and-resend state (requirements 0.1, rewind spec):
-    /// the row being edited, its rewind mid, and the textarea. None = no
-    /// edit in flight. Resend dispatches `session/edit_user_message`.
+    /// the row being edited, its rewind cursor id, and the textarea. None = no
+    /// edit in flight. Resend dispatches `session/rewind` then a text prompt.
     edit_row: Option<(String, String, Entity<TextareaState>)>,
     /// The incoming tab's draft on a switch, adopted during render (the
     /// composer_prefill route: set_value needs a window).
@@ -691,11 +691,12 @@ struct RowModel {
 #[derive(Clone, Default)]
 struct RowActions {
     session_id: Option<String>,
-    rewind_capable: bool,
+    /// The held rewind cursor (`cursorId`, anchored `messageId`): edit on the
+    /// latest user message and regenerate on the latest assistant row only
+    /// while set.
+    rewind_cursor: Option<(String, String)>,
     last_user_id: Option<String>,
-    last_user_mid: Option<String>,
     last_assistant_id: Option<String>,
-    last_assistant_mid: Option<String>,
     editing: Option<String>,
 }
 
@@ -1297,11 +1298,16 @@ fn chat_row_menu(
     }
 }
 
-/// The edit-and-resend affordance (requirements 0.1, rewind spec §4.1):
-/// opens the inline editor on the latest addressable user message.
-fn edit_button(row: &RowModel, mid: &str, text: String, wb: &WeakEntity<Workbench>) -> Button {
+/// The edit-and-resend affordance (ACP 2.16.0 rewind): opens the inline
+/// editor on the latest user message while its rewind cursor is held.
+fn edit_button(
+    row: &RowModel,
+    cursor_id: &str,
+    text: String,
+    wb: &WeakEntity<Workbench>,
+) -> Button {
     let row_id = row.id.clone();
-    let mid = mid.to_string();
+    let cursor_id = cursor_id.to_string();
     Button::new(SharedString::from(format!("edit-{}", row.id)))
         .ghost()
         .xsmall()
@@ -1314,7 +1320,7 @@ fn edit_button(row: &RowModel, mid: &str, text: String, wb: &WeakEntity<Workbenc
                     wb.update(cx, |wb, cx| {
                         let area = cx.new(|cx| TextareaState::new(window, cx));
                         area.update(cx, |state, cx| state.set_value(&text, window, cx));
-                        wb.edit_row = Some((row_id.clone(), mid.clone(), area));
+                        wb.edit_row = Some((row_id.clone(), cursor_id.clone(), area));
                         cx.notify();
                     });
                 }
@@ -1322,10 +1328,10 @@ fn edit_button(row: &RowModel, mid: &str, text: String, wb: &WeakEntity<Workbenc
         })
 }
 
-/// The regenerate affordance (requirements 0.1, rewind spec §4.2): retry the
-/// latest turn. `message_id` is the tail assistant row's mid when it has
-/// one, else None (the bridge's default-latest).
-fn regenerate_button(row: &RowModel, message_id: Option<String>, wb: &WeakEntity<Workbench>) -> Button {
+/// The regenerate affordance (ACP 2.16.0 rewind): `session/rewind` over the
+/// held cursor, with the original user text as the replacement prompt.
+fn regenerate_button(row: &RowModel, cursor_id: &str, wb: &WeakEntity<Workbench>) -> Button {
+    let cursor_id = cursor_id.to_string();
     Button::new(SharedString::from(format!("regen-{}", row.id)))
         .ghost()
         .xsmall()
@@ -1337,7 +1343,7 @@ fn regenerate_button(row: &RowModel, message_id: Option<String>, wb: &WeakEntity
                 if let Some(wb) = wb.upgrade() {
                     let runtime = wb.read(cx).runtime.clone();
                     runtime.send(UiCommand::RetryTurn {
-                        message_id: message_id.clone(),
+                        cursor_id: cursor_id.clone(),
                     });
                 }
             }
@@ -7638,20 +7644,31 @@ impl Workbench {
         // each slot — the wire's latest-only contract.
         let mut actions = RowActions {
             session_id: self.tab.as_ref().and_then(|t| t.session_id.clone()),
-            rewind_capable: self.tab.as_ref().is_some_and(|t| t.rewind_capable),
+            rewind_cursor: self.tab.as_ref().and_then(|t| {
+                t.rewind_cursor
+                    .as_ref()
+                    .map(|c| (c.cursor_id.clone(), c.message_id.clone()))
+            }),
             editing: self.edit_row.as_ref().map(|(id, _, _)| id.clone()),
             ..RowActions::default()
         };
-        for row in &self.rows {
+        let anchored_index = actions.rewind_cursor.as_ref().and_then(|(_, msg_id)| {
+            self.rows
+                .iter()
+                .position(|r| r.id == *msg_id || r.mid.as_deref() == Some(msg_id.as_str()))
+        });
+        for (index, row) in self.rows.iter().enumerate() {
             match row.role {
-                ChatRole::User => {
-                    actions.last_user_id = Some(row.id.clone());
-                    actions.last_user_mid = row.mid.clone();
-                }
-                ChatRole::Assistant => {
+                ChatRole::User => actions.last_user_id = Some(row.id.clone()),
+                // Regenerate rides the latest assistant row only while it
+                // comes AFTER the anchored user message: a turn that gave no
+                // reply offers nothing on an older reply row.
+                ChatRole::Assistant
+                    if anchored_index.is_some_and(|user_index| index > user_index) =>
+                {
                     actions.last_assistant_id = Some(row.id.clone());
-                    actions.last_assistant_mid = row.mid.clone();
                 }
+                ChatRole::Assistant => {}
             }
         }
         let edit_row = self.edit_row.clone();
@@ -9282,8 +9299,8 @@ fn render_row(
 
 /// The inline edit-and-resend editor (requirements 0.1): replaces the user
 /// row while open — the message text in a textarea with Resend / Cancel.
-/// Resend dispatches `session/edit_user_message`; the reload + boundary chip
-/// follow the ack (SessionCore owns that flow).
+/// Resend dispatches `session/rewind` + a text-only `session/prompt`; the
+/// truncation and boundary chip ride `session_rewound` (SessionCore owns it).
 fn render_edit_row(
     row: &RowModel,
     edit_row: &Option<(String, String, Entity<TextareaState>)>,
@@ -9291,14 +9308,14 @@ fn render_edit_row(
     wb: &WeakEntity<Workbench>,
     cx: &App,
 ) -> AnyElement {
-    let Some((_, mid, area)) = edit_row else {
+    let Some((_, cursor_id, area)) = edit_row else {
         return div().into_any_element();
     };
     let theme = cx.theme();
     let runtime = runtime.clone();
     let wb_resend = wb.clone();
     let area_resend = area.clone();
-    let mid_resend = mid.clone();
+    let cursor_resend = cursor_id.clone();
     div()
         .id(SharedString::from(format!("edit-row-{}", row.id)))
         .test_support()
@@ -9336,7 +9353,7 @@ fn render_edit_row(
                                     let text = area_resend.read(cx).value().to_string();
                                     if !text.trim().is_empty() {
                                         runtime.send(UiCommand::EditUserMessage {
-                                            message_id: mid_resend.clone(),
+                                            cursor_id: cursor_resend.clone(),
                                             new_text: text,
                                         });
                                     }
@@ -9517,14 +9534,15 @@ fn render_user_row(
             copied == Some(row.id.as_str()),
             wb,
         ));
-        // Edit-resend exists only on the latest addressable user message
-        // (the wire's latest-only gate, mirrored from the TS editMid gate).
-        if actions.rewind_capable
-            && actions.last_user_id.as_deref() == Some(row.id.as_str())
-            && !row.collapsed
-        {
-            if let Some(mid) = row.mid.as_deref() {
-                side = side.child(edit_button(row, mid, text.clone(), wb));
+        // Edit exists only on the latest user message while a rewind cursor
+        // anchored to it is held (ACP 2.16.0 rewind); regenerate rides the
+        // reply row below it.
+        if !row.collapsed {
+            if let Some((cursor_id, _)) = actions.rewind_cursor.as_ref().filter(|(_, msg_id)| {
+                actions.last_user_id.as_deref() == Some(row.id.as_str())
+                    && (row.id == *msg_id || row.mid.as_deref() == Some(msg_id.as_str()))
+            }) {
+                side = side.child(edit_button(row, cursor_id, text.clone(), wb));
             }
         }
     }
@@ -9831,15 +9849,16 @@ fn render_assistant_row(
                 copied == Some(row.id.as_str()),
                 wb,
             ))
-            // Regenerate rides the latest assistant row only. A tail row
-            // without a mid (local card message) sends None — the bridge's
-            // default-latest resolves the target.
-            .when(
-                actions.rewind_capable
-                    && actions.last_assistant_id.as_deref() == Some(row.id.as_str()),
-                |this| this.child(regenerate_button(row, row.mid.clone(), wb)),
-            )
         })
+        // Regenerate rides the latest assistant row after the anchored user
+        // message while its rewind cursor is held (ACP 2.16.0 rewind).
+        .when(
+            actions.last_assistant_id.as_deref() == Some(row.id.as_str()),
+            |this| match actions.rewind_cursor.as_ref() {
+                Some((cursor_id, _)) => this.child(regenerate_button(row, cursor_id, wb)),
+                None => this,
+            },
+        )
         .context_menu(chat_row_menu(text))
         .into_any_element()
 }
@@ -12929,7 +12948,7 @@ mod ui_tests {
                 live_tps: None,
                 plan_entries: None,
                 fs_capable: false,
-                rewind_capable: false,
+                rewind_cursor: None,
                 rewind_mark: None,
                 approval_queue: 0,
                 available_commands: Vec::new(),
@@ -13166,6 +13185,139 @@ mod ui_tests {
             assert!(
                 window.find("quota-body").visible(),
                 "the overlay reopens on the quota section"
+            );
+        })
+        .unwrap();
+    }
+
+    // ---- quota standard-surface rendering (ACP 2.16.0 `quota/status`) ----
+
+    fn standard_pools() -> Vec<protocol::quota::QuotaPool> {
+        use protocol::quota::{QuotaMeter, QuotaPool};
+        let meter = |id: &str| QuotaMeter {
+            meter_id: id.into(),
+            label: Some("5h".into()),
+            used_percent: Some(12.5),
+            used: Some(125.0),
+            limit: Some(1000.0),
+            resets_at: Some("2026-12-24T10:00:00.000Z".into()),
+            ..Default::default()
+        };
+        let group = |name: &str| QuotaPool {
+            pool_id: format!("antigravity:{name}"),
+            label: Some(name.into()),
+            state: Some("available".into()),
+            meters: vec![meter("m1")],
+            ..Default::default()
+        };
+        vec![
+            QuotaPool {
+                pool_id: "glm".into(),
+                label: Some("GLM Coding Plan".into()),
+                description: Some("pro".into()),
+                state: Some("available".into()),
+                meters: vec![meter("token_5h")],
+            },
+            QuotaPool {
+                pool_id: "opencode".into(),
+                label: Some("Opencode Go".into()),
+                state: Some("available".into()),
+                meters: vec![meter("rolling")],
+                ..Default::default()
+            },
+            QuotaPool {
+                pool_id: "ollama".into(),
+                label: Some("Ollama Cloud".into()),
+                state: Some("unavailable".into()),
+                description: Some("sign in required".into()),
+                meters: vec![],
+            },
+            group("Gemini Models"),
+            group("Claude and GPT models"),
+        ]
+    }
+
+    /// The quota drawer and GLM page render the standard `quota/status`
+    /// pools: the drawer one section per pool with one row per meter (an
+    /// unavailable pool keeps its section and no rows, Antigravity's
+    /// third-party group is dropped like the legacy section's), the page the
+    /// GLM pool's meters alone. Plain `div` text is not readable here, so the
+    /// rows assert by id; the wording is the quota modules' unit tests'.
+    #[gpui_kit::test]
+    fn quota_surfaces_render_the_standard_pools(cx: &mut TestAppContext) {
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (handle, wb, _runtime) = open(cx, connected_snapshot(), 1000.);
+
+        // The drawer (rail gauge) paints the all-providers card from pools.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("dock-rail-quota", cx);
+            window.draw(cx).clear(cx);
+            assert!(window.find("quota-drawer-body").visible());
+            // Hidden until the first read answers.
+            assert!(window.try_find("quota-card-pool-0").is_none());
+        })
+        .unwrap();
+        let mut snap = connected_snapshot();
+        snap.quota_card.pools = Some(standard_pools());
+        wb.update(cx, |wb, cx| {
+            wb.on_runtime_event(RuntimeEvent::Snapshot(snap), cx)
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            // glm, opencode, the unavailable ollama pool, Antigravity's
+            // Gemini family — in the bridge's order.
+            for id in [
+                "quota-card-pool-0",
+                "quota-card-pool-1",
+                "quota-card-pool-2",
+                "quota-card-pool-3",
+            ] {
+                assert!(window.find(id).visible(), "{id} missing");
+            }
+            assert!(window.find("quota-card-meter-token_5h").visible());
+            assert!(window.find("quota-card-meter-rolling").visible());
+            assert!(window.find("quota-card-meter-m1").visible());
+            // The third-party Antigravity group shares the Gemini windows.
+            assert!(
+                window.try_find("quota-card-pool-4").is_none(),
+                "the third-party Antigravity group is back on the card"
+            );
+            // Never the legacy sections beside the standard pools.
+            assert!(window.try_find("quota-card-glm").is_none());
+        })
+        .unwrap();
+
+        // The plan-quota page renders the GLM pool's meters alone — never
+        // another provider's pool.
+        let (handle2, wb2, _runtime2) = open(cx, connected_snapshot(), 1000.);
+        cx.update_window(handle2.into(), |_, window, cx| {
+            window.click("dock-rail-settings", cx);
+            window.click("settings-nav-quota", cx);
+            window.draw(cx).clear(cx);
+            assert!(window.find("quota-body").visible(), "the plan page hosted");
+        })
+        .unwrap();
+        let mut snap2 = connected_snapshot();
+        snap2.quota_page = Some(crate::runtime::QuotaPageView {
+            pools: Some(standard_pools()),
+            ..Default::default()
+        });
+        wb2.update(cx, |wb, cx| {
+            wb.on_runtime_event(RuntimeEvent::Snapshot(snap2), cx)
+        });
+        cx.update_window(handle2.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(
+                window.find("quota-page-meter-token_5h").visible(),
+                "GLM page meter missing"
+            );
+            assert!(
+                window.try_find("quota-page-meter-rolling").is_none(),
+                "another provider's window on the coding-plan page"
             );
         })
         .unwrap();
@@ -13642,7 +13794,7 @@ mod ui_tests {
             live_tps: None,
             plan_entries: None,
             fs_capable: false,
-            rewind_capable: false,
+            rewind_cursor: None,
             rewind_mark: None,
             approval_queue: 0,
             available_commands: Vec::new(),
@@ -14303,7 +14455,7 @@ mod ui_tests {
             live_tps: None,
             plan_entries: None,
             fs_capable: false,
-            rewind_capable: false,
+            rewind_cursor: None,
             rewind_mark: None,
             approval_queue: 0,
             available_commands: Vec::new(),

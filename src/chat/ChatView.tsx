@@ -606,8 +606,8 @@ const UserMessage = memo(function UserMessage({
   notice?: { status: string; summary: string };
   /** Attachment echo data URLs (resolved per store write in ChatView). */
   images?: string[];
-  /** Rewind handle when this is the latest user message on a rewind-capable
-   *  bridge — presence arms the edit-resend action (requirements 0.1). */
+  /** Rewind cursor id when this is the latest user message and its rewind
+   *  cursor is held — presence arms the edit-resend action. */
   editMid?: string;
   /** The turn this message started changed files (V2 turn summary), with
    *  the handle its change-detail sheet needs. */
@@ -756,8 +756,8 @@ const UserMessage = memo(function UserMessage({
       {/* Same trailing copy action as the assistant side — the bubble is
           select-none, so the button (plus long-press) is the only copy path.
           Quote re-enters the text as an editable draft (requirements 0.1);
-          Edit (rewind-capable bridges only, latest user message only)
-          rewrites it in place through session/edit_user_message. */}
+          Edit (latest user message only, while its rewind cursor is held)
+          rewinds through session/rewind and resends the replacement. */}
       {hasText && (
         <ActionBarPrimitive.Root className="mt-0.5 flex justify-end gap-0.5">
           <ActionBarPrimitive.Copy
@@ -978,8 +978,8 @@ function CompactionRow({
 const AssistantMessage = memo(function AssistantMessage({
   onRegenerate,
 }: {
-  /** Set only on the latest assistant message of a rewind-capable session:
-   *  re-runs the turn through session/retry_turn (requirements 0.1). */
+  /** Set only on the latest assistant message while a rewind cursor is held:
+   *  re-runs the turn through session/rewind + the original text. */
   onRegenerate?: () => void;
 }) {
   const { t } = useTranslation();
@@ -2090,7 +2090,7 @@ function Thread({
   const activeSessionId = useAppStore((s) => s.activeSessionId);
   const loadingSession = useAppStore((s) => s.loadingSession);
   const messages = useAppStore((s) => s.messages);
-  const rewindCapable = useAppStore((s) => s.rewindCapable);
+  const rewindCursor = useAppStore((s) => s.rewindCursor);
   const rewindMark = useAppStore((s) => s.rewindMark);
   const retryTurn = useAppStore((s) => s.retryTurn);
   // The empty-session heading names the engine behind the active bridge.
@@ -2105,34 +2105,34 @@ function Thread({
       NonNullable<Parameters<typeof UserMessage>[0]["turnSummary"]>
     >();
     const cursors = new Map<string, string>();
+    const mids = new Map<string, string>();
     for (const m of messages) {
       if (m.role !== "user") continue;
       if (m.fileChanges && m.turnRef) summaries.set(m.id, { ...m.fileChanges, turnRef: m.turnRef });
       if (m.cursorId) cursors.set(m.id, m.cursorId);
+      if (m.mid) mids.set(m.id, m.mid);
     }
-    return { summaries, cursors };
+    return { summaries, cursors, mids };
   }, [messages]);
 
-  // Latest-role targets for the rewind actions (latest-only is the wire
-  // contract — the buttons exist only there, so the UI never offers an
-  // action the bridge would refuse). Regenerate falls back to the wire's
-  // default-latest when the tail carries no mid (e.g. a local card message).
+  // The held standard rewind cursor gates edit / regenerate: offered on the
+  // latest user message only while a cursor anchored to it is held.
+  // Regenerate rides the latest assistant row AFTER that message — a turn
+  // that gave no reply yet offers nothing on an older reply row.
+  const rewindMessageId = rewindCursor?.messageId ?? null;
+  const anchoredAt =
+    rewindMessageId === null
+      ? -1
+      : messages.findIndex((m) => m.id === rewindMessageId || m.mid === rewindMessageId);
   let lastUserId: string | null = null;
-  let lastUserMid: string | null = null;
   let lastAssistantId: string | null = null;
-  let lastAssistantMid: string | null = null;
-  for (const m of messages) {
-    if (m.role === "user") {
-      lastUserId = m.id;
-      lastUserMid = m.mid ?? null;
-    } else {
-      lastAssistantId = m.id;
-      lastAssistantMid = m.mid ?? null;
-    }
-  }
+  messages.forEach((m, index) => {
+    if (m.role === "user") lastUserId = m.id;
+    else if (anchoredAt >= 0 && index > anchoredAt) lastAssistantId = m.id;
+  });
   const onRegenerate = useCallback(() => {
-    void retryTurn(lastAssistantMid ?? undefined);
-  }, [retryTurn, lastAssistantMid]);
+    void retryTurn(rewindCursor?.messageId ?? undefined);
+  }, [retryTurn, rewindCursor]);
 
   // ADR-0012 boundary chip: rides above the first message of the post-rewind
   // segment. Until the replacement turn flushes its first chunk the boundary
@@ -2290,12 +2290,13 @@ function Thread({
                   turnSummary={userTurns.summaries.get(message.id)}
                   cursorId={userTurns.cursors.get(message.id)}
                   editMid={
-                    rewindCapable &&
+                    rewindCursor &&
                     message.id === lastUserId &&
-                    lastUserMid &&
+                    (message.id === rewindMessageId ||
+                      userTurns.mids.get(message.id) === rewindMessageId) &&
                     !collapsedIds.has(message.id) &&
                     !taskNotices.has(message.id)
-                      ? lastUserMid
+                      ? rewindCursor.cursorId
                       : undefined
                   }
                 />
@@ -2306,7 +2307,7 @@ function Thread({
                 <AssistantMessage
                   key={message.id}
                   onRegenerate={
-                    rewindCapable && message.id === lastAssistantId
+                    rewindCursor && message.id === lastAssistantId
                       ? onRegenerate
                       : undefined
                   }

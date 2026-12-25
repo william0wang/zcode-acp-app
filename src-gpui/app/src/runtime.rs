@@ -76,7 +76,7 @@ use protocol::engines::{
     engine_label, instance_caps_of, is_default_engine, offered_engines, session_ops,
     AnnouncedEngine, InstanceCaps, SessionOps,
 };
-use protocol::quota::{AccountUsageStats, QuotaItem};
+use protocol::quota::{AccountUsageStats, QuotaItem, QuotaPool};
 use protocol::settings::{
     AgentUpsert, Effect, HookEntryPatch, HookUpsert, McpServerUpsert, McpStatusSnapshot,
     ModelUpsert, PendingRestartStatus, ResetCardInventory, ResetCardStatus, ResetCardType,
@@ -97,7 +97,7 @@ use protocol::rewind::{
 };
 use protocol::session::{
     ForceSendOutcome, ForceSendRefusal, HeldQueueDisposition, LoadEarlierRequest, LoadIntent,
-    PromptFailure, PromptRequest, QueueFailure, RewindKind, SendOutcome, SessionCore, WireRequest,
+    PromptFailure, PromptRequest, QueueFailure, SendOutcome, SessionCore, WireRequest,
 };
 use protocol::settings::BackendRestartResult;
 use protocol::settings_client::{HubApiError as SettingsApiError, HubHttpClient};
@@ -295,16 +295,18 @@ pub enum UiCommand {
     /// `session/set_config_option` on the active tab's session; the answer's
     /// `configOptions` plus the bridge's broadcasts refresh the chips.
     SetConfigOption { config_id: String, value: String },
-    /// Rewind (bridge spec §4.1): edit-and-resend the latest user message.
-    /// `message_id` is the bubble's `mid`; the UI gates on the rewind
-    /// capability and offers this only on the latest addressable bubble.
+    /// Rewind (ACP 2.16.0): edit-and-resend over `session/rewind`.
+    /// `cursor_id` is the held rewind cursor's opaque id; the UI offers this
+    /// only while such a cursor is held on the latest user message.
     EditUserMessage {
-        message_id: String,
+        cursor_id: String,
         new_text: String,
     },
-    /// Rewind (bridge spec §4.2): regenerate. `message_id` omitted = the
-    /// bridge resolves the latest retryable turn.
-    RetryTurn { message_id: Option<String> },
+    /// Regenerate the anchored user message (`session/rewind` + the original
+    /// text as the replacement prompt).
+    RetryTurn {
+        cursor_id: String,
+    },
     /// Open the per-turn file-change detail dialog (`_zcode/rewind/file_changes`).
     OpenChangeDetail {
         session_id: String,
@@ -1294,11 +1296,10 @@ pub struct TabView {
     /// The bridge advertised the zcode fs capability (Session Files gating,
     /// TS `fsCapable`): per-session `/fs/list` exists on this bridge.
     pub fs_capable: bool,
-    /// The bridge advertised the rewind extensions (`_meta.zcode.rewind`,
-    /// _zcode/session/edit_user_message + _zcode/session/retry_turn): gates
-    /// the edit-resend / regenerate actions; against an older bridge the
-    /// buttons stay hidden (quote-to-composer remains).
-    pub rewind_capable: bool,
+    /// The held rewind cursor (ACP 2.16.0 `cursor_update` with
+    /// `capabilities.rewind`): the edit/regenerate actions are offered on
+    /// the latest user message only while this is held.
+    pub rewind_cursor: Option<protocol::session::RewindCursor>,
     /// ADR-0012 boundary chip: which rewind cut the tail and at which
     /// message index (SessionCore `rewind_mark`).
     pub rewind_mark: Option<(protocol::session::RewindKind, usize)>,
@@ -1560,9 +1561,12 @@ pub struct QuotaPageView {
     pub loading: bool,
     pub error: Option<String>,
     pub quota_unavailable: bool,
+    /// The standard `quota/status` pools (`Some` = the connection answered
+    /// over ACP; the GLM pool replaces the legacy GLM section on this page).
+    pub pools: Option<Vec<QuotaPool>>,
     /// The GLM section of the combined quota — the coding-plan surface this
     /// page is (kind + items; the other platforms' windows stay with the
-    /// side panels' card).
+    /// side panels' card). Legacy REST fallback only.
     pub glm_kind: Option<String>,
     pub glm_items: Vec<QuotaItem>,
     /// Epoch-ms of the last successful quota refresh (the footer stamp).
@@ -1596,6 +1600,9 @@ pub struct QuotaPageView {
 #[derive(Debug, Clone, Default)]
 pub struct QuotaCardView {
     pub usage: Option<AccountUsageStats>,
+    /// Standard `quota/status` pools when the read came over ACP; `None` on
+    /// the hub REST fallback (legacy `usage` renders there).
+    pub pools: Option<Vec<QuotaPool>>,
     pub quota_unavailable: bool,
     pub usage_stats_at: Option<u64>,
 }
@@ -2086,14 +2093,20 @@ enum LoopEvent {
         req: PromptRequest,
         result: Result<Value, AcpRequestError>,
     },
-    /// A rewind request (`_zcode/session/edit_user_message` /
-    /// `_zcode/session/retry_turn`) settled on a tab. Ok = admission: the
-    /// core reloads the rewritten tail and arms the boundary chip; the
-    /// replacement turn streams on its own.
+    /// A `session/rewind` request settled on a tab. The `session_rewound`
+    /// update normally arrived first; Ok sends the pending replacement
+    /// prompt, -32602 drops the stale cursor and refreshes the view.
     RewindResult {
         tab: u64,
-        kind: RewindKind,
-        result: Result<Value, String>,
+        result: Result<Value, AcpRequestError>,
+    },
+    /// `session/set_title` settled on the holding tab (the hub REST answer
+    /// keeps [`Self::SessionRenamed`]).
+    SetTitleResult {
+        instance_id: String,
+        session_id: String,
+        title: String,
+        result: Result<Value, AcpRequestError>,
     },
     /// `_zcode/turn_summaries` settled on a tab: attaches finished-turn file
     /// change summaries onto the active transcript.
@@ -2252,10 +2265,11 @@ enum LoopEvent {
     /// GET /settings/all settled for the quota page (TS `loadConfigAll`:
     /// capability verdict + reset-card eligibility).
     QuotaSettingsAll(Result<SettingsAll, SettingsApiError>),
-    /// GET /api/quota settled (TS `refreshUsageStats`): `Ok(None)` = a
-    /// 2xx body that did not fit the combined shape.
+    /// The quota read settled (TS `refreshUsageStats`): standard
+    /// `quota/status` pools over ACP when the connection declared it, else
+    /// the hub REST `/api/quota` combined payload.
     QuotaUsage {
-        result: Result<Option<AccountUsageStats>, SettingsApiError>,
+        result: Result<QuotaUsageSnapshot, SettingsApiError>,
     },
     /// GET /api/quota/dock settled (ADR-0021): the hub's preformatted
     /// one-line dock string; `Ok(None)` = no quota data (hide, not an error).
@@ -2690,9 +2704,9 @@ struct Tab {
     /// The bridge advertised the zcode fs capability on the last
     /// `initialize` (Session Files gating, TS `fsCapable`).
     fs_capable: bool,
-    /// The rewind extensions capability on the last `initialize`
-    /// (`_meta.zcode.rewind`, TS `rewindCapable`).
-    rewind_capable: bool,
+    /// The bridge advertised the standard `quota/status` capability on the
+    /// last `initialize` (TS `quotaCapable`).
+    quota_capable: bool,
     /// What the tab's bridge advertised on the last `initialize` (server
     /// ADR-0040): the session ops its rows may offer, and the engine it runs.
     /// Seeded with the engine a create/resume asked for, so a bridge that
@@ -3041,6 +3055,17 @@ impl UsagePanel {
 /// and re-probe on the next open; a full re-bootstrap resets them alongside
 /// the connection (the TS `connectionResetPatch`: configuration state
 /// describes ONE machine).
+/// One settled quota read, one source per lane: the standard pools when it
+/// came over ACP (`pools` set, `usage` empty — the answer's
+/// `_meta.zcode.usageStats` is the private form of values the standard
+/// carries and is not read), the legacy combined payload on the hub REST
+/// route alone (`pools` empty).
+#[derive(Debug, Clone, Default)]
+struct QuotaUsageSnapshot {
+    pools: Option<Vec<QuotaPool>>,
+    usage: Option<AccountUsageStats>,
+}
+
 #[derive(Default)]
 struct QuotaPanel {
     open: bool,
@@ -3051,6 +3076,7 @@ struct QuotaPanel {
     loading: bool,
     error: Option<String>,
     // ---- the allowance (TS `refreshUsageStats`) ----
+    pools: Option<Vec<QuotaPool>>,
     usage: Option<AccountUsageStats>,
     quota_unavailable: bool,
     /// Epoch-ms of the last successful quota refresh (TS `usageStatsAt` —
@@ -3086,6 +3112,7 @@ impl QuotaPanel {
         self.supported = None;
         self.loading = false;
         self.error = None;
+        self.pools = None;
         self.usage = None;
         self.quota_unavailable = false;
         self.usage_stats_at = None;
@@ -3825,7 +3852,7 @@ impl Driver {
             reconnect_attempts: 0,
             reincubated_at: None,
             fs_capable: false,
-            rewind_capable: false,
+            quota_capable: false,
             caps,
             // 0 is safe: the probe arms only while Connected, and reaching
             // Connected means a loop event already stamped a real timestamp.
@@ -4412,6 +4439,46 @@ impl Driver {
                 result,
             });
         });
+    }
+
+    /// `session/set_title` on the tab holding the session (ACP 2.16.0):
+    /// returns false when no open tab holds it (the caller keeps the hub
+    /// REST rename).
+    fn spawn_session_set_title(
+        &mut self,
+        instance_id: String,
+        session_id: String,
+        title: String,
+    ) -> bool {
+        let conn = self
+            .tabs
+            .iter()
+            .find(|t| {
+                t.conn.as_ref().is_some_and(|c| c.is_open())
+                    && (t.core.active_session_id.as_deref() == Some(session_id.as_str())
+                        || t.target.as_deref() == Some(session_id.as_str()))
+            })
+            .and_then(|t| t.conn.clone());
+        let Some(conn) = conn else {
+            return false;
+        };
+        let tx = self.loop_tx.clone();
+        let sid = session_id.clone();
+        tokio::spawn(async move {
+            let result = conn
+                .request(
+                    "session/set_title",
+                    json!({ "sessionId": sid, "title": title }),
+                )
+                .await;
+            let _ = tx.send(LoopEvent::SetTitleResult {
+                instance_id,
+                session_id,
+                title,
+                result,
+            });
+        });
+        true
     }
 
     /// appStore `closeRemoteSession`: retire one conversation from discovery.
@@ -7443,11 +7510,12 @@ impl Driver {
         }
     }
 
-    /// The quota read (TS `refreshUsageStats`): pull-only — failures land in
-    /// `quota_unavailable` (hide data, retry later), never in a toast.
-    /// `/api/quota` answers the RAW combined payload (the settings mount's
-    /// `/settings/quota` wraps it in `{ok, quota}` — parsing that bare
-    /// yielded "no data" on every successful fetch).
+    /// The quota read (TS `refreshUsageStats`): standard `quota/status`
+    /// (pools + meters) over an open ACP connection whose agent declared
+    /// `capabilities.quota`; the hub REST `/api/quota` combined payload only
+    /// for a view with no such connection. Pull-only — failures land in
+    /// `quota_unavailable` (hide data, retry later), never in a toast; a
+    /// failed `quota/status` does NOT fall back to REST.
     ///
     /// The status bar's dock line rides along: it is the same account quota
     /// in one line, so a read that repaints the drawer or page (a manual
@@ -7462,33 +7530,72 @@ impl Driver {
             return;
         }
         self.spawn_quota_dock();
+        if let Some(conn) = self.quota_connection() {
+            let tx = self.loop_tx.clone();
+            tokio::spawn(async move {
+                let result = match conn.request("quota/status", json!({})).await {
+                    // The standard alone: the pools ARE the snapshot.
+                    Ok(value) => Ok(QuotaUsageSnapshot {
+                        pools: Some(protocol::quota::parse_quota_status(&value)),
+                        usage: None,
+                    }),
+                    Err(e) => Err(SettingsApiError::Unexpected(e.to_string())),
+                };
+                let _ = tx.send(LoopEvent::QuotaUsage { result });
+            });
+            return;
+        }
         let hub = self.settings_client();
         let tx = self.loop_tx.clone();
         tokio::spawn(async move {
             // parseUsageStats: a 2xx body that does not fit the combined
             // shape reads as no data — NOT as a failed fetch.
             let result = match hub.quota().await {
-                Ok(v) => Ok(serde_json::from_value::<AccountUsageStats>(v).ok()),
+                Ok(v) => Ok(QuotaUsageSnapshot {
+                    pools: None,
+                    usage: serde_json::from_value::<AccountUsageStats>(v).ok(),
+                }),
                 Err(e) => Err(e),
             };
             let _ = tx.send(LoopEvent::QuotaUsage { result });
         });
     }
 
+    /// The open ACP connection that declared `capabilities.quota` — the
+    /// active tab's first, else any open tab's; `None` leaves the read on
+    /// the hub REST fallback.
+    fn quota_connection(&self) -> Option<AcpConnection> {
+        let usable = |t: &Tab| {
+            t.quota_capable && t.conn.as_ref().is_some_and(|c| c.is_open())
+        };
+        self.active_tab
+            .and_then(|id| self.tab(id))
+            .filter(|t| usable(t))
+            .and_then(|t| t.conn.clone())
+            .or_else(|| {
+                self.tabs
+                    .iter()
+                    .find(|t| usable(t))
+                    .and_then(|t| t.conn.clone())
+            })
+    }
+
     fn on_quota_usage(
         &mut self,
-        result: Result<Option<AccountUsageStats>, SettingsApiError>,
+        result: Result<QuotaUsageSnapshot, SettingsApiError>,
         now: u64,
     ) {
         match result {
-            Ok(parsed) => {
-                self.quota.usage = parsed;
+            Ok(snapshot) => {
+                self.quota.pools = snapshot.pools;
+                self.quota.usage = snapshot.usage;
                 self.quota.quota_unavailable = false;
                 // TS `Date.now()` rides the successful set() only; a failed
                 // refresh keeps the old stamp.
                 self.quota.usage_stats_at = Some(now);
             }
             Err(_) => {
+                self.quota.pools = None;
                 self.quota.usage = None;
                 self.quota.quota_unavailable = true;
             }
@@ -8087,48 +8194,23 @@ impl Driver {
                         let _ = tx.send(LoopEvent::SetConfigResult { tab: tab_id, result: res });
                     });
                 }
-                WireRequest::EditMessage {
+                WireRequest::Rewind {
                     session_id,
-                    message_id,
-                    new_text,
+                    cursor_id,
                 } => {
                     let conn = conn.clone();
                     tokio::spawn(async move {
                         let res = conn
                             .request(
-                                "_zcode/session/edit_user_message",
+                                "session/rewind",
                                 json!({
                                     "sessionId": session_id,
-                                    "messageId": message_id,
-                                    "newText": new_text,
+                                    "cursorId": cursor_id,
                                 }),
                             )
-                            .await
-                            .map_err(|e| e.0);
+                            .await;
                         let _ = tx.send(LoopEvent::RewindResult {
                             tab: tab_id,
-                            kind: RewindKind::Edit,
-                            result: res,
-                        });
-                    });
-                }
-                WireRequest::RetryTurn {
-                    session_id,
-                    message_id,
-                } => {
-                    let conn = conn.clone();
-                    tokio::spawn(async move {
-                        let mut params = json!({ "sessionId": session_id });
-                        if let Some(id) = message_id {
-                            params["messageId"] = json!(id);
-                        }
-                        let res = conn
-                            .request("_zcode/session/retry_turn", params)
-                            .await
-                            .map_err(|e| e.0);
-                        let _ = tx.send(LoopEvent::RewindResult {
-                            tab: tab_id,
-                            kind: RewindKind::Retry,
                             result: res,
                         });
                     });
@@ -8788,6 +8870,7 @@ impl Driver {
             LoopEvent::PromptResult { tab, req, result } => {
                 let is_active_tab = self.active_tab == Some(tab);
                 let mut toast_text = None;
+                let mut rewind_prefill = None;
                 if let Some(t) = self.tab_mut(tab) {
                     match result {
                         Ok(value) => {
@@ -8850,6 +8933,28 @@ impl Driver {
                                     }
                                     None
                                 }
+                                Some(PromptFailure::RewindLost) => {
+                                    // Reload the session and KEEP the draft in
+                                    // the composer so the user can resend.
+                                    rewind_prefill = t.core.take_first_pending(&req.session_id);
+                                    t.core.load_session(&req.session_id);
+                                    None
+                                }
+                                Some(PromptFailure::RewindNeedsText) => {
+                                    // The rewind is still pending: send the
+                                    // text only.
+                                    if let Some(mut draft) =
+                                        t.core.take_first_pending(&req.session_id)
+                                    {
+                                        draft.images.clear();
+                                        if t.core.send_prompt(now, &draft.text, Vec::new())
+                                            != protocol::session::SendOutcome::Ran
+                                        {
+                                            rewind_prefill = Some(draft);
+                                        }
+                                    }
+                                    None
+                                }
                                 Some(PromptFailure::Transport | PromptFailure::Attachments)
                                 | None => None,
                             };
@@ -8878,24 +8983,55 @@ impl Driver {
                         }
                     }
                 }
+                if let Some(draft) = rewind_prefill {
+                    let _ = self.ev_tx.send(RuntimeEvent::ComposerPrefill(draft));
+                }
                 if let Some(text) = toast_text {
                     self.toast.notify(now, &text);
                 }
             }
-            LoopEvent::RewindResult { tab, kind, result } => {
+            LoopEvent::RewindResult { tab, result } => {
                 if let Some(t) = self.tab_mut(tab) {
-                    match result {
-                        // Admission ack: reload + boundary chip; the busy
-                        // window spans the replacement turn (the state
-                        // snapshots own the composer lock from here).
-                        Ok(_) => t.core.on_rewind_result(kind),
-                        Err(e) => {
-                            traceln!("[driver] tab {tab} rewind failed: {e}");
-                            t.core.on_rewind_failed(&e);
-                        }
+                    if let Err(e) = &result {
+                        traceln!("[driver] tab {tab} rewind failed: {e}");
                     }
+                    t.core.on_rewind_result(now, result);
                 }
             }
+            LoopEvent::SetTitleResult {
+                instance_id,
+                session_id,
+                title,
+                result,
+            } => match result {
+                Ok(value) => {
+                    // Display the returned title (the bridge may normalize it).
+                    let shown = value
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(title.as_str())
+                        .to_owned();
+                    for inst in &mut self.instances {
+                        if inst.id == instance_id {
+                            for sess in &mut inst.sessions {
+                                if sess.session_id == session_id {
+                                    sess.title = Some(shown.clone());
+                                }
+                            }
+                        }
+                    }
+                    self.toast
+                        .notify(now, &rust_i18n::t!("notice.sessionRenamed"));
+                }
+                Err(e) => {
+                    // A bridge that does not know the session (-32002) or a
+                    // transport failure still renames through the hub REST
+                    // route (which owns its own result and toast).
+                    traceln!("[driver] session/set_title failed, falling back to hub rename: {e}");
+                    self.spawn_session_rename(instance_id, session_id, title);
+                }
+            },
             LoopEvent::TurnSummariesResult {
                 tab,
                 session_id,
@@ -9770,7 +9906,7 @@ impl Driver {
                     );
                     t.core.on_initialize(init.agent_version());
                     t.fs_capable = init.fs_capability();
-                    t.rewind_capable = init.rewind_capability();
+                    t.quota_capable = init.quota_capability();
                     // Remembered per tab: a list row gates its entries on what
                     // the row's own bridge advertised. A bridge that announces
                     // no engine keeps the one the tab was opened for.
@@ -9855,6 +9991,7 @@ impl Driver {
                     // RetryTab re-handshakes once the bridge is updated.
                     traceln!("[driver] tab {tab} bridge speaks a pre-V2 ACP; not retried");
                     t.core.conn_open = false;
+                    t.quota_capable = false;
                     t.core.session_states.clear();
                     t.load_retry = None;
                     t.state = TabPhase::Unsupported;
@@ -9866,6 +10003,7 @@ impl Driver {
                     t.state = TabPhase::Reconnecting;
                     t.retry_at = Some(now + delay);
                     t.core.conn_open = false;
+                    t.quota_capable = false;
                     // Revival candidate: the tab holds a session target, this
                     // failure is not the first, and the cooldown allows
                     // another attempt. `ever_connected` is deliberately NOT
@@ -10522,14 +10660,17 @@ impl Driver {
                     t.core.set_config_option(&config_id, &value);
                 }
             }
-            UiCommand::EditUserMessage { message_id, new_text } => {
+            UiCommand::EditUserMessage {
+                cursor_id,
+                new_text,
+            } => {
                 if let Some(t) = self.active_tab_mut() {
-                    t.core.edit_user_message(&message_id, &new_text);
+                    t.core.edit_user_message(&cursor_id, &new_text);
                 }
             }
-            UiCommand::RetryTurn { message_id } => {
+            UiCommand::RetryTurn { cursor_id } => {
                 if let Some(t) = self.active_tab_mut() {
-                    t.core.retry_turn(message_id.as_deref());
+                    t.core.regenerate(&cursor_id);
                 }
             }
             UiCommand::OpenChangeDetail {
@@ -10965,7 +11106,16 @@ impl Driver {
                 if title.is_empty() {
                     return Flow::Continue;
                 }
-                self.spawn_session_rename(instance_id, session_id, title);
+                // A connection that holds the session renames over the
+                // standard `session/set_title`; the hub REST route stays for
+                // a session no tab holds (the history dialog).
+                if !self.spawn_session_set_title(
+                    instance_id.clone(),
+                    session_id.clone(),
+                    title.clone(),
+                ) {
+                    self.spawn_session_rename(instance_id, session_id, title);
+                }
             }
             UiCommand::CloseSession {
                 instance_id,
@@ -12247,7 +12397,7 @@ impl Driver {
             live_tps: tab.core.live_tps,
             plan_entries: tab.core.plan_entries.clone(),
             fs_capable: tab.fs_capable,
-            rewind_capable: tab.rewind_capable,
+            rewind_cursor: tab.core.rewind_cursor.clone(),
             rewind_mark: tab.core.rewind_mark,
             approval_queue: 0,
             available_commands: tab.core.available_commands.clone(),
@@ -12397,7 +12547,20 @@ impl Driver {
             mix(tab.fs_capable as u64, &mut sig);
             // Rewind gating + the boundary chip (message-action buttons and
             // the rewound-and-resent divider repaint with these).
-            mix(tab.rewind_capable as u64, &mut sig);
+            mix(
+                tab.core
+                    .rewind_cursor
+                    .as_ref()
+                    .map(|c| {
+                        c.cursor_id
+                            .bytes()
+                            .chain(c.message_id.bytes())
+                            .fold(0u64, |h, b| h.wrapping_mul(131).wrapping_add(b as u64))
+                            .wrapping_add(1)
+                    })
+                    .unwrap_or(0),
+                &mut sig,
+            );
             mix(
                 tab.core
                     .rewind_mark
@@ -12720,7 +12883,10 @@ impl Driver {
         mix(self.quota.error.is_some() as u64, &mut sig);
         mix(self.quota.quota_unavailable as u64, &mut sig);
         mix(self.quota.usage_stats_at.unwrap_or(u64::MAX), &mut sig);
-        mix(quota_payload_signature(&self.quota.usage), &mut sig);
+        mix(
+            quota_payload_signature(&self.quota.pools, &self.quota.usage),
+            &mut sig,
+        );
         mix(self.quota.eligible.len() as u64, &mut sig);
         for id in &self.quota.eligible {
             mix(id.len() as u64, &mut sig);
@@ -13221,6 +13387,7 @@ impl Driver {
                 loading: self.quota.loading,
                 error: self.quota.error.clone(),
                 quota_unavailable: self.quota.quota_unavailable,
+                pools: self.quota.pools.clone(),
                 glm_kind: self.quota.usage.as_ref().map(|u| u.glm.kind.clone()),
                 glm_items: self
                     .quota
@@ -13240,6 +13407,7 @@ impl Driver {
             }),
             quota_card: QuotaCardView {
                 usage: self.quota.usage.clone(),
+                pools: self.quota.pools.clone(),
                 quota_unavailable: self.quota.quota_unavailable,
                 usage_stats_at: self.quota.usage_stats_at,
             },
@@ -13744,11 +13912,19 @@ fn quota_str_sig(text: &str) -> u64 {
 /// Content signature of the quota payload: every provider section (the plan
 /// page paints GLM, the side panels' card paints all of them — a same-count
 /// reload with a changed percent in any section must re-emit).
-fn quota_payload_signature(usage: &Option<AccountUsageStats>) -> u64 {
-    let Some(u) = usage else {
-        return u64::MAX;
-    };
-    quota_str_sig(&serde_json::to_string(u).unwrap_or_default())
+fn quota_payload_signature(
+    pools: &Option<Vec<QuotaPool>>,
+    usage: &Option<AccountUsageStats>,
+) -> u64 {
+    let pools_sig = pools
+        .as_ref()
+        .map(|p| quota_str_sig(&serde_json::to_string(p).unwrap_or_default()))
+        .unwrap_or(u64::MAX);
+    let usage_sig = usage
+        .as_ref()
+        .map(|u| quota_str_sig(&serde_json::to_string(u).unwrap_or_default()))
+        .unwrap_or(u64::MAX);
+    pools_sig.wrapping_mul(31) ^ usage_sig
 }
 
 /// Content signature of the card inventory: counts, each expiry, the
@@ -18371,6 +18547,392 @@ mod tests {
             1,
             "a run that left the session must leave the map"
         );
+    }
+
+    // ---- quota read routing (ACP 2.16.0 `quota/status` vs REST fallback) ----
+
+    struct QuotaWs {
+        sent: std::sync::Mutex<Vec<serde_json::Value>>,
+        events: tokio::sync::mpsc::Sender<protocol::ws::WsEvent>,
+        capabilities: serde_json::Value,
+        quota_result: Result<serde_json::Value, String>,
+    }
+
+    impl protocol::ws::WsStream for QuotaWs {
+        fn send(&self, text: &str) {
+            let Ok(frame) = serde_json::from_str::<serde_json::Value>(text) else {
+                return;
+            };
+            self.sent.lock().unwrap().push(frame.clone());
+            let Some(id) = frame.get("id").cloned() else {
+                return;
+            };
+            let reply = match frame.get("method").and_then(serde_json::Value::as_str) {
+                Some("initialize") => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": 2,
+                        "info": { "name": "fake-bridge", "version": "0.122.0" },
+                        "capabilities": self.capabilities,
+                    },
+                }),
+                Some("quota/status") => match &self.quota_result {
+                    Ok(result) => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": result,
+                    }),
+                    Err(message) => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32603, "message": message },
+                    }),
+                },
+                _ => return,
+            };
+            let _ = self.events.try_send(protocol::ws::WsEvent::Text(reply.to_string()));
+        }
+
+        fn close(&self) {}
+    }
+
+    struct QuotaWsFactory {
+        capabilities: serde_json::Value,
+        quota_result: Result<serde_json::Value, String>,
+        current: std::sync::Mutex<Option<std::sync::Arc<QuotaWs>>>,
+    }
+
+    impl QuotaWsFactory {
+        fn new(
+            capabilities: serde_json::Value,
+            quota_result: Result<serde_json::Value, String>,
+        ) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                capabilities,
+                quota_result,
+                current: std::sync::Mutex::new(None),
+            })
+        }
+
+        fn current(&self) -> std::sync::Arc<QuotaWs> {
+            self.current.lock().unwrap().clone().expect("no fake ws created yet")
+        }
+    }
+
+    impl protocol::ws::WsFactory for QuotaWsFactory {
+        fn connect(
+            &self,
+            _url: &str,
+            _bearer: &str,
+        ) -> protocol::clock::BoxFuture<
+            'static,
+            Result<protocol::ws::WsConnect, String>,
+        > {
+            let (events_tx, events_rx) = tokio::sync::mpsc::channel(64);
+            let ws = std::sync::Arc::new(QuotaWs {
+                sent: std::sync::Mutex::new(Vec::new()),
+                events: events_tx.clone(),
+                capabilities: self.capabilities.clone(),
+                quota_result: self.quota_result.clone(),
+            });
+            *self.current.lock().unwrap() = Some(std::sync::Arc::clone(&ws));
+            let _ = events_tx.try_send(protocol::ws::WsEvent::Open);
+            let stream: std::sync::Arc<dyn protocol::ws::WsStream> = ws;
+            Box::pin(async move { Ok((stream, events_rx)) })
+        }
+    }
+
+    fn driver_with_factory(
+        factory: std::sync::Arc<dyn protocol::ws::WsFactory>,
+    ) -> (
+        super::Driver,
+        tokio::sync::mpsc::UnboundedReceiver<LoopEvent>,
+    ) {
+        let (loop_tx, loop_rx) = unbounded_channel();
+        let (_cmd_tx, cmd_rx) = unbounded_channel();
+        let (ev_tx, _ev_rx) = unbounded_channel();
+        let mut d = super::Driver::new(
+            cmd_rx,
+            ev_tx,
+            factory,
+            std::sync::Arc::new(protocol::clock::TokioClock),
+            loop_tx,
+        );
+        d.cold_attach_done = true;
+        (d, loop_rx)
+    }
+
+    /// Drive a tab through the fake connection handshake, handling every
+    /// loop event in order (ConnHandle before ConnectResult).
+    async fn connect_quota_tab(
+        d: &mut super::Driver,
+        loop_rx: &mut tokio::sync::mpsc::UnboundedReceiver<LoopEvent>,
+    ) -> u64 {
+        let tab = d.open_tab("i-quota".to_string(), Some("sess_1".to_string()), "/w".to_string());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let ev = tokio::time::timeout(remaining, loop_rx.recv())
+                .await
+                .expect("handshake timed out")
+                .expect("loop channel closed");
+            let done = matches!(&ev, LoopEvent::ConnectResult { tab: t, result: Ok(_) } if *t == tab);
+            d.handle_loop_event(ev, 0);
+            if done {
+                return tab;
+            }
+        }
+    }
+
+    async fn await_quota_usage(
+        loop_rx: &mut tokio::sync::mpsc::UnboundedReceiver<LoopEvent>,
+    ) -> LoopEvent {
+        await_loop_event(loop_rx, |ev| matches!(ev, LoopEvent::QuotaUsage { .. }))
+            .await
+            .expect("quota usage read did not settle")
+    }
+
+    /// A loopback hub answering every request with the same JSON body and
+    /// recording the paths it saw.
+    async fn quota_http_server(
+        body: serde_json::Value,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&paths);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen = std::sync::Arc::clone(&seen);
+                let payload = body.to_string();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    let path = request
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    seen.lock().unwrap().push(path);
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), paths, handle)
+    }
+
+    fn rest_quota_payload() -> serde_json::Value {
+        serde_json::json!({
+            "glm": { "kind": "success", "level": "pro", "items": [{ "key": "token_5h", "label": "5h", "usedPercent": 12.5 }] },
+            "opencode": { "kind": "not_configured" },
+        })
+    }
+
+    fn standard_quota_payload() -> serde_json::Value {
+        serde_json::json!({
+            "pools": [{
+                "poolId": "glm",
+                "label": "GLM Coding Plan",
+                "description": "pro",
+                "state": "available",
+                "meters": [{
+                    "meterId": "token_5h",
+                    "label": "5h",
+                    "usedPercent": 12.5,
+                    "used": 125,
+                    "limit": 1000,
+                    "unit": "tokens",
+                    "window": "PT5H",
+                    "resetsAt": "2026-12-24T10:00:00.000Z",
+                    "status": "ok",
+                }],
+            }],
+            "_meta": { "zcode": { "usageStats": rest_quota_payload() } },
+        })
+    }
+
+    /// An open ACP connection that declared `capabilities.quota` reads the
+    /// standard `quota/status` on that socket; no REST quota request is made.
+    #[tokio::test]
+    async fn quota_read_uses_standard_quota_status_on_a_quota_capable_connection() {
+        let factory = QuotaWsFactory::new(
+            serde_json::json!({ "quota": {} }),
+            Ok(standard_quota_payload()),
+        );
+        let (mut d, mut loop_rx) =
+            driver_with_factory(std::sync::Arc::clone(&factory) as std::sync::Arc<dyn protocol::ws::WsFactory>);
+        // Anything REST would fail on this unreachable hub — an Ok event
+        // with pools can only have come from the ACP socket.
+        d.hub_url = "http://127.0.0.1:1".to_string();
+        d.token = "tok".to_string();
+        d.phase = super::Phase::Connected;
+        let tab = connect_quota_tab(&mut d, &mut loop_rx).await;
+        assert!(d.tab(tab).unwrap().quota_capable);
+
+        d.spawn_quota_usage();
+        let ev = await_quota_usage(&mut loop_rx).await;
+        d.handle_loop_event(ev, 4_242);
+
+        assert!(!d.quota.quota_unavailable);
+        assert_eq!(d.quota.usage_stats_at, Some(4_242));
+        let pools = d.quota.pools.as_ref().expect("standard pools");
+        assert_eq!(pools.len(), 1);
+        assert_eq!(pools[0].pool_id, "glm");
+        assert_eq!(pools[0].meters[0].meter_id, "token_5h");
+        // The answer's `_meta.zcode.usageStats` is the private form of the
+        // same numbers: the standard lane does not read it.
+        assert!(d.quota.usage.is_none());
+
+        let sent = factory.current().sent.lock().unwrap().clone();
+        let quota_frames: Vec<_> = sent
+            .iter()
+            .filter(|f| f.get("method").and_then(serde_json::Value::as_str) == Some("quota/status"))
+            .collect();
+        assert_eq!(quota_frames.len(), 1, "one quota/status request");
+        assert_eq!(quota_frames[0].get("params"), Some(&serde_json::json!({})));
+    }
+
+    /// The standard snapshot is read ALONE: an answer without a `pools`
+    /// array is no pools, and the `_meta.zcode.usageStats` beside it never
+    /// stands in for them.
+    #[tokio::test]
+    async fn quota_status_without_pools_is_no_pools_not_the_meta_payload() {
+        let factory = QuotaWsFactory::new(
+            serde_json::json!({ "quota": {} }),
+            Ok(serde_json::json!({
+                "_meta": { "zcode": { "usageStats": rest_quota_payload() } },
+            })),
+        );
+        let (mut d, mut loop_rx) =
+            driver_with_factory(std::sync::Arc::clone(&factory) as std::sync::Arc<dyn protocol::ws::WsFactory>);
+        let (hub_url, paths, server) = quota_http_server(rest_quota_payload()).await;
+        d.hub_url = hub_url;
+        d.token = "tok".to_string();
+        d.phase = super::Phase::Connected;
+        let _ = connect_quota_tab(&mut d, &mut loop_rx).await;
+
+        d.spawn_quota_usage();
+        let ev = await_quota_usage(&mut loop_rx).await;
+        d.handle_loop_event(ev, 4_300);
+
+        assert!(!d.quota.quota_unavailable);
+        assert!(d.quota.pools.as_ref().is_some_and(Vec::is_empty));
+        assert!(d.quota.usage.is_none());
+        // Give any stray REST request a moment to land before asserting.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let paths = paths.lock().unwrap().clone();
+        assert!(
+            !paths.iter().any(|p| p == "/api/quota"),
+            "a V2 connection never falls back to REST: {paths:?}"
+        );
+        server.abort();
+    }
+
+    /// With no open ACP connection the quota read stays on the hub REST
+    /// `/api/quota` route.
+    #[tokio::test]
+    async fn quota_read_falls_back_to_rest_without_an_open_connection() {
+        let (hub_url, paths, server) = quota_http_server(rest_quota_payload()).await;
+        let (mut d, mut loop_rx) = driver_with_loop().await;
+        d.hub_url = hub_url;
+        d.token = "tok".to_string();
+        d.phase = super::Phase::Connected;
+
+        d.spawn_quota_usage();
+        let ev = await_quota_usage(&mut loop_rx).await;
+        d.handle_loop_event(ev, 5_000);
+
+        assert!(!d.quota.quota_unavailable);
+        assert!(d.quota.pools.is_none(), "REST carries no standard pools");
+        assert_eq!(
+            d.quota.usage.as_ref().and_then(|u| u.glm.level.as_deref()),
+            Some("pro")
+        );
+        assert_eq!(d.quota.usage_stats_at, Some(5_000));
+        let paths = paths.lock().unwrap().clone();
+        assert!(
+            paths.iter().any(|p| p == "/api/quota"),
+            "the REST fallback read /api/quota: {paths:?}"
+        );
+        server.abort();
+    }
+
+    /// A connection that did not declare `capabilities.quota` is not asked
+    /// `quota/status` — the read stays on REST.
+    #[tokio::test]
+    async fn quota_read_uses_rest_when_the_connection_did_not_declare_quota() {
+        let factory = QuotaWsFactory::new(serde_json::json!({}), Ok(standard_quota_payload()));
+        let (mut d, mut loop_rx) =
+            driver_with_factory(std::sync::Arc::clone(&factory) as std::sync::Arc<dyn protocol::ws::WsFactory>);
+        let (hub_url, paths, server) = quota_http_server(rest_quota_payload()).await;
+        d.hub_url = hub_url;
+        d.token = "tok".to_string();
+        d.phase = super::Phase::Connected;
+        let tab = connect_quota_tab(&mut d, &mut loop_rx).await;
+        assert!(!d.tab(tab).unwrap().quota_capable);
+
+        d.spawn_quota_usage();
+        let ev = await_quota_usage(&mut loop_rx).await;
+        d.handle_loop_event(ev, 6_000);
+        assert!(d.quota.pools.is_none());
+        assert!(d.quota.usage.is_some());
+        let sent = factory.current().sent.lock().unwrap().clone();
+        assert!(
+            !sent
+                .iter()
+                .any(|f| f.get("method").and_then(serde_json::Value::as_str) == Some("quota/status")),
+            "an undeclared connection is never asked quota/status"
+        );
+        assert!(paths.lock().unwrap().iter().any(|p| p == "/api/quota"));
+        server.abort();
+    }
+
+    /// A failed `quota/status` lands in `quota_unavailable` and does NOT
+    /// retry on the hub REST route.
+    #[tokio::test]
+    async fn failed_quota_status_marks_unavailable_without_a_rest_retry() {
+        let factory = QuotaWsFactory::new(
+            serde_json::json!({ "quota": {} }),
+            Err("quota service exploded".to_string()),
+        );
+        let (mut d, mut loop_rx) =
+            driver_with_factory(std::sync::Arc::clone(&factory) as std::sync::Arc<dyn protocol::ws::WsFactory>);
+        let (hub_url, paths, server) = quota_http_server(rest_quota_payload()).await;
+        d.hub_url = hub_url;
+        d.token = "tok".to_string();
+        d.phase = super::Phase::Connected;
+        let _ = connect_quota_tab(&mut d, &mut loop_rx).await;
+
+        d.spawn_quota_usage();
+        let ev = await_quota_usage(&mut loop_rx).await;
+        d.handle_loop_event(ev, 7_000);
+        assert!(d.quota.quota_unavailable, "a failed quota/status is unavailable");
+        assert!(d.quota.pools.is_none());
+        assert!(d.quota.usage.is_none());
+        // Give any stray REST request a moment to land before asserting.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let paths = paths.lock().unwrap().clone();
+        assert!(
+            !paths.iter().any(|p| p == "/api/quota"),
+            "a V2 connection never falls back to REST: {paths:?}"
+        );
+        server.abort();
     }
 }
 

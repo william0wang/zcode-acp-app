@@ -1,13 +1,14 @@
 //! The account quota card — the port of `src/components/QuotaSection.tsx`,
 //! rendered as the quota DRAWER's body (the rail gauge's surface):
 //!
-//! - hub-level data (`/api/quota`, the plan-quota page's own read), never
+//! - hub-level data (`quota/status` or the `/api/quota` REST fallback), never
 //!   session-scoped — the drawer and the plan page paint the same driver
 //!   state, and a refresh from either repaints both;
 //! - one row implementation shared with the plan page
-//!   (`quota_page::quota_bar_row`), so the surfaces cannot drift apart;
-//! - the sections the hub reports, in the CLI card's order: GLM Coding Plan,
-//!   Opencode Go, Ollama Cloud, Antigravity (the engine's own limits);
+//!   (`quota_page::quota_bar_row_f64`), so the surfaces cannot drift apart;
+//! - the standard `quota/status` pools in the bridge's display order (one
+//!   section per pool, one row per meter); the legacy combined sections on
+//!   the REST fallback only;
 //! - status prose for the non-success kinds, verbatim from the CLI card.
 //!
 //! Hidden entirely until the first read answers (TS `if (!quotaUnavailable
@@ -18,11 +19,11 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{AnyElement, div, px};
 use gpui_kit::component::Theme;
 use gpui_kit::*;
-use protocol::quota::{AccountUsageStats, AntigravityGroup};
+use protocol::quota::{AccountUsageStats, AntigravityGroup, QuotaMeter, QuotaPool};
 use rust_i18n::t;
 
 use crate::local_time::fmt_stamp;
-use crate::quota_page::{faint, quota_bar_row};
+use crate::quota_page::{faint, quota_bar_row, quota_bar_row_f64};
 use crate::runtime::QuotaCardView;
 use crate::ui_prefs::ui_text;
 
@@ -111,6 +112,98 @@ fn gemini_groups(groups: &[AntigravityGroup]) -> Vec<&AntigravityGroup> {
     } else {
         gemini
     }
+}
+
+/// Antigravity's groups on the standard `quota/status` snapshot:
+/// `antigravity:<group>`, the group's name the label.
+const ANTIGRAVITY_POOL_PREFIX: &str = "antigravity:";
+
+/// The same rule for the standard pools: of the `antigravity:<group>` pools
+/// the Gemini family alone, every other provider's pool untouched.
+fn gemini_pools(pools: &[QuotaPool]) -> Vec<&QuotaPool> {
+    let is_group = |p: &QuotaPool| p.pool_id.starts_with(ANTIGRAVITY_POOL_PREFIX);
+    let groups: Vec<&QuotaPool> = pools.iter().filter(|p| is_group(p)).collect();
+    if groups.is_empty() {
+        return pools.iter().collect();
+    }
+    let gemini: Vec<&QuotaPool> = groups
+        .iter()
+        .copied()
+        .filter(|p| p.label.as_deref().unwrap_or(&p.pool_id).to_lowercase().contains("gemini"))
+        .collect();
+    let kept = if gemini.is_empty() { groups } else { gemini };
+    pools.iter().filter(|p| !is_group(p) || kept.contains(p)).collect()
+}
+
+/// The standard `quota/status` allowance (TS `QuotaPools`): one section per
+/// pool in display order, one row per meter, every value optional. An
+/// unavailable pool replaces its rows with its reason line.
+fn render_pools(theme: &Theme, pools: &[QuotaPool]) -> Vec<AnyElement> {
+    let mut out = Vec::new();
+    for (index, pool) in gemini_pools(pools).into_iter().enumerate() {
+        out.push(section_label(theme, pool_title(pool), index > 0));
+        let mut section = div()
+            .id(gpui::SharedString::from(format!("quota-card-pool-{index}")))
+            .test_support()
+            .flex()
+            .flex_col();
+        if pool.state.as_deref() == Some("unavailable") {
+            section = section.child(status_line(
+                theme,
+                pool.description.as_deref().unwrap_or(""),
+            ));
+        } else {
+            for meter in &pool.meters {
+                section = section.child(meter_row(theme, meter));
+            }
+        }
+        out.push(section.into_any_element());
+    }
+    out
+}
+
+/// A pool's section title (TS `QuotaPools`): `label ?? poolId`, with the
+/// capitalised description for an available/exhausted pool, else the
+/// `exhausted` fallback.
+fn pool_title(pool: &QuotaPool) -> String {
+    let label = pool.label.as_deref().unwrap_or(&pool.pool_id);
+    match pool.state.as_deref() {
+        Some("available") | Some("exhausted") => match pool
+            .description
+            .as_deref()
+            .filter(|d| !d.is_empty())
+        {
+            Some(description) => format!("{label} · {}", capitalise(description)),
+            None if pool.state.as_deref() == Some("exhausted") => {
+                format!("{label} · exhausted")
+            }
+            None => label.to_string(),
+        },
+        _ => label.to_string(),
+    }
+}
+
+/// One standard meter row (TS `QuotaRow` from `QuotaPools`): only what the
+/// bridge reported (`used / limit` when both are present).
+fn meter_row(theme: &Theme, meter: &QuotaMeter) -> AnyElement {
+    let counts = match (meter.used, meter.limit) {
+        (Some(used), Some(limit)) => Some((used, limit)),
+        _ => None,
+    };
+    div()
+        .id(SharedString::from(format!(
+            "quota-card-meter-{}",
+            meter.meter_id
+        )))
+        .test_support()
+        .child(quota_bar_row_f64(
+            theme,
+            meter.label.as_deref().unwrap_or(&meter.meter_id),
+            meter.used_percent.unwrap_or(0.0),
+            meter.resets_at_ms(),
+            counts,
+        ))
+        .into_any_element()
 }
 
 /// The provider sections (TS QuotaSection's success branch).
@@ -240,6 +333,8 @@ pub(crate) fn render_quota_drawer_body(view: &QuotaCardView, theme: &Theme) -> A
         .pb_4();
     if view.quota_unavailable {
         body = body.child(status_line(theme, &t!("quota.unavailable").into_owned()));
+    } else if let Some(pools) = view.pools.as_ref() {
+        body = body.children(render_pools(theme, pools));
     } else if let Some(usage) = view.usage.as_ref() {
         body = body.children(render_sections(theme, usage));
     } else {
@@ -266,9 +361,9 @@ pub(crate) fn render_quota_drawer_body(view: &QuotaCardView, theme: &Theme) -> A
 
 #[cfg(test)]
 mod tests {
-    use protocol::quota::{AntigravityBucket, AntigravityGroup};
+    use protocol::quota::{AntigravityBucket, AntigravityGroup, QuotaMeter, QuotaPool};
 
-    use super::gemini_groups;
+    use super::{gemini_groups, gemini_pools, pool_title};
 
     fn group(name: &str) -> AntigravityGroup {
         AntigravityGroup {
@@ -280,6 +375,21 @@ mod tests {
                 label: "Week".to_string(),
                 usage_percent: 0.,
                 resets_at: None,
+            }],
+        }
+    }
+
+    fn pool(state: Option<&str>, description: Option<&str>) -> QuotaPool {
+        QuotaPool {
+            pool_id: "glm".into(),
+            label: Some("GLM Coding Plan".into()),
+            description: description.map(str::to_string),
+            state: state.map(str::to_string),
+            meters: vec![QuotaMeter {
+                meter_id: "token_5h".into(),
+                label: Some("5h".into()),
+                used_percent: Some(12.5),
+                ..Default::default()
             }],
         }
     }
@@ -298,5 +408,66 @@ mod tests {
         let kept = gemini_groups(&all);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].name, "Claude and GPT models");
+    }
+
+    #[test]
+    fn keeps_the_gemini_family_alone_in_the_standard_pools() {
+        let pool = |id: &str, label: &str| QuotaPool {
+            pool_id: id.into(),
+            label: Some(label.into()),
+            ..Default::default()
+        };
+        let pools = vec![
+            pool("glm", "GLM Coding Plan"),
+            pool("antigravity:Gemini Models", "Gemini Models"),
+            pool(
+                "antigravity:Claude and GPT models",
+                "Claude and GPT models",
+            ),
+        ];
+        let ids: Vec<&str> = gemini_pools(&pools)
+            .iter()
+            .map(|p| p.pool_id.as_str())
+            .collect();
+        assert_eq!(ids, ["glm", "antigravity:Gemini Models"]);
+
+        // An upstream rename that matches nothing keeps every group; a
+        // snapshot without groups passes through untouched.
+        let renamed = vec![
+            pool("antigravity:Claude and GPT models", "Claude and GPT models"),
+            pool("antigravity:Other models", "Other models"),
+        ];
+        assert_eq!(gemini_pools(&renamed).len(), 2);
+        let plain = vec![pool("glm", "GLM Coding Plan"), pool("ollama", "Ollama Cloud")];
+        assert_eq!(gemini_pools(&plain).len(), 2);
+    }
+
+    #[test]
+    fn pool_titles_follow_label_description_and_state() {
+        assert_eq!(
+            pool_title(&pool(Some("available"), Some("pro"))),
+            "GLM Coding Plan · Pro"
+        );
+        assert_eq!(pool_title(&pool(Some("available"), None)), "GLM Coding Plan");
+        // Exhausted without a description carries the explicit fallback;
+        // an unavailable pool keeps its bare label (its description is the
+        // status line below the heading).
+        assert_eq!(
+            pool_title(&pool(Some("exhausted"), None)),
+            "GLM Coding Plan · exhausted"
+        );
+        assert_eq!(
+            pool_title(&pool(Some("unavailable"), Some("sign in required"))),
+            "GLM Coding Plan"
+        );
+        let unlabeled = QuotaPool {
+            pool_id: "opencode".into(),
+            meters: vec![QuotaMeter {
+                meter_id: "rolling".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(pool_title(&unlabeled), "opencode");
     }
 }

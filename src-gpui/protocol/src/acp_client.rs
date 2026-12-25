@@ -61,12 +61,11 @@ pub struct ServerRequest {
 }
 
 /// What a V2 `state_update` snapshot says about the session's last
-/// foreground work — present on the idle snapshot (usage, the wall / LLM-only
-/// clocks, how it ended) or, for the bridge's `_zcode_loading` state, on what
-/// is being loaded.
+/// foreground work — present on the idle snapshot (the wall / LLM-only
+/// clocks, how it ended) or, while a state is `running` and carries
+/// `_meta.zcode.loading`, on what is being loaded.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct StateInfo {
-    pub usage: Option<Value>,
     pub turn_ms: Option<f64>,
     /// Bridge-measured LLM-only turn time (tool windows excluded); absent on
     /// older bridges, where the readout falls back to `turn_ms`.
@@ -92,9 +91,9 @@ pub trait AcpHandlers: Send + Sync {
     fn on_server_request(&self, req: ServerRequest, respond: ServerResponder);
     fn on_cancel_request(&self, id: u64);
     /// The running state derived from a V2 `state_update` (the update itself
-    /// still reaches `on_update`). `running` covers `running`,
-    /// `requires_action` and the bridge's `_zcode_loading`; the idle snapshot
-    /// carries the turn's usage block, its clocks, its rate and its stop
+    /// still reaches `on_update`). `running` covers `running` (including the
+    /// attach marker carrying `_meta.zcode.loading`) and `requires_action`;
+    /// the idle snapshot carries the turn's clocks, its rate and its stop
     /// reason, a running one may carry the turn's live rate.
     fn on_state_update(&self, session_id: &str, running: bool, turn: Option<StateInfo>);
     fn on_workflow_list_changed(&self) {}
@@ -198,14 +197,12 @@ impl AcpInitializeResult {
             == Some(true)
     }
 
-    /// The zcode rewind capability (`_zcode/session/edit_user_message` +
-    /// `_zcode/session/retry_turn`, bridge spec §4.4): absence is the
-    /// unsupported spelling, same as `fs`.
-    pub fn rewind_capability(&self) -> bool {
+    /// The standard `quota/status` capability: the agent declared `quota` as
+    /// an object (TS `typeof capabilities.quota === "object" && !== null`).
+    pub fn quota_capability(&self) -> bool {
         self.raw
-            .pointer("/capabilities/_meta/zcode/rewind")
-            .and_then(Value::as_bool)
-            == Some(true)
+            .pointer("/capabilities/quota")
+            .is_some_and(Value::is_object)
     }
 
     /// The bridge's advertised version (page-marker gating on the TS side).
@@ -368,7 +365,10 @@ impl AcpConnection {
                             "name": DESKTOP_CLIENT_NAME,
                             "version": env!("CARGO_PKG_VERSION"),
                         },
-                        "capabilities": { "elicitation": { "form": {} } },
+                        "capabilities": {
+                            "elicitation": { "form": {} },
+                            "session": { "rewind": {} },
+                        },
                     });
                     let result = core
                         .request_eager("initialize", params)
@@ -535,10 +535,10 @@ async fn pump(
 }
 
 /// A V2 `state_update` snapshot → the running-state entry point (the TS
-/// `dispatchState`). Idle carries the last foreground work's usage, clocks
-/// and stop reason; every other state (`running`, `requires_action`, the
-/// bridge's `_zcode_loading`) reads as running, and may carry the turn's live
-/// rate.
+/// `dispatchState`). Idle carries the last foreground work's clocks and stop
+/// reason; every other state (`running`, `requires_action`) reads as
+/// running, and may carry the turn's live rate. An attach marker is the
+/// standard `running` state whose `_meta.zcode.loading` is an object.
 fn dispatch_state(core: &Arc<ConnCore>, session_id: &str, update: &SessionUpdate) {
     let rest = &update.rest;
     let state = rest.get("state").and_then(Value::as_str).unwrap_or("");
@@ -549,7 +549,6 @@ fn dispatch_state(core: &Arc<ConnCore>, session_id: &str, update: &SessionUpdate
             session_id,
             false,
             Some(StateInfo {
-                usage: rest.get("usage").filter(|u| !u.is_null()).cloned(),
                 turn_ms: num("turnMs"),
                 llm_ms: num("llmMs"),
                 tps: num("tps"),
@@ -559,7 +558,11 @@ fn dispatch_state(core: &Arc<ConnCore>, session_id: &str, update: &SessionUpdate
                     .map(str::to_string),
                 error: rest
                     .get("error")
-                    .and_then(|e| e.get("message").and_then(Value::as_str).or_else(|| e.as_str()))
+                    .and_then(|e| {
+                        e.get("message")
+                            .and_then(Value::as_str)
+                            .or_else(|| e.as_str())
+                    })
                     .map(str::to_string),
                 loading: None,
             }),
@@ -569,8 +572,10 @@ fn dispatch_state(core: &Arc<ConnCore>, session_id: &str, update: &SessionUpdate
     let tps = num("tps");
     // The loading progress and the live rate ride independently: either
     // alone makes the snapshot a turn block.
-    let loading = if state == "_zcode_loading" {
-        rest.get("loading").filter(|l| !l.is_null()).cloned()
+    let loading = if state == "running" {
+        meta.and_then(|m| m.get("loading"))
+            .filter(|l| l.is_object())
+            .cloned()
     } else {
         None
     };

@@ -140,7 +140,7 @@ pub struct ChatMessage {
     /// on ACP V2 the locally sent prompt too (the bridge echoes an inserted
     /// user message under the id `session/prompt` answered with, which the
     /// bubble adopts). Presence is the UI's addressable gate next to the
-    /// connection-level `rewind_capable`.
+    /// held rewind cursor (`cursor_update`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mid: Option<String>,
     /// File-change summary for the turn this user message started (V2

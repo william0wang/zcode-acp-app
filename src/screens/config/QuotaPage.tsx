@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Check, RefreshCw } from "lucide-react";
 import { useAppStore } from "../../store/appStore";
+import type { QuotaPool } from "../../lib/types";
 import {
   ConfigBlock,
   ConfigEmpty,
@@ -80,7 +81,19 @@ export function windowUsedPercent(
     glm: { items?: Array<{ key: string; usedPercent: number }> };
   } | null,
   type: ResetType,
+  quotaPools?: QuotaPool[] | null,
 ): number {
+  // One source per lane: a `quota/status` snapshot is read ALONE — the GLM
+  // pool's own meter, and a window it does not list reads as 0; the hub REST
+  // payload counts only when there is no snapshot (null pools).
+  if (quotaPools) {
+    return (
+      quotaPools
+        .find((p) => p.poolId === "glm")
+        ?.meters.find((m) => m.meterId === WINDOW_KEY_OF[type])?.usedPercent ??
+      0
+    );
+  }
   return (
     usageStats?.glm.items?.find((it) => it.key === WINDOW_KEY_OF[type])
       ?.usedPercent ?? 0
@@ -104,6 +117,7 @@ function providerLabel(id: string, t: (key: string) => string): string {
 export function QuotaPage() {
   const { t } = useTranslation();
   const usageStats = useAppStore((s) => s.usageStats);
+  const quotaPools = useAppStore((s) => s.quotaPools);
   const usageStatsAt = useAppStore((s) => s.usageStatsAt);
   const quotaUnavailable = useAppStore((s) => s.quotaUnavailable);
   const refreshUsageStats = useAppStore((s) => s.refreshUsageStats);
@@ -142,13 +156,19 @@ export function QuotaPage() {
 
   const teamBlocked = providerId ? isTeamPlan(providerId) : false;
 
+  // The GLM pool of the standard `quota/status` snapshot. Null when this
+  // connection has no pools (the hub REST fallback renders the legacy
+  // sections instead).
+  const glmPool = quotaPools?.find((p) => p.poolId === "glm") ?? null;
+
   // A gesture on a window below the threshold opens on the warning step; at
   // or above it the single confirmation is the spend itself. Each card reads
   // its own window, so the two lists can sit on different sides of it.
   function askSpend(type: ResetType) {
     setConfirm({
       type,
-      warned: windowUsedPercent(usageStats, type) >= SPEND_THRESHOLD_PCT,
+      warned:
+        windowUsedPercent(usageStats, type, quotaPools) >= SPEND_THRESHOLD_PCT,
     });
   }
 
@@ -189,6 +209,27 @@ export function QuotaPage() {
       <ConfigBlock>
         {quotaUnavailable ? (
           <ConfigEmpty text={t("quota.unavailable")} />
+        ) : quotaPools ? (
+          glmPool?.state === "unavailable" ? (
+            <ConfigEmpty
+              text={glmPool.description ?? t("quota.unavailable")}
+            />
+          ) : glmPool && glmPool.meters.length > 0 ? (
+            glmPool.meters.map((m) => (
+              <QuotaRow
+                key={m.meterId}
+                label={m.label ?? m.meterId}
+                percent={m.usedPercent ?? 0}
+                resetMs={
+                  m.resetsAt ? Date.parse(m.resetsAt) || undefined : undefined
+                }
+                used={m.used}
+                total={m.limit}
+              />
+            ))
+          ) : (
+            <ConfigEmpty text={t("quota.unavailable")} />
+          )
         ) : usageStats ? (
           usageStats.glm.kind === "success" ? (
             (usageStats.glm.items ?? []).map((it) => (
@@ -254,7 +295,7 @@ export function QuotaPage() {
               lastUsed={resetCards.latestFiveHour?.usedAt ?? null}
               resetType="FIVE_HOUR"
               aboveThreshold={
-                windowUsedPercent(usageStats, "FIVE_HOUR") >=
+                windowUsedPercent(usageStats, "FIVE_HOUR", quotaPools) >=
                 SPEND_THRESHOLD_PCT
               }
               busy={resetBusy}
@@ -270,7 +311,8 @@ export function QuotaPage() {
               lastUsed={resetCards.latestWeek?.usedAt ?? null}
               resetType="WEEK"
               aboveThreshold={
-                windowUsedPercent(usageStats, "WEEK") >= SPEND_THRESHOLD_PCT
+                  windowUsedPercent(usageStats, "WEEK", quotaPools) >=
+                  SPEND_THRESHOLD_PCT
               }
               busy={resetBusy}
               nextTryAt={resetNextTryAt}

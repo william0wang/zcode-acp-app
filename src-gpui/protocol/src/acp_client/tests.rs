@@ -126,7 +126,8 @@ fn initialize_answer() -> Value {
         "info": { "name": "zcode-acp-server", "version": "0.98.0" },
         "capabilities": {
             "session": { "prompt": { "image": {} }, "fork": {}, "archive": {} },
-            "_meta": { "zcode": { "fs": true, "rewind": true } },
+            "quota": {},
+            "_meta": { "zcode": { "fs": true } },
         },
     })
 }
@@ -195,6 +196,11 @@ async fn connect_resolves_once_initialize_answers_and_reports_state_open() {
         frames[0]["params"]["capabilities"]["elicitation"]["form"],
         json!({})
     );
+    // `session.rewind: {}` declares the client applies `session_rewound`.
+    assert_eq!(
+        frames[0]["params"]["capabilities"]["session"]["rewind"],
+        json!({})
+    );
     // Desktop Presence: the identity the hub peeks off this first frame
     // (server DESKTOP_CLIENT_NAME).
     assert_eq!(frames[0]["params"]["info"]["name"], DESKTOP_CLIENT_NAME);
@@ -204,7 +210,8 @@ async fn connect_resolves_once_initialize_answers_and_reports_state_open() {
     let (conn, init) = fut.await.expect("connect");
     assert_eq!(init.protocol_version(), Some(PROTOCOL_VERSION));
     assert_eq!(init.agent_version(), Some("0.98.0"));
-    assert!(init.fs_capability() && init.rewind_capability());
+    assert!(init.fs_capability());
+    assert!(init.quota_capability());
     assert!(conn.is_open());
     assert!(handlers
         .states
@@ -502,8 +509,8 @@ async fn state_update_derives_the_running_state_and_the_idle_block() {
             "sessionId": "s",
             "update": {
                 "sessionUpdate": "state_update",
-                "state": "_zcode_loading",
-                "loading": { "stage": "resume" },
+                "state": "running",
+                "_meta": { "zcode": { "loading": { "stage": "resume" } } },
             },
         },
     }));
@@ -527,7 +534,6 @@ async fn state_update_derives_the_running_state_and_the_idle_block() {
     assert_eq!(states[0].0, "s");
     assert!(!states[0].1);
     let turn = states[0].2.clone().expect("turn block on idle");
-    assert_eq!(turn.usage, Some(json!({ "inputTokens": 5 })));
     assert_eq!(turn.turn_ms, Some(2400.0));
     assert_eq!(turn.llm_ms, Some(1000.0));
     assert_eq!(turn.tps, Some(41.7));
@@ -541,11 +547,13 @@ async fn state_update_derives_the_running_state_and_the_idle_block() {
     assert_eq!(states[3].1, true);
     let loading = states[3].2.clone().expect("loading block");
     assert_eq!(loading.loading, Some(json!({ "stage": "resume" })));
-    assert!(loading.usage.is_none());
     assert!(!states[4].1);
     let failed = states[4].2.clone().expect("turn block on the failed idle");
     assert_eq!(failed.stop_reason.as_deref(), Some("error"));
-    assert_eq!(failed.error.as_deref(), Some("provider refused the request"));
+    assert_eq!(
+        failed.error.as_deref(),
+        Some("provider refused the request")
+    );
     // Every snapshot still reaches on_update (it rides the same frames).
     assert_eq!(handlers.updates.lock().unwrap().len(), 5);
 }
@@ -587,7 +595,7 @@ async fn a_running_snapshot_carries_the_turns_live_rate() {
     assert!(states[0].1 && states[1].1, "both read as running");
     let live = states[0].2.clone().expect("the live rate rides a block");
     assert_eq!(live.tps, Some(87.3));
-    assert!(live.loading.is_none() && live.usage.is_none());
+    assert!(live.loading.is_none());
     assert_eq!(
         states[1].2.as_ref().and_then(|t| t.tps),
         Some(87.3),
@@ -792,9 +800,11 @@ fn replay_meta_and_attach_parsing() {
     assert!(parse_session_new_result(&json!({ "sessionId": "s" }))
         .available_commands
         .is_empty());
-    assert!(parse_session_new_result(&json!({ "availableCommands": "nope" }))
-        .available_commands
-        .is_empty());
+    assert!(
+        parse_session_new_result(&json!({ "availableCommands": "nope" }))
+            .available_commands
+            .is_empty()
+    );
 
     // Absent replayMeta decodes as None (older bridges).
     assert!(read_replay_meta(&json!({})).is_none());

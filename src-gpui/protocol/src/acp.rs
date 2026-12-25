@@ -94,30 +94,81 @@ fn unwrap_text(v: &Value) -> Option<String> {
     None
 }
 
-/// One diff item in its display form. V1 carried `path` / `oldText` /
-/// `newText` on the item itself; ACP V2 carries `changes` plus a `patch`, and
-/// the bridge keeps the exact texts in `_meta.zcode.diff` for its own
-/// renderers (server ADR-0039). Both placements are read, V2 first.
+/// One diff item in its display form, parsed from the standard V2 carrier:
+/// `changes[0]` names the path and operation, `patch.text` is the unified
+/// git patch. Inside the hunk `-` lines form the old text and `+` lines the
+/// new one; context lines belong to both. `--- /dev/null` (or an `add`
+/// operation) marks a new file, whose old text is absent.
 fn diff_display_form(v: &Value) -> Option<AcpDiffContent> {
     let o = v.as_object()?;
     if o.get("type").and_then(Value::as_str) != Some("diff") {
         return None;
     }
-    let kept = o
-        .get("_meta")
-        .and_then(|m| m.get("zcode"))
-        .and_then(|z| z.get("diff"));
-    let field = |key: &str| {
-        kept.and_then(|k| k.get(key))
-            .and_then(Value::as_str)
-            .or_else(|| o.get(key).and_then(Value::as_str))
-    };
+    let change = o.get("changes")?.as_array()?.first()?.as_object()?;
+    let operation = change.get("operation").and_then(Value::as_str)?;
+    let path = change.get("path").and_then(Value::as_str)?.to_string();
+    let patch = o.get("patch")?.as_object()?;
+    if patch.get("format").and_then(Value::as_str) != Some("git_patch") {
+        return None;
+    }
+    let text = patch.get("text").and_then(Value::as_str)?;
+    let (old_lines, new_lines, dev_null) = parse_git_patch(text);
     Some(AcpDiffContent {
         r#type: "diff".to_string(),
-        path: field("path")?.to_string(),
-        old_text: field("oldText").map(str::to_string),
-        new_text: field("newText")?.to_string(),
+        path,
+        old_text: if dev_null || operation == "add" {
+            None
+        } else {
+            Some(join_hunk_lines(&old_lines))
+        },
+        new_text: join_hunk_lines(&new_lines),
     })
+}
+
+/// Recovery of the old/new line sets from a one-hunk git patch. Returns
+/// `(old, new, old_is_dev_null)`.
+fn parse_git_patch(text: &str) -> (Vec<String>, Vec<String>, bool) {
+    let mut old = Vec::new();
+    let mut new = Vec::new();
+    let mut dev_null = false;
+    let mut in_hunk = false;
+    for line in text.lines() {
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+            continue;
+        }
+        if line.starts_with("@@ ") {
+            in_hunk = true;
+            continue;
+        }
+        if !in_hunk {
+            if line == "--- /dev/null" {
+                dev_null = true;
+            }
+            continue;
+        }
+        if line.starts_with('\\') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('-') {
+            old.push(rest.to_string());
+        } else if let Some(rest) = line.strip_prefix('+') {
+            new.push(rest.to_string());
+        } else if let Some(rest) = line.strip_prefix(' ') {
+            old.push(rest.to_string());
+            new.push(rest.to_string());
+        }
+    }
+    (old, new, dev_null)
+}
+
+fn join_hunk_lines(lines: &[String]) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
 }
 
 fn blocks_of(content: &Value) -> Vec<&Value> {
@@ -220,42 +271,66 @@ mod tests {
         assert_eq!(content_text(&Value::Null), "");
     }
 
+    fn diff_block(path: &str, operation: &str, patch: &str) -> Value {
+        json!({
+            "type": "diff",
+            "changes": [{ "operation": operation, "path": path }],
+            "patch": { "format": "git_patch", "text": patch }
+        })
+    }
+
     #[test]
     fn content_diff_blocks_filters_non_diff() {
         let blocks = content_diff_blocks(&json!([
             { "type": "text", "text": "no" },
-            { "type": "diff", "path": "/a", "oldText": null, "newText": "n" },
-            { "type": "diff", "path": "/b", "oldText": "o", "newText": "n" },
-            { "type": "diff", "path": 3, "newText": "bad path" }
+            diff_block(
+                "/a",
+                "modify",
+                "diff --git /a /a\n--- /a\n+++ /a\n@@ -1,1 +1,1 @@\n-x\n+y\n"
+            ),
+            { "type": "diff", "path": "/legacy", "oldText": "o", "newText": "n" },
+            { "type": "diff", "changes": [{ "path": "/c" }], "patch": { "format": "git_patch", "text": "" } }
         ]));
-        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].path, "/a");
-        assert_eq!(blocks[0].old_text, None);
-        assert_eq!(blocks[1].old_text.as_deref(), Some("o"));
+        assert_eq!(blocks[0].old_text.as_deref(), Some("x\n"));
+        assert_eq!(blocks[0].new_text, "y\n");
     }
 
     #[test]
-    fn content_diff_blocks_reads_the_v2_display_form() {
-        // V2: `changes` + the bridge's `_meta.zcode.diff`; a block without the
-        // kept texts has no display form.
+    fn content_diff_blocks_reads_changes_and_the_git_patch() {
         let blocks = content_diff_blocks(&json!([
+            diff_block(
+                "/a",
+                "modify",
+                "diff --git /a /a\n--- /a\n+++ /a\n@@ -1,2 +1,2 @@\n-one\n-two\n+uno\n+dos\n"
+            ),
+            diff_block(
+                "/b",
+                "add",
+                "diff --git /b /b\n--- /dev/null\n+++ /b\n@@ -0,0 +1,1 @@\n+new\n"
+            ),
+            diff_block(
+                "/c",
+                "modify",
+                "diff --git /c /c\n--- /c\n+++ /c\n@@ -1,2 +1,2 @@\n same\n-old\n+new\n"
+            ),
             {
                 "type": "diff",
-                "changes": [{ "operation": "modify", "path": "/a" }],
-                "_meta": { "zcode": { "diff": { "path": "/a", "oldText": "o", "newText": "n" } } }
-            },
-            {
-                "type": "diff",
-                "changes": [{ "operation": "add", "path": "/b" }],
-                "_meta": { "zcode": { "diff": { "path": "/b", "oldText": null, "newText": "n" } } }
-            },
-            { "type": "diff", "changes": [{ "operation": "modify", "path": "/c" }] }
+                "changes": [{ "operation": "modify", "path": "/d" }],
+                "_meta": { "zcode": { "diff": { "path": "/d", "oldText": "o", "newText": "n" } } }
+            }
         ]));
-        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks.len(), 3);
         assert_eq!(blocks[0].path, "/a");
-        assert_eq!(blocks[0].old_text.as_deref(), Some("o"));
+        assert_eq!(blocks[0].old_text.as_deref(), Some("one\ntwo\n"));
+        assert_eq!(blocks[0].new_text, "uno\ndos\n");
         assert_eq!(blocks[1].path, "/b");
         assert_eq!(blocks[1].old_text, None);
+        assert_eq!(blocks[1].new_text, "new\n");
+        assert_eq!(blocks[2].path, "/c");
+        assert_eq!(blocks[2].old_text.as_deref(), Some("same\nold\n"));
+        assert_eq!(blocks[2].new_text, "same\nnew\n");
     }
 
     #[test]

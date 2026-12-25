@@ -514,7 +514,7 @@ test("the idle snapshot that closes an attach is not a finished turn — only a 
   const store = await connectedStore();
   const ws = FakeWebSocket.current!;
   const activity = () => store.getState().sessionStates.sess_1;
-  const loading: SessionUpdate = { sessionUpdate: "state_update", state: "_zcode_loading", loading: { stage: "resume" } };
+  const loading: SessionUpdate = { sessionUpdate: "state_update", state: "running", _meta: { zcode: { loading: { stage: "resume" } } } };
   const running: SessionUpdate = { sessionUpdate: "state_update", state: "running" };
   const idle: SessionUpdate = { sessionUpdate: "state_update", state: "idle" };
 

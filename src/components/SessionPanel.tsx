@@ -129,6 +129,7 @@ export function SessionPanel({
   );
   const configOptions = useAppStore((s) => s.configOptions);
   const usageStats = useAppStore((s) => s.usageStats);
+  const quotaPools = useAppStore((s) => s.quotaPools);
   const quotaUnavailable = useAppStore((s) => s.quotaUnavailable);
   const workflowGate = useAppStore((s) => s.configWorkflowGate);
   const loadWorkflowGate = useAppStore((s) => s.loadWorkflowGate);
@@ -290,7 +291,7 @@ export function SessionPanel({
         </>
       )}
 
-      {activeSessionId == null && !usageStats && !quotaUnavailable && (
+      {activeSessionId == null && !usageStats && !quotaPools && !quotaUnavailable && (
         <p className="px-4 py-2 text-xs text-faint">{t("chat.noSession")}</p>
       )}
 

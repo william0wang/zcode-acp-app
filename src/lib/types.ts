@@ -362,6 +362,43 @@ export interface TurnStats {
   };
 }
 
+// ACP 2.16.0 token reports. `token_usage.usage` is summed per turn; the
+// `inputTokens` count is inclusive of cache reads/writes.
+export interface TokenUsage {
+  totalTokens?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  thoughtTokens?: number;
+  cachedReadTokens?: number;
+  cachedWriteTokens?: number;
+}
+
+export interface CumulativeUsage extends TokenUsage {
+  models?: Array<{ model?: string; usage?: TokenUsage }>;
+}
+
+// ACP 2.16.0 `quota/status`: one provider's pool with its limit meters.
+export interface QuotaMeter {
+  meterId: string;
+  label?: string;
+  usedPercent?: number;
+  used?: number;
+  limit?: number;
+  remaining?: number;
+  unit?: string;
+  window?: string;
+  resetsAt?: string;
+  status?: string;
+}
+
+export interface QuotaPool {
+  poolId: string;
+  label?: string;
+  description?: string;
+  state?: string;
+  meters: QuotaMeter[];
+}
+
 // account/usage_stats (Proposal 0002) — the combined dual-provider quota
 // behind the zcode-quota CLI: one GLM section plus one Opencode Go section.
 // GLM items pass through verbatim (counts, reset timestamps, per-model
@@ -499,28 +536,78 @@ function unwrapText(c: unknown): string | null {
   return null;
 }
 
+// Recover the old/new line sets from a one-hunk git patch. A context line
+// belongs to both; a `--- /dev/null` header marks a new file (old text null).
+function parseGitPatch(text: string): {
+  oldLines: string[];
+  newLines: string[];
+  devNull: boolean;
+} {
+  const oldLines: string[] = [];
+  const newLines: string[] = [];
+  let devNull = false;
+  let inHunk = false;
+  for (const line of text.split(/\r?\n/)) {
+    if (line.startsWith("diff --git ")) {
+      inHunk = false;
+      continue;
+    }
+    if (line.startsWith("@@ ")) {
+      inHunk = true;
+      continue;
+    }
+    if (!inHunk) {
+      if (line === "--- /dev/null") devNull = true;
+      continue;
+    }
+    if (line.startsWith("\\")) continue;
+    if (line.startsWith("-")) oldLines.push(line.slice(1));
+    else if (line.startsWith("+")) newLines.push(line.slice(1));
+    else if (line.startsWith(" ")) {
+      const rest = line.slice(1);
+      oldLines.push(rest);
+      newLines.push(rest);
+    }
+  }
+  return { oldLines, newLines, devNull };
+}
+
+function joinHunkLines(lines: string[]): string {
+  return lines.length === 0 ? "" : `${lines.join("\n")}\n`;
+}
+
 /**
- * One diff item in its display form. V1 carried `path`/`oldText`/`newText`
- * on the item; ACP V2 carries `changes` + a `patch` and the bridge keeps the
- * exact texts in `_meta.zcode.diff` for its own renderers (server ADR-0039).
+ * One diff item in its display form, parsed from the standard carrier:
+ * `changes[0]` names the path and operation, `patch.text` is the unified
+ * git patch (changes + git_patch).
  */
 function diffDisplayForm(c: unknown): AcpDiffContent | null {
   if (typeof c !== "object" || c === null) return null;
-  const d = c as Partial<AcpDiffContent> & {
-    _meta?: { zcode?: { diff?: { path?: unknown; oldText?: unknown; newText?: unknown } } };
+  const d = c as {
+    type?: unknown;
+    changes?: unknown;
+    patch?: unknown;
   };
   if (d.type !== "diff") return null;
-  const kept = d._meta?.zcode?.diff;
-  const path = typeof kept?.path === "string" ? kept.path : typeof d.path === "string" ? d.path : null;
-  const newText = typeof kept?.newText === "string" ? kept.newText : typeof d.newText === "string" ? d.newText : null;
-  if (!path || newText === null) return null;
-  const oldText =
-    typeof kept?.oldText === "string"
-      ? kept.oldText
-      : typeof d.oldText === "string"
-        ? d.oldText
-        : null;
-  return { type: "diff", path, oldText, newText };
+  const changes = Array.isArray(d.changes) ? d.changes : null;
+  const change = changes?.[0] as
+    | { operation?: unknown; path?: unknown }
+    | undefined;
+  const operation =
+    typeof change?.operation === "string" ? change.operation : null;
+  const path = typeof change?.path === "string" ? change.path : null;
+  const patch = d.patch as { format?: unknown; text?: unknown } | null | undefined;
+  if (operation === null || path === null) return null;
+  if (!patch || patch.format !== "git_patch" || typeof patch.text !== "string")
+    return null;
+  const { oldLines, newLines, devNull } = parseGitPatch(patch.text);
+  return {
+    type: "diff",
+    path,
+    oldText:
+      devNull || operation === "add" ? null : joinHunkLines(oldLines),
+    newText: joinHunkLines(newLines),
+  };
 }
 
 // Chunk content is a SINGLE ContentBlock on the wire; tool_call_update
@@ -628,11 +715,13 @@ export interface ChatMessage {
   // Replay-only: harness-injected context handoff rendered collapsed instead
   // of a wall of user text (`_meta.zcode.collapsed` on the update).
   collapsed?: boolean;
-  // Rewind handle (`_meta.zcode.mid` on replayed chunks, bridge spec §4.3):
-  // the backend's stable message id. Present ONLY on replay — live echoes
-  // and local optimistic bubbles have none, so it doubles as the
-  // "addressable for edit/resend" gate next to `rewindCapable`.
+  // Rewind address (replay-only `_meta.zcode.mid` on replayed chunks): the
+  // backend's stable message id. Live echoes and local optimistic bubbles
+  // have none.
   mid?: string;
+  // Standard rewind cursor announced for this user message (`cursor_update`):
+  // opaque id `session/rewind` targets. Kept apart from the fork cursor.
+  rewindCursorId?: string;
   // Fork cursor announced after this message (V2 `cursor_update`): the id a
   // `session/fork` may target to branch the conversation from here.
   cursorId?: string;
