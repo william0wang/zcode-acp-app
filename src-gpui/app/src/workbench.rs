@@ -272,6 +272,11 @@ pub struct Workbench {
     /// Expanded thought / tool-call parts inside the open subagent detail
     /// transcript, keyed by `(message_id, part_index)`.
     background_detail_expanded: std::collections::HashSet<(String, usize)>,
+    /// Scroll state of the open background detail dialog's body. A fresh
+    /// handle per open: offset 0 and max 0 read as "at the bottom", so a live
+    /// task pins its tail from the first frame and a finished one stays at
+    /// the top.
+    background_detail_scroll: gpui::ScrollHandle,
     session_dock_sizes: Entity<ResizableState>,
     /// Per-tab embedded terminals (view-local, never wire state): each tab
     /// owns its own dock, spawned lazily on that tab's first open — the
@@ -1946,6 +1951,7 @@ impl Workbench {
             session_panel_page: SessionPanelPage::Files,
             background_detail: None,
             background_detail_expanded: std::collections::HashSet::new(),
+            background_detail_scroll: gpui::ScrollHandle::new(),
             files_panel_session: None,
             git_diff,
             _git_diff_sub: git_diff_sub,
@@ -2672,6 +2678,7 @@ impl Workbench {
         } else if self.background_detail.take().is_some() {
             // Background task detail dialog is view-local — Esc closes it.
             self.background_detail_expanded.clear();
+            self.background_detail_scroll = gpui::ScrollHandle::new();
         } else if self.rename_target.take().is_some() {
             // The rename sheet is view-local — closing it is purely ours.
         } else if self
@@ -3364,6 +3371,7 @@ impl Workbench {
             self.edit_row = None;
             self.background_detail = None;
             self.background_detail_expanded.clear();
+            self.background_detail_scroll = gpui::ScrollHandle::new();
             self.scroller.update(cx, |state, cx| state.reset(0, cx));
         } else if let Some(ref open_key) = self.background_detail {
             let still_present = self
@@ -3373,6 +3381,7 @@ impl Workbench {
             if !still_present {
                 self.background_detail = None;
                 self.background_detail_expanded.clear();
+                self.background_detail_scroll = gpui::ScrollHandle::new();
             }
         }
 
@@ -5767,6 +5776,10 @@ impl Workbench {
         if self.background_detail.as_deref() != Some(key.as_str()) {
             self.background_detail = Some(key);
             self.background_detail_expanded.clear();
+            // Fresh handle per open: offset 0 + max 0 is "at the bottom", so
+            // the live task's first render pins the tail, while a finished
+            // task never pins and stays at the top.
+            self.background_detail_scroll = gpui::ScrollHandle::new();
         }
         cx.notify();
     }
@@ -5774,6 +5787,7 @@ impl Workbench {
     pub(crate) fn close_background_detail(&mut self, cx: &mut Context<Self>) {
         if self.background_detail.take().is_some() {
             self.background_detail_expanded.clear();
+            self.background_detail_scroll = gpui::ScrollHandle::new();
             cx.notify();
         }
     }
@@ -5799,6 +5813,7 @@ impl Workbench {
     ) {
         self.background_detail = None;
         self.background_detail_expanded.clear();
+        self.background_detail_scroll = gpui::ScrollHandle::new();
         self.open_settings(crate::settings_overlay::SettingsSection::Workflows, cx);
         self.runtime.send(UiCommand::OpenWorkflowRun {
             instance_id,
@@ -10732,6 +10747,7 @@ impl Render for Workbench {
                             instance_id.as_deref(),
                             session_id.as_deref(),
                             &self.background_detail_expanded,
+                            &self.background_detail_scroll,
                             &runtime,
                             &cx.entity().downgrade(),
                             cx.theme(),
@@ -15096,6 +15112,289 @@ mod ui_tests {
             vec!["stop terminal:call_b", "dismiss tool_call:call_wf"],
             "each control names its own item from inside the detail modal"
         );
+    }
+
+    /// A finished task's long output opens the detail dialog at the top, with
+    /// a scrollable body and the library scrollbar's overlay present.
+    #[gpui_kit::test]
+    fn background_detail_finished_output_scrolls_with_a_scrollbar(cx: &mut TestAppContext) {
+        use protocol::background::{BackgroundTask, TaskStatus, TerminalTask};
+
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut snap = connected_snapshot();
+        let mut view = active_view(TabPhase::Connected);
+        view.background = vec![BackgroundTask::Terminal(TerminalTask {
+            terminal_id: "call_done".to_string(),
+            title: "finished".to_string(),
+            output: (1..=80).map(|i| format!("line {i}\n")).collect(),
+            status: TaskStatus::Completed,
+            exit_code: Some(0),
+            cancellable: false,
+            task_id: None,
+        })];
+        snap.active = Some(view);
+        let (handle, wb, _rt) = open(cx, snap, 900.);
+        let label = |name: &str| gpui_kit::SharedString::from(name.to_string());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            wb.update(cx, |wb, cx| wb.open_background_detail("terminal:call_done".into(), cx));
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert!(window.find(label("background-detail-body")).visible());
+            let scroll = wb.read(cx).background_detail_scroll.clone();
+            assert!(
+                scroll.max_offset().y > px(0.),
+                "the long output must overflow the body"
+            );
+            assert_eq!(
+                scroll.offset().y,
+                px(0.),
+                "a finished task opens at the top, not the bottom"
+            );
+        })
+        .unwrap();
+        // The library's ScrollbarLayer wraps the bar in an overlay marked
+        // with this selector; it only renders inside a scroll container.
+        let mut visual = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+        assert!(
+            visual.debug_bounds("scrollbar-overlay").is_some(),
+            "the body must carry the library scrollbar overlay"
+        );
+    }
+
+    /// A live task opens pinned to the bottom; new output keeps it there. The
+    /// follow is derived from the scroll handle on each render, so a scrollbar
+    /// drag (which writes the offset without a wheel event) takes the view
+    /// out of follow, and returning to the bottom resumes it.
+    #[gpui_kit::test]
+    fn background_detail_live_output_follows_tail_and_yields_to_scrollbar_drag(
+        cx: &mut TestAppContext,
+    ) {
+        use protocol::background::{BackgroundTask, TaskStatus, TerminalTask};
+
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let mut snap = connected_snapshot();
+        let mut view = active_view(TabPhase::Connected);
+        view.background = vec![BackgroundTask::Terminal(TerminalTask {
+            terminal_id: "call_live".to_string(),
+            title: "running".to_string(),
+            output: (1..=80).map(|i| format!("line {i}\n")).collect(),
+            status: TaskStatus::Running,
+            exit_code: None,
+            cancellable: true,
+            task_id: None,
+        })];
+        snap.active = Some(view);
+        let (handle, wb, _rt) = open(cx, snap, 900.);
+        let append = |wb: &Entity<Workbench>, cx: &mut App, n: usize| {
+            wb.update(cx, |wb, cx| {
+                if let Some(protocol::background::BackgroundTask::Terminal(t)) = wb
+                    .snap
+                    .active
+                    .as_mut()
+                    .and_then(|tab| tab.background.first_mut())
+                {
+                    for i in 0..n {
+                        t.output.push_str(&format!("more {}\n", i));
+                    }
+                }
+                wb.tab = wb.snap.active.clone();
+                wb.apply_snapshot_inner(cx);
+            });
+        };
+        let scroll = {
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                wb.update(cx, |wb, cx| wb.open_background_detail("terminal:call_live".into(), cx));
+                window.draw(cx).clear(cx);
+                window.draw(cx).clear(cx);
+                wb.read(cx).background_detail_scroll.clone()
+            })
+            .unwrap()
+        };
+
+        let at_bottom = |scroll: &gpui::ScrollHandle| {
+            let max = scroll.max_offset().y;
+            max > px(0.) && (-scroll.offset().y) >= max - px(2.)
+        };
+
+        // 1) A live task opens at the tail.
+        assert!(scroll.max_offset().y > px(0.));
+        assert!(at_bottom(&scroll), "a live task opens pinned to its tail");
+
+        // 2) New output keeps the body pinned to the tail.
+        cx.update_window(handle.into(), |_, window, cx| {
+            append(&wb, cx, 20);
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert!(at_bottom(&scroll), "growth keeps a following body at the tail");
+
+        // 3) A scrollbar drag writes the offset directly (no wheel event):
+        // scrolling away from the bottom ends the follow and new output must
+        // not drag the view back.
+        cx.update_window(handle.into(), |_, window, cx| {
+            scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
+            wb.update(cx, |_, cx| cx.notify());
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(scroll.offset().y, px(0.), "the drag position holds");
+        assert!(!at_bottom(&scroll), "a drag away from the tail is off-follow");
+        cx.update_window(handle.into(), |_, window, cx| {
+            append(&wb, cx, 20);
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert_eq!(
+            scroll.offset().y,
+            px(0.),
+            "new output must not pull an off-follow body back down"
+        );
+
+        // 4) Returning to the bottom resumes the follow; later output stays
+        // in view.
+        let max = scroll.max_offset().y;
+        cx.update_window(handle.into(), |_, window, cx| {
+            scroll.set_offset(gpui::point(gpui::px(0.), -max));
+            wb.update(cx, |_, cx| cx.notify());
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            append(&wb, cx, 20);
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert!(
+            at_bottom(&scroll),
+            "back at the bottom, the body follows new output again"
+        );
+    }
+
+    /// Expanded tool cards scroll one by one. The library scrollable keys its
+    /// scroll state on its id and defaults that id to the call site, so card
+    /// bodies without an id of their own all shared one scroll position.
+    #[gpui_kit::test]
+    fn background_detail_tool_cards_scroll_independently(cx: &mut TestAppContext) {
+        use protocol::background::{BackgroundTask, SubagentTask, TaskPhase};
+        use protocol::chat::{ChatMessage, ChatPart, ChatRole, ToolCallPart};
+
+        let _windows = super::window_test_lock();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        // Enough lines to overflow a card body's 220px; the wheel lands near
+        // the top of the body, inside its viewport.
+        let detail = |tag: &str| (1..=20).map(|i| format!("{tag} line {i}\n")).collect::<String>();
+        let tool = |id: &str, tag: &str| {
+            ChatPart::ToolCall(ToolCallPart {
+                tool_call_id: id.to_string(),
+                tool_name: "Read".to_string(),
+                detail: detail(tag),
+                status: "completed".to_string(),
+                kind: None,
+                raw_name: None,
+                raw_input: None,
+                partial_input: None,
+                fold_kind: None,
+                diffs: None,
+            })
+        };
+        let mut snap = connected_snapshot();
+        let mut view = active_view(TabPhase::Connected);
+        // A finished task opens the dialog at the top of its transcript.
+        view.background = vec![BackgroundTask::Subagent(SubagentTask {
+            session_id: "child_1".to_string(),
+            title: "audit parser".to_string(),
+            state: TaskPhase::Idle,
+            stop_reason: Some("end_turn".to_string()),
+            error: None,
+            cancellable: false,
+            task_id: Some("agent_1".to_string()),
+        })];
+        view.child_transcripts.insert(
+            "child_1".to_string(),
+            vec![ChatMessage {
+                id: "cm_2".to_string(),
+                role: ChatRole::Assistant,
+                parts: vec![tool("tc_1", "first"), tool("tc_2", "second")],
+                created_at: 2,
+                collapsed: None,
+                mid: None,
+                file_changes: None,
+                turn_ref: None,
+            }],
+        );
+        snap.active = Some(view);
+        let (handle, wb, _rt) = open(cx, snap, 900.);
+        let label = |name: String| gpui_kit::SharedString::from(name);
+        wb.update(cx, |wb, cx| {
+            wb.open_background_detail("subagent:child_1".into(), cx);
+            wb.background_detail_expanded.insert(("cm_2".to_string(), 0));
+            wb.background_detail_expanded.insert(("cm_2".to_string(), 1));
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            // Where a body's text sits under its own card's header: that
+            // distance is the card's scroll offset, whatever the dialog body
+            // around the transcript does.
+            let scrolled = |window: &mut gpui_kit::Window, part: usize| {
+                let header = window
+                    .find(label(format!("bg-tool-cm_2-{part}")))
+                    .bounds();
+                window
+                    .find(label(format!("bg-tool-body-cm_2-{part}")))
+                    .bounds()
+                    .top()
+                    - header.top()
+            };
+            let before = [scrolled(window, 0), scrolled(window, 1)];
+            let over_first = window
+                .find(label("bg-tool-body-cm_2-0".to_string()))
+                .bounds()
+                .origin
+                + gpui::point(gpui::px(20.), gpui::px(60.));
+            window.render_frame(cx);
+            window.dispatch_event(
+                gpui::ScrollEvent {
+                    position: over_first,
+                    delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-80.))),
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            let after = [scrolled(window, 0), scrolled(window, 1)];
+            assert!(
+                after[0] < before[0],
+                "the wheel over the first card scrolls its body: {:?} -> {:?}",
+                before[0],
+                after[0]
+            );
+            assert_eq!(
+                after[1], before[1],
+                "the second card keeps its own scroll position"
+            );
+        })
+        .unwrap();
     }
 
     /// The page lists the NEWEST item first: finished items linger until

@@ -14,6 +14,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui_kit::assets::IconName as KitIconName;
 use gpui_kit::component;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, IconName, Sizable as _};
 use gpui_kit::*;
@@ -192,21 +193,30 @@ fn render_child_tool_card(
             card = card
                 .child(
                     div()
-                        .id(SharedString::from(format!(
-                            "bg-tool-body-{msg_id}-{part_index}"
-                        )))
-                        .test_support()
-                        .px_2p5()
-                        .py_2()
                         .border_t_1()
                         .border_color(theme.border)
                         .max_h(px(220.))
-                        .overflow_y_scroll()
-                        .font_family(theme.mono_font_family.clone())
-                        .text_size(ui_text(12.))
-                        .line_height(relative(1.4))
-                        .text_color(theme.muted_foreground)
-                        .child(text.to_owned()),
+                        // A scroll state per card: the wrapper keys its handle
+                        // on its id, and the default id is this call site —
+                        // without one every card body shares a scroll position.
+                        .overflow_y_scrollbar()
+                        .id(SharedString::from(format!(
+                            "bg-tool-body-scroll-{msg_id}-{part_index}"
+                        )))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "bg-tool-body-{msg_id}-{part_index}"
+                                )))
+                                .test_support()
+                                .px_2p5()
+                                .py_2()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_size(ui_text(12.))
+                                .line_height(relative(1.4))
+                                .text_color(theme.muted_foreground)
+                                .child(text.to_owned()),
+                        ),
                 )
                 .child(render_collapse_footer(
                     SharedString::from(format!("bg-tool-collapse-{msg_id}-{part_index}")),
@@ -397,6 +407,21 @@ fn render_child_message(
     any.then(|| column.into_any_element())
 }
 
+/// How close to the bottom counts as "at the bottom" — absorbs sub-pixel
+/// rounding between the clamped offset and the reported max offset.
+const FOLLOW_MARGIN: Pixels = px(2.);
+
+/// Whether `handle` currently sits at (or within `FOLLOW_MARGIN` of) its
+/// bottom. GPUI offsets are negative below the origin (`-max_offset` at the
+/// end), so compare magnitudes.
+pub(crate) fn is_at_bottom(handle: &gpui::ScrollHandle) -> bool {
+    let max = handle.max_offset().y;
+    if max <= Pixels::ZERO {
+        return true;
+    }
+    (-handle.offset().y) >= max - FOLLOW_MARGIN
+}
+
 /// Centered modal dialog showing full details and Stop/Dismiss controls for a
 /// single background task.
 #[allow(clippy::too_many_arguments)]
@@ -406,12 +431,23 @@ pub(crate) fn render_background_detail_dialog(
     instance_id: Option<&str>,
     session_id: Option<&str>,
     expanded_parts: &HashSet<(String, usize)>,
+    scroll: &gpui::ScrollHandle,
     runtime: &ProtocolRuntime,
     wb: &WeakEntity<Workbench>,
     theme: &component::Theme,
 ) -> AnyElement {
     let live = task.is_live();
     let (kind_label, icon, title, state) = task_display_meta(task);
+
+    // Follow the tail while the live task's body sits at the bottom. The
+    // offset and max offset read here are the last layout's consistent pair:
+    // scrolling up — wheel, scrollbar drag or a track click — moves off the
+    // bottom and stops the pin, and reaching the bottom again resumes it.
+    // `scroll_to_bottom` is a one-shot flag consumed by the next layout, so
+    // asking for it every frame keeps the newest output in view as it grows.
+    if live && is_at_bottom(scroll) {
+        scroll.scroll_to_bottom();
+    }
 
     let wb_backdrop = wb.clone();
     let wb_close_x = wb.clone();
@@ -484,8 +520,9 @@ pub(crate) fn render_background_detail_dialog(
     let mut body = div()
         .id("background-detail-body")
         .test_support()
-        .min_h_0()
         .flex_1()
+        .min_h_0()
+        .track_scroll(scroll)
         .overflow_y_scroll()
         .py_3()
         .flex()
@@ -737,7 +774,16 @@ pub(crate) fn render_background_detail_dialog(
         .bg(theme.title_bar)
         .on_click(|_, _, cx| cx.stop_propagation())
         .child(header)
-        .child(body)
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(body)
+                .vertical_scrollbar(scroll),
+        )
         .child(footer);
 
     div()
@@ -756,4 +802,85 @@ pub(crate) fn render_background_detail_dialog(
         })
         .child(card)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_at_bottom;
+    use gpui_kit::ScrollHandle;
+
+    #[test]
+    fn at_bottom_treats_an_unmeasured_body_as_bottom() {
+        // A fresh handle reads offset 0 and max 0: nothing overflows yet, so
+        // a live task starts pinned to the tail and a finished one stays at
+        // the top.
+        assert!(is_at_bottom(&ScrollHandle::new()));
+    }
+
+    /// Drives the same predicate the dialog uses against a real layout, so
+    /// `max_offset` is the measured extent rather than the unmeasured zero.
+    #[gpui_kit::test]
+    fn at_bottom_tracks_the_layout_extent(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{
+            div, point, px, AppContext as _, InteractiveElement as _, ParentElement as _,
+            ScrollHandle, StatefulInteractiveElement as _, Styled as _, Window,
+        };
+
+        struct Probe {
+            handle: ScrollHandle,
+        }
+        impl gpui_kit::Render for Probe {
+            fn render(
+                &mut self,
+                _: &mut Window,
+                _: &mut gpui_kit::Context<Self>,
+            ) -> impl gpui_kit::IntoElement {
+                div().size(px(100.)).child(
+                    div()
+                        .id("probe-body")
+                        .size_full()
+                        .track_scroll(&self.handle)
+                        .overflow_y_scroll()
+                        .child(div().h(px(400.))),
+                )
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        let handle = ScrollHandle::new();
+        let handle_for_view = handle.clone();
+        let built = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let built_for_window = built.clone();
+        let opened = cx.open_window(
+            gpui_kit::Size {
+                width: px(200.),
+                height: px(200.),
+            },
+            move |window, cx| {
+                let view = cx.new(|_| Probe {
+                    handle: handle_for_view,
+                });
+                *built_for_window.borrow_mut() = Some(view.clone());
+                gpui_kit::base::Root::new(view, window, cx)
+            },
+        );
+        let _view = built.borrow_mut().take().expect("open probe window");
+
+        cx.update_window(opened.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let max = handle.max_offset().y;
+            assert!(max > px(0.), "the probe body must overflow");
+            assert!(
+                !is_at_bottom(&handle),
+                "a laid-out body at offset 0 sits at the top, not the bottom"
+            );
+            handle.set_offset(point(px(0.), -(max * 0.5)));
+            assert!(!is_at_bottom(&handle), "a midpoint is not the bottom");
+            handle.set_offset(point(px(0.), -max));
+            assert!(is_at_bottom(&handle), "-max is the bottom");
+            handle.set_offset(point(px(0.), -max + px(1.)));
+            assert!(is_at_bottom(&handle), "within the margin still counts");
+        })
+        .unwrap();
+    }
 }
